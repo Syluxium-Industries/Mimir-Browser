@@ -2,69 +2,75 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use egui::text::{CCursor, CCursorRange};
-use egui::text_edit::TextEditState;
 use egui::{Key, KeyboardShortcut, Modifiers, Panel, RichText};
-use egui_extras::syntax_highlighting::{self, CodeTheme};
+
+use crate::codeview::{CodeView, Pos, Prefs};
+use crate::languages::{self, Language};
+use crate::search::Query;
 
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 
+pub enum Request {
+    FindAllTabs(Query),
+    FindInFiles(Query),
+}
+
 pub struct Editor {
-    id: u64,
+    pub id: u64,
     pub path: Option<PathBuf>,
-    pub text: String,
+    pub view: CodeView,
+    saved_version: u64,
     pub dirty: bool,
     crlf: bool,
     pub wrap: bool,
     find_open: bool,
     replace_open: bool,
-    find: String,
+    query: Query,
     replace: String,
-    match_case: bool,
+    wrap_around: bool,
     goto_open: bool,
     goto: String,
     message: Option<String>,
-    cursor: usize,
-    selection: Option<(usize, usize)>,
-    position: (usize, usize),
     focus_find: bool,
-    focus_text: bool,
-    pending: Option<(usize, usize)>,
-    scroll_to: Option<usize>,
-    language_override: Option<String>,
     label: Option<String>,
-    font_scale: f32,
+    language_chosen: bool,
+    request: Option<Request>,
+    saved_at: Option<Instant>,
 }
 
 impl Editor {
-    pub fn empty(id: u64) -> Self {
+    fn build(id: u64, text: &str, path: Option<PathBuf>, language: &'static Language) -> Self {
+        let mut view = CodeView::new(text, language, egui::Id::unique(("mimir-code", id)));
+        view.detect_indent();
+        let saved_version = view.version;
         Self {
             id,
-            path: None,
-            text: String::new(),
+            path,
+            view,
+            saved_version,
             dirty: false,
             crlf: false,
             wrap: false,
             find_open: false,
             replace_open: false,
-            find: String::new(),
+            query: Query::default(),
             replace: String::new(),
-            match_case: false,
+            wrap_around: true,
             goto_open: false,
             goto: String::new(),
             message: None,
-            cursor: 0,
-            selection: None,
-            position: (1, 1),
             focus_find: false,
-            focus_text: true,
-            pending: Some((0, 0)),
-            scroll_to: None,
-            language_override: None,
             label: None,
-            font_scale: 1.0,
+            language_chosen: false,
+            request: None,
+            saved_at: None,
         }
+    }
+
+    pub fn empty(id: u64) -> Self {
+        Self::build(id, "", None, languages::plain())
     }
 
     pub fn open(id: u64, path: &Path) -> Result<Self, String> {
@@ -77,32 +83,36 @@ impl Editor {
             Ok(text) => (text, None),
             Err(error) => (
                 String::from_utf8_lossy(error.as_bytes()).into_owned(),
-                Some("This file is not UTF-8. Unreadable characters are shown as �, and saving writes UTF-8.".to_string()),
+                Some("This file is not UTF-8. Unreadable characters are shown as \u{fffd}, and saving writes UTF-8.".to_string()),
             ),
         };
         let crlf = text.contains("\r\n");
         let text = if crlf { text.replace("\r\n", "\n") } else { text };
-        let mut editor = Self::empty(id);
-        editor.path = Some(path.to_path_buf());
-        editor.text = text;
+        let first = text.lines().next().unwrap_or("");
+        let language = languages::detect(Some(path), first);
+        let mut editor = Self::build(id, &text, Some(path.to_path_buf()), language);
         editor.crlf = crlf;
         editor.message = message;
         Ok(editor)
     }
 
     pub fn from_text(id: u64, text: String, language: &str, label: String) -> Self {
-        let mut editor = Self::empty(id);
-        editor.text = text.replace("\r\n", "\n");
-        editor.language_override = Some(language.to_string());
+        let language = languages::by_extension(language).or_else(|| languages::by_name(language)).unwrap_or_else(languages::plain);
+        let mut editor = Self::build(id, &text.replace("\r\n", "\n"), None, language);
         editor.label = Some(label);
+        editor.language_chosen = true;
         editor
     }
 
+    pub fn text(&self) -> String {
+        self.view.text()
+    }
+
     pub fn zoom(&mut self, step: i32) {
-        self.font_scale = match step {
+        self.view.font_scale = match step {
             0 => 1.0,
-            s if s > 0 => (self.font_scale + 0.1).min(4.0),
-            _ => (self.font_scale - 0.1).max(0.5),
+            s if s > 0 => (self.view.font_scale + 0.1).min(4.0),
+            _ => (self.view.font_scale - 0.1).max(0.5),
         };
     }
 
@@ -121,7 +131,8 @@ impl Editor {
 
     pub fn save(&mut self) -> Result<(), String> {
         let path = self.path.clone().ok_or("no file chosen yet")?;
-        let contents = if self.crlf { self.text.replace('\n', "\r\n") } else { self.text.clone() };
+        let text = self.view.text();
+        let contents = if self.crlf { text.replace('\n', "\r\n") } else { text };
         let temporary = path.with_file_name(format!(
             ".{}.mimir-save",
             path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
@@ -134,64 +145,88 @@ impl Editor {
             let _ = std::fs::remove_file(&temporary);
             error.to_string()
         })?;
+        self.saved_version = self.view.version;
         self.dirty = false;
+        self.saved_at = Some(Instant::now());
         self.message = Some(format!("Saved {}", path.display()));
         Ok(())
     }
 
     pub fn save_to(&mut self, path: PathBuf) -> Result<(), String> {
+        if !self.language_chosen {
+            let first = self.view.lines.first().cloned().unwrap_or_default();
+            let detected = languages::detect(Some(&path), &first);
+            if detected.name != "Normal text" || self.view.language.name == "Normal text" {
+                self.view.set_language(detected);
+            }
+        }
         self.path = Some(path);
         self.save()
     }
 
+    pub fn autosave_due(&self, seconds: u64) -> bool {
+        self.dirty
+            && self.path.is_some()
+            && seconds > 0
+            && self.view.last_edit.is_some_and(|edit| edit.elapsed() >= Duration::from_secs(seconds))
+    }
+
+    pub fn autosave(&mut self) -> Result<(), String> {
+        self.save()?;
+        self.message = Some("Autosaved".into());
+        Ok(())
+    }
+
     pub fn is_html(&self) -> bool {
-        matches!(self.language().as_str(), "html" | "htm" | "xhtml" | "svg")
+        matches!(self.view.language.name, "HTML" | "XML") && self.path.as_ref().is_some_and(|path| {
+            path.extension().is_some_and(|extension| matches!(extension.to_string_lossy().to_lowercase().as_str(), "html" | "htm" | "xhtml" | "svg"))
+        })
     }
 
-    fn language(&self) -> String {
-        if let (Some(language), None) = (&self.language_override, &self.path) {
-            return language.clone();
+    pub fn language_name(&self) -> &'static str {
+        self.view.language.name
+    }
+
+    pub fn set_language(&mut self, name: &str) {
+        if let Some(language) = languages::by_name(name) {
+            self.view.set_language(language);
+            self.language_chosen = true;
         }
-        self.path
-            .as_ref()
-            .and_then(|path| path.extension())
-            .map(|extension| extension.to_string_lossy().to_lowercase())
-            .unwrap_or_else(|| "txt".into())
     }
 
-    fn language_name(&self) -> String {
-        let language = self.language();
-        let name = match language.as_str() {
-            "rs" => "Rust",
-            "py" => "Python",
-            "js" | "mjs" | "cjs" => "JavaScript",
-            "ts" | "tsx" => "TypeScript",
-            "c" | "h" => "C",
-            "cpp" | "cc" | "cxx" | "hpp" | "hh" => "C++",
-            "cs" => "C#",
-            "java" => "Java",
-            "go" => "Go",
-            "html" | "htm" | "xhtml" => "HTML",
-            "css" => "CSS",
-            "json" => "JSON",
-            "toml" => "TOML",
-            "yaml" | "yml" => "YAML",
-            "xml" | "svg" => "XML",
-            "md" => "Markdown",
-            "sh" | "bash" | "zsh" => "Shell",
-            "lua" => "Lua",
-            "php" => "PHP",
-            "rb" => "Ruby",
-            "sql" => "SQL",
-            "txt" => "Plain text",
-            _ => return language.to_uppercase(),
-        };
-        name.into()
+    pub fn take_request(&mut self) -> Option<Request> {
+        self.request.take()
+    }
+
+    pub fn go_to(&mut self, line: usize, col: usize, len: usize) {
+        let start = Pos::new(line, col);
+        let end = Pos::new(line, col + len);
+        self.view.select(start, end);
+        self.view.focus = true;
+        self.find_open = self.find_open && self.query.text.is_empty();
     }
 
     pub fn shortcuts(&mut self, ctx: &egui::Context) -> bool {
         let pressed = |modifiers, key| ctx.input_mut(|input| input.consume_shortcut(&KeyboardShortcut::new(modifiers, key)));
         let mut save = false;
+        if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::F) {
+            self.request = Some(Request::FindInFiles(self.query_from_selection()));
+        }
+        if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::U) {
+            self.view.change_case(true);
+        }
+        if pressed(Modifiers::COMMAND | Modifiers::ALT, Key::U) {
+            self.view.change_case(false);
+        }
+        if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::OpenBracket) {
+            self.view.fold_at_cursor(true);
+        }
+        if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::CloseBracket) {
+            self.view.fold_at_cursor(false);
+        }
+        if pressed(Modifiers::ALT | Modifiers::SHIFT, Key::Num0) {
+            self.view.fold_all(false);
+        }
         if pressed(Modifiers::COMMAND, Key::F) {
             self.open_find(false);
         }
@@ -203,124 +238,174 @@ impl Editor {
             self.goto.clear();
         }
         if pressed(Modifiers::NONE, Key::F3) {
-            self.find_next();
+            self.find_next(true);
         }
         if pressed(Modifiers::SHIFT, Key::F3) {
-            self.find_previous();
+            self.find_next(false);
         }
         if pressed(Modifiers::COMMAND, Key::S) {
             save = true;
         }
+        if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::L) || pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::K) {
+            self.view.delete_line();
+        }
+        if pressed(Modifiers::COMMAND, Key::D) {
+            self.view.duplicate();
+        }
+        if pressed(Modifiers::COMMAND, Key::Slash) {
+            self.view.toggle_comment();
+        }
+        if pressed(Modifiers::COMMAND, Key::Space) {
+            self.view.open_completion(true);
+        }
+        if pressed(Modifiers::ALT, Key::Num0) {
+            self.view.fold_all(true);
+        }
+
         save
+    }
+
+    fn query_from_selection(&self) -> Query {
+        let mut query = self.query.clone();
+        let selected = self.view.selected_text();
+        if !selected.is_empty() && !selected.contains('\n') {
+            query.text = selected;
+        }
+        query
     }
 
     pub fn open_find(&mut self, replace: bool) {
         self.find_open = true;
         self.replace_open = replace;
         self.focus_find = true;
-        if let Some((start, end)) = self.selected_range() {
-            let selected: String = self.text.chars().skip(start).take(end - start).collect();
-            if !selected.is_empty() && !selected.contains('\n') {
-                self.find = selected;
-            }
-        }
+        self.query = self.query_from_selection();
+    }
+
+    pub fn find_all_tabs_query(&self) -> Query {
+        self.query_from_selection()
     }
 
     pub fn toggle_wrap(&mut self) {
         self.wrap = !self.wrap;
+        self.view.wrap = self.wrap;
     }
 
-    fn selected_range(&self) -> Option<(usize, usize)> {
-        self.selection.filter(|(start, end)| start != end)
-    }
-
-    fn char_to_byte(&self, index: usize) -> usize {
-        self.text.char_indices().nth(index).map(|(byte, _)| byte).unwrap_or(self.text.len())
-    }
-
-    fn byte_to_char(&self, byte: usize) -> usize {
-        self.text[..byte].chars().count()
-    }
-
-    fn matches(&self) -> Vec<(usize, usize)> {
-        if self.find.is_empty() {
-            return Vec::new();
+    pub fn command(&mut self, name: &str) {
+        match name {
+            "undo" => self.view.undo(),
+            "redo" => self.view.redo(),
+            "select_all" => self.view.select_all(),
+            "comment" => self.view.toggle_comment(),
+            "duplicate" => self.view.duplicate(),
+            "delete_line" => self.view.delete_line(),
+            "line_up" => self.view.move_lines(false),
+            "line_down" => self.view.move_lines(true),
+            "upper" => self.view.change_case(true),
+            "lower" => self.view.change_case(false),
+            "fold" => self.view.fold_at_cursor(true),
+            "unfold" => self.view.fold_at_cursor(false),
+            "fold_all" => self.view.fold_all(true),
+            "unfold_all" => self.view.fold_all(false),
+            "complete" => self.view.open_completion(true),
+            "goto" => {
+                self.goto_open = true;
+                self.goto.clear();
+            },
+            "find_files" => self.request = Some(Request::FindInFiles(self.query_from_selection())),
+            _ => {},
         }
-        let (haystack, needle) = if self.match_case {
-            (self.text.clone(), self.find.clone())
-        } else {
-            (self.text.to_lowercase(), self.find.to_lowercase())
+        self.view.focus = true;
+    }
+
+    fn find_next(&mut self, forward: bool) {
+        let regex = match self.query.build() {
+            Ok(regex) => regex,
+            Err(error) => {
+                self.message = Some(error);
+                return;
+            },
         };
-        if haystack.len() != self.text.len() || needle.len() != self.find.len() {
-            return self.text.match_indices(&self.find).map(|(at, found)| (at, at + found.len())).collect();
+        let text = self.view.text();
+        let starts = self.view.line_starts();
+        let (start, end) = self.view.selection();
+        let found = if forward {
+            let from = self.view.offset_of(end);
+            regex
+                .find_at(&text, from.min(text.len()))
+                .filter(|found| found.end() > found.start() || found.start() > from)
+                .or_else(|| if self.wrap_around { regex.find(&text) } else { None })
+        } else {
+            let before = self.view.offset_of(start);
+            let mut last = None;
+            for found in regex.find_iter(&text) {
+                if found.start() >= before {
+                    break;
+                }
+                last = Some(found);
+            }
+            if last.is_none() && self.wrap_around {
+                last = regex.find_iter(&text).last();
+            }
+            last
+        };
+        match found {
+            Some(found) => {
+                let a = self.view.pos_of(&starts, found.start());
+                let b = self.view.pos_of(&starts, found.end());
+                self.view.select(a, b);
+                self.message = None;
+            },
+            None => self.message = Some(format!("\u{201c}{}\u{201d} was not found", self.query.text)),
         }
-        haystack.match_indices(&needle).map(|(at, found)| (at, at + found.len())).collect()
     }
 
-    fn select_bytes(&mut self, start: usize, end: usize) {
-        let start = self.byte_to_char(start);
-        let end = self.byte_to_char(end);
-        self.selection = Some((start, end));
-        self.cursor = end;
-        self.focus_text = true;
-        self.pending = Some((start, end));
-    }
-
-    pub fn find_next(&mut self) {
-        let matches = self.matches();
-        if matches.is_empty() {
-            self.message = Some(format!("\"{}\" was not found", self.find));
-            return;
-        }
-        let from = self.char_to_byte(self.cursor);
-        let next = matches.iter().find(|(start, _)| *start >= from).or_else(|| matches.first()).copied();
-        if let Some((start, end)) = next {
-            self.message = None;
-            self.select_bytes(start, end);
-        }
-    }
-
-    pub fn find_previous(&mut self) {
-        let matches = self.matches();
-        if matches.is_empty() {
-            self.message = Some(format!("\"{}\" was not found", self.find));
-            return;
-        }
-        let before = self.char_to_byte(self.selected_range().map(|(start, _)| start).unwrap_or(self.cursor));
-        let previous = matches.iter().rev().find(|(_, end)| *end <= before).or_else(|| matches.last()).copied();
-        if let Some((start, end)) = previous {
-            self.message = None;
-            self.select_bytes(start, end);
+    fn count(&mut self) {
+        match self.query.build() {
+            Ok(regex) => {
+                let count = regex.find_iter(&self.view.text()).filter(|found| found.end() > found.start()).count();
+                self.message = Some(format!("{count} match{}", if count == 1 { "" } else { "es" }));
+            },
+            Err(error) => self.message = Some(error),
         }
     }
 
     fn replace_one(&mut self) {
-        if let Some((start, end)) = self.selected_range() {
-            let selected: String = self.text.chars().skip(start).take(end - start).collect();
-            let same = if self.match_case { selected == self.find } else { selected.to_lowercase() == self.find.to_lowercase() };
-            if same {
-                let from = self.char_to_byte(start);
-                let to = self.char_to_byte(end);
-                self.text.replace_range(from..to, &self.replace.clone());
-                self.dirty = true;
-                self.cursor = start + self.replace.chars().count();
-                self.selection = Some((self.cursor, self.cursor));
-            }
+        let regex = match self.query.build() {
+            Ok(regex) => regex,
+            Err(error) => {
+                self.message = Some(error);
+                return;
+            },
+        };
+        let selected = self.view.selected_text();
+        if let Some(found) = regex.find(&selected).filter(|found| found.start() == 0 && found.end() == selected.len() && !selected.is_empty()) {
+            let replacement = if self.query.regex { regex.replace(found.as_str(), self.replace.as_str()).into_owned() } else { self.replace.clone() };
+            let (start, end) = self.view.selection();
+            self.view.replace_range(start, end, &replacement);
         }
-        self.find_next();
+        self.find_next(true);
     }
 
     fn replace_all(&mut self) {
-        let matches = self.matches();
-        if matches.is_empty() {
-            self.message = Some(format!("\"{}\" was not found", self.find));
+        let regex = match self.query.build() {
+            Ok(regex) => regex,
+            Err(error) => {
+                self.message = Some(error);
+                return;
+            },
+        };
+        let text = self.view.text();
+        let count = regex.find_iter(&text).filter(|found| found.end() > found.start()).count();
+        if count == 0 {
+            self.message = Some(format!("\u{201c}{}\u{201d} was not found", self.query.text));
             return;
         }
-        let count = matches.len();
-        for (start, end) in matches.into_iter().rev() {
-            self.text.replace_range(start..end, &self.replace.clone());
-        }
-        self.dirty = true;
+        let replaced = if self.query.regex {
+            regex.replace_all(&text, self.replace.as_str()).into_owned()
+        } else {
+            regex.replace_all(&text, regex::NoExpand(&self.replace)).into_owned()
+        };
+        self.view.replace_all_text(&replaced);
         self.message = Some(format!("Replaced {count} occurrence{}", if count == 1 { "" } else { "s" }));
     }
 
@@ -329,86 +414,128 @@ impl Editor {
             self.message = Some("Enter a line number".into());
             return;
         };
-        let line = line.max(1);
-        let mut byte = 0;
-        for (number, text) in self.text.split('\n').enumerate() {
-            if number + 1 == line {
-                break;
-            }
-            byte += text.len() + 1;
-        }
-        let byte = byte.min(self.text.len());
+        let line = line.clamp(1, self.view.lines.len()) - 1;
         self.goto_open = false;
-        self.select_bytes(byte, byte);
+        self.view.select(Pos::new(line, 0), Pos::new(line, 0));
+        self.view.focus = true;
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
-        let text_id = egui::Id::unique(("mimir-editor", self.id));
-        let line_ending = if self.crlf { "CRLF" } else { "LF" };
+    pub fn show(&mut self, ui: &mut egui::Ui, prefs: &Prefs) {
+        let (start, end) = self.view.selection();
+        let selected = if self.view.has_selection() {
+            let chars = self.view.selected_text().chars().count();
+            format!("    Sel {chars}{}", if end.line > start.line { format!(" ({} lines)", end.line - start.line + 1) } else { String::new() })
+        } else {
+            String::new()
+        };
+        let unit = self.view.indent_unit(prefs);
+        let indent = if unit == "\t" { "Tabs".to_string() } else { format!("Spaces: {}", unit.len()) };
         let status = format!(
-            "Ln {}, Col {}    {}    UTF-8    {}    {}",
-            self.position.0,
-            self.position.1,
-            self.language_name(),
-            line_ending,
+            "Ln {}, Col {}{selected}    {} lines    {indent}    UTF-8    {}    {}",
+            self.view.cursor.line + 1,
+            self.view.cursor.col + 1,
+            self.view.lines.len(),
+            if self.crlf { "Windows (CRLF)" } else { "Unix (LF)" },
             if self.wrap { "Wrap on" } else { "Wrap off" }
         );
+        let mut chosen_language = None;
         Panel::bottom(egui::Id::unique(("mimir-editor-status", self.id))).show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.menu_button(RichText::new(self.view.language.name).small(), |ui| {
+                    if ui.button("Normal text").clicked() {
+                        chosen_language = Some("Normal text");
+                        ui.close();
+                    }
+                    for (letter, names) in languages::menu_groups() {
+                        ui.menu_button(letter.to_string(), |ui| {
+                            for name in names {
+                                if ui.selectable_label(self.view.language.name == name, name).clicked() {
+                                    chosen_language = Some(name);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                });
                 ui.label(RichText::new(status).small());
+                if ui.small_button(if self.crlf { "To LF" } else { "To CRLF" }).on_hover_text("Change the line endings used when saving").clicked() {
+                    self.crlf = !self.crlf;
+                    self.saved_version = 0;
+                }
                 if let Some(message) = &self.message {
                     ui.separator();
                     ui.label(RichText::new(message).small());
                 }
             });
         });
+        if let Some(name) = chosen_language {
+            self.set_language(name);
+        }
 
         if self.find_open {
             let mut close = false;
-            let mut next = false;
-            let mut previous = false;
+            let mut next = None;
             let mut replace = false;
             let mut replace_all = false;
+            let mut count = false;
+            let before = self.query.clone();
             Panel::top(egui::Id::unique(("mimir-editor-find", self.id))).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Find");
-                    let field = ui.add(egui::TextEdit::singleline(&mut self.find).desired_width(220.0));
+                    let field = ui.add(egui::TextEdit::singleline(&mut self.query.text).desired_width(220.0).hint_text(if self.query.regex { "Regular expression" } else { "Text" }));
                     if self.focus_find {
                         field.request_focus();
                         self.focus_find = false;
                     }
                     if field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
-                        next = true;
+                        next = Some(!ui.input(|input| input.modifiers.shift));
                         field.request_focus();
                     }
-                    if ui.button("Next").clicked() {
-                        next = true;
+                    if ui.button("Next").on_hover_text("F3").clicked() {
+                        next = Some(true);
                     }
-                    if ui.button("Previous").clicked() {
-                        previous = true;
+                    if ui.button("Previous").on_hover_text("Shift+F3").clicked() {
+                        next = Some(false);
                     }
-                    ui.checkbox(&mut self.match_case, "Match case");
-                    if self.replace_open {
-                        ui.separator();
+                    if ui.button("Count").clicked() {
+                        count = true;
+                    }
+                    if ui.button("Find in All Open Files").clicked() {
+                        self.request = Some(Request::FindAllTabs(self.query.clone()));
+                    }
+                    if ui.button("Find in Files...").clicked() {
+                        self.request = Some(Request::FindInFiles(self.query.clone()));
+                    }
+                    ui.checkbox(&mut self.query.match_case, "Match case");
+                    ui.checkbox(&mut self.query.whole_word, "Whole word");
+                    ui.checkbox(&mut self.query.regex, "Regular expression");
+                    ui.checkbox(&mut self.wrap_around, "Wrap around");
+                    if ui.button("Close").clicked() || ui.input(|input| input.key_pressed(Key::Escape)) {
+                        close = true;
+                    }
+                });
+                if self.replace_open {
+                    ui.horizontal(|ui| {
                         ui.label("Replace with");
-                        ui.add(egui::TextEdit::singleline(&mut self.replace).desired_width(220.0));
+                        ui.add(egui::TextEdit::singleline(&mut self.replace).desired_width(220.0).hint_text(if self.query.regex { "$1, $2 insert groups" } else { "" }));
                         if ui.button("Replace").clicked() {
                             replace = true;
                         }
                         if ui.button("Replace All").clicked() {
                             replace_all = true;
                         }
-                    }
-                    if ui.button("Close").clicked() || ui.input(|input| input.key_pressed(Key::Escape)) {
-                        close = true;
-                    }
-                });
+                    });
+                }
             });
-            if next {
-                self.find_next();
+            if self.query != before {
+                self.message = None;
             }
-            if previous {
-                self.find_previous();
+            self.view.search = self.query.build().ok();
+            if let Some(forward) = next {
+                self.find_next(forward);
+            }
+            if count {
+                self.count();
             }
             if replace {
                 self.replace_one();
@@ -418,8 +545,11 @@ impl Editor {
             }
             if close {
                 self.find_open = false;
-                self.focus_text = true;
+                self.view.search = None;
+                self.view.focus = true;
             }
+        } else {
+            self.view.search = None;
         }
 
         if self.goto_open {
@@ -427,7 +557,7 @@ impl Editor {
             let mut close = false;
             Panel::top(egui::Id::unique(("mimir-editor-goto", self.id))).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Go to line");
+                    ui.label(format!("Go to line (1 to {})", self.view.lines.len()));
                     let field = ui.add(egui::TextEdit::singleline(&mut self.goto).desired_width(80.0));
                     if !field.has_focus() && self.goto.is_empty() {
                         field.request_focus();
@@ -448,80 +578,62 @@ impl Editor {
             }
             if close {
                 self.goto_open = false;
-                self.focus_text = true;
+                self.view.focus = true;
             }
         }
 
-        if (self.font_scale - 1.0).abs() > 0.01 {
-            let scale = self.font_scale;
-            if let Some(font) = ui.style_mut().text_styles.get_mut(&egui::TextStyle::Monospace) {
-                font.size *= scale;
-            }
-        }
-        let theme = CodeTheme::from_memory(ui.ctx(), ui.style());
-        let language = self.language();
-        let wrap = self.wrap;
-        let mut layouter = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
-            let mut job = syntax_highlighting::highlight(ui.ctx(), ui.style(), &theme, buffer.as_str(), &language);
-            job.wrap.max_width = if wrap { wrap_width } else { f32::INFINITY };
-            ui.ctx().fonts_mut(|fonts| fonts.layout_job(job))
-        };
-
-        if let Some((start, end)) = self.pending.take() {
-            let mut state = TextEditState::load(ui.ctx(), text_id).unwrap_or_default();
-            state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(start), CCursor::new(end))));
-            state.store(ui.ctx(), text_id);
-            self.scroll_to = Some(end);
-        }
-
-        let line_count = self.text.split('\n').count().max(1);
-        let numbers: String = (1..=line_count).map(|number| number.to_string()).collect::<Vec<_>>().join("\n");
-        let weak = ui.style().visuals.weak_text_color();
-        let scroll_to = self.scroll_to.take();
-        let mut changed = false;
-        let mut cursor_range = None;
-        let scroll = if wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
-        scroll.id_salt(("mimir-editor-scroll", self.id)).auto_shrink([false, false]).show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                if !wrap {
-                    ui.add(egui::Label::new(RichText::new(&numbers).monospace().color(weak)).selectable(false));
-                    ui.add_space(8.0);
-                }
-                let output = egui::TextEdit::multiline(&mut self.text)
-                    .id(text_id)
-                    .code_editor()
-                    .frame(egui::Frame::NONE)
-                    .lock_focus(true)
-                    .desired_width(if wrap { ui.available_width() } else { f32::INFINITY })
-                    .desired_rows(40)
-                    .layouter(&mut layouter)
-                    .show(ui);
-                if self.focus_text {
-                    output.response.response.request_focus();
-                    self.focus_text = false;
-                }
-                changed = output.response.response.changed();
-                cursor_range = output.cursor_range;
-                if let Some(target) = scroll_to {
-                    let rect = output.galley.pos_from_cursor(CCursor::new(target)).translate(output.galley_pos.to_vec2());
-                    ui.scroll_to_rect(rect.expand(24.0), Some(egui::Align::Center));
-                }
-            });
-        });
-        if changed {
-            self.dirty = true;
+        self.view.wrap = self.wrap;
+        let version = self.view.version;
+        let response = self.view.show(ui, prefs);
+        if self.view.version != version {
             self.message = None;
         }
-        if let Some(range) = cursor_range {
-            let primary = range.primary.index.0;
-            let secondary = range.secondary.index.0;
-            self.cursor = primary;
-            self.selection = Some((primary.min(secondary), primary.max(secondary)));
-            let byte = self.char_to_byte(primary);
-            let before = &self.text[..byte];
-            let line = before.matches('\n').count() + 1;
-            let column = before.rsplit('\n').next().map(|tail| tail.chars().count()).unwrap_or(0) + 1;
-            self.position = (line, column);
-        }
+        self.dirty = self.view.version != self.saved_version;
+        response.context_menu(|ui| {
+            let has_selection = self.view.has_selection();
+            if ui.add_enabled(has_selection, egui::Button::new("Cut").shortcut_text("Ctrl+X")).clicked() {
+                ui.ctx().copy_text(self.view.selected_text());
+                let (start, end) = self.view.selection();
+                self.view.replace_range(start, end, "");
+                ui.close();
+            }
+            if ui.add_enabled(has_selection, egui::Button::new("Copy").shortcut_text("Ctrl+C")).clicked() {
+                ui.ctx().copy_text(self.view.selected_text());
+                ui.close();
+            }
+            ui.label(RichText::new("Paste with Ctrl+V").small().weak());
+            ui.separator();
+            if ui.add(egui::Button::new("Select All").shortcut_text("Ctrl+A")).clicked() {
+                self.view.select_all();
+                ui.close();
+            }
+            ui.separator();
+            if ui.add(egui::Button::new("Toggle Comment").shortcut_text("Ctrl+/")).clicked() {
+                self.view.toggle_comment();
+                ui.close();
+            }
+            if ui.add(egui::Button::new("Duplicate").shortcut_text("Ctrl+D")).clicked() {
+                self.view.duplicate();
+                ui.close();
+            }
+            if ui.add_enabled(has_selection, egui::Button::new("UPPERCASE").shortcut_text("Ctrl+Shift+U")).clicked() {
+                self.view.change_case(true);
+                ui.close();
+            }
+            if ui.add_enabled(has_selection, egui::Button::new("lowercase").shortcut_text("Ctrl+Alt+U")).clicked() {
+                self.view.change_case(false);
+                ui.close();
+            }
+            ui.separator();
+            if ui.add(egui::Button::new("Fold All").shortcut_text("Alt+0")).clicked() {
+                self.view.fold_all(true);
+                ui.close();
+            }
+            if ui.add(egui::Button::new("Unfold All").shortcut_text("Alt+Shift+0")).clicked() {
+                self.view.fold_all(false);
+                ui.close();
+            }
+            self.view.focus = true;
+        });
     }
 }

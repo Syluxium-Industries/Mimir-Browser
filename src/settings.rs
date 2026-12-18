@@ -53,6 +53,12 @@ pub struct Settings {
     pub show_star: bool,
     pub download_dir: String,
     pub ask_downloads: bool,
+    pub tab_width: usize,
+    pub indent: String,
+    pub autocomplete: bool,
+    pub indent_guides: bool,
+    pub autosave: u64,
+    pub autosave_leave: bool,
 }
 
 impl Default for Settings {
@@ -74,6 +80,12 @@ impl Default for Settings {
             show_star: true,
             download_dir: String::new(),
             ask_downloads: false,
+            tab_width: 4,
+            indent: "auto".into(),
+            autocomplete: true,
+            indent_guides: true,
+            autosave: 0,
+            autosave_leave: false,
         }
     }
 }
@@ -142,6 +154,16 @@ impl Settings {
                 "show_star" => settings.show_star = flag,
                 "download_dir" => settings.download_dir = value.to_string(),
                 "ask_downloads" => settings.ask_downloads = flag,
+                "tab_width" => {
+                    if let Ok(width) = value.parse::<usize>() {
+                        settings.tab_width = width.clamp(1, 16);
+                    }
+                },
+                "indent" if matches!(value, "auto" | "spaces" | "tabs") => settings.indent = value.to_string(),
+                "autocomplete" => settings.autocomplete = flag,
+                "indent_guides" => settings.indent_guides = flag,
+                "autosave" => settings.autosave = value.parse().unwrap_or(0),
+                "autosave_leave" => settings.autosave_leave = flag,
                 _ => {},
             }
         }
@@ -162,7 +184,7 @@ impl Settings {
         };
         let text = format!(
             "home = {}\nstartup = {}\nnew_tab = {}\nsearch_engine = {}\ncustom_search = {}\ntheme = {}\nscale = {:.2}\n\
-             menu_bar = {}\nbookmarks_bar = {}\ntabs_below = {}\nshow_back_forward = {}\nshow_reload = {}\nshow_home = {}\nshow_star = {}\ndownload_dir = {}\nask_downloads = {}\n",
+             menu_bar = {}\nbookmarks_bar = {}\ntabs_below = {}\nshow_back_forward = {}\nshow_reload = {}\nshow_home = {}\nshow_star = {}\ndownload_dir = {}\nask_downloads = {}\ntab_width = {}\nindent = {}\nautocomplete = {}\nindent_guides = {}\nautosave = {}\nautosave_leave = {}\n",
             self.home.trim(),
             startup,
             if self.new_tab == NewTab::Home { "home" } else { "blank" },
@@ -179,6 +201,12 @@ impl Settings {
             self.show_star,
             self.download_dir.trim(),
             self.ask_downloads,
+            self.tab_width,
+            self.indent,
+            self.autocomplete,
+            self.indent_guides,
+            self.autosave,
+            self.autosave_leave,
         );
         write_atomic(&dir.join("settings.conf"), &text)
     }

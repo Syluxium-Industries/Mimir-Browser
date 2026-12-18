@@ -162,6 +162,12 @@ impl ApplicationHandler<Wake> for App {
             }
         }));
         let download_proxy = Mutex::new(self_proxy.clone());
+        let syntax_proxy = Mutex::new(self_proxy.clone());
+        crate::highlight::warm(Arc::new(move || {
+            if let Ok(proxy) = syntax_proxy.lock() {
+                let _ = proxy.send_event(Wake::Chromium);
+            }
+        }));
         crate::downloads::init(Arc::new(move || {
             if let Ok(proxy) = download_proxy.lock() {
                 let _ = proxy.send_event(Wake::Chromium);
@@ -318,6 +324,12 @@ impl ApplicationHandler<Wake> for App {
                 running.browser.window.request_redraw();
             },
             WindowEvent::ModifiersChanged(modifiers) => running.modifiers = modifiers.state(),
+            WindowEvent::Focused(false) if running.ui.settings.autosave_leave => {
+                for problem in running.browser.autosave(0, true) {
+                    running.ui.notice = Some(problem);
+                }
+                running.browser.window.request_redraw();
+            },
             WindowEvent::CursorMoved { position, .. } => {
                 running.mouse = position;
                 if let Some(page) = running.browser.active_chromium() {
@@ -557,6 +569,11 @@ impl Running {
         }
         let Running { browser, window_context, egui, ui: state, top_px, page_visible, title, started, snapshot, mouse, test_steps, .. } = self;
         browser.poll_chromium();
+        if state.settings.autosave > 0 {
+            for problem in browser.autosave(state.settings.autosave, false) {
+                state.notice = Some(problem);
+            }
+        }
         if state.notice.is_none() {
             if let Some(notice) = browser.notices.borrow_mut().pop() {
                 state.notice = Some(notice);
@@ -696,6 +713,53 @@ impl Running {
                     },
                     Some(("go", text)) => actions.push(Action::Go(text.to_string())),
                     Some(("gocom", text)) => actions.push(Action::GoWith(text.to_string(), ".com")),
+                    Some(("findfiles", spec)) => {
+                        if let Some((pattern, dir)) = spec.rsplit_once('|') {
+                            let wake = egui.egui_ctx.clone();
+                            let _ = crate::search::find_in_files(
+                                crate::search::FilesSearch {
+                                    query: crate::search::Query { text: pattern.into(), regex: true, ..Default::default() },
+                                    dir: PathBuf::from(dir),
+                                    filters: "*.rs".into(),
+                                    subfolders: true,
+                                    hidden: false,
+                                },
+                                Arc::new(move || wake.request_repaint()),
+                            );
+                        }
+                    },
+                    Some(("findtabs", pattern)) => actions.push(Action::FindAllTabs(crate::search::Query { text: pattern.into(), ..Default::default() })),
+                    Some(("kbd", text)) => {
+                        let input = egui.egui_winit.egui_input_mut();
+                        for c in text.replace("\\n", "\n").chars() {
+                            if c == '\n' {
+                                for pressed in [true, false] {
+                                    input.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+                                }
+                            } else {
+                                input.events.push(egui::Event::Text(c.to_string()));
+                            }
+                        }
+                        browser.window.request_redraw();
+                    },
+                    Some(("ed", command)) => {
+                        if let Some(mut editor) = browser.active_editor() {
+                            editor.command(command);
+                        }
+                    },
+                    Some(("type", text)) => {
+                        if let Some(mut editor) = browser.active_editor() {
+                            editor.view.insert(&text.replace("\\n", "\n"));
+                            if command_wants_completion(text) {
+                                editor.view.open_completion(false);
+                            }
+                        }
+                    },
+                    Some(("line", number)) => {
+                        if let (Some(mut editor), Ok(number)) = (browser.active_editor(), number.parse::<usize>()) {
+                            editor.go_to(number.saturating_sub(1), 0, 0);
+                        }
+                    },
                     Some(("rclick", place)) => {
                         if let Some((x, y)) = place.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))) {
                             if y >= *top_px && *page_visible {
@@ -825,6 +889,33 @@ impl Running {
                 Action::Reload => browser.reload_active(),
                 Action::Stop => browser.stop_active(),
                 Action::OpenDownloads => browser.open_downloads(),
+                Action::FindAllTabs(query) => match crate::search::set_tab_results(&query, browser.editor_documents()) {
+                    Ok(0) => state.notice = Some(format!("\u{201c}{}\u{201d} was not found in the open files", query.text)),
+                    Ok(_) => state.results_open = true,
+                    Err(error) => state.notice = Some(error),
+                },
+                Action::OpenHit(index) => {
+                    if let Some(hit) = crate::search::hit(index) {
+                        let ready = match &hit.source {
+                            crate::search::Source::Tab(id, _) => browser.activate_editor(*id),
+                            crate::search::Source::File(path) => {
+                                browser.activate_path(path)
+                                    || match browser.open_path(path) {
+                                        Ok(()) => browser.active_editor().is_some(),
+                                        Err(error) => {
+                                            state.notice = Some(error);
+                                            false
+                                        },
+                                    }
+                            },
+                        };
+                        if ready {
+                            if let Some(mut editor) = browser.active_editor() {
+                                editor.go_to(hit.line, hit.col, hit.len);
+                            }
+                        }
+                    }
+                },
                 Action::Page(command) => browser.page_command(command),
                 Action::SwitchEngine(chromium) => browser.switch_engine(chromium),
                 Action::Recover => browser.recover_active(),
@@ -982,4 +1073,8 @@ fn state_theme(system: &std::sync::atomic::AtomicU8, state: &mut UiState) {
         theme::LIGHT => Some(false),
         _ => None,
     };
+}
+
+fn command_wants_completion(text: &str) -> bool {
+    text.chars().count() >= 2 && text.chars().all(|c| c.is_alphanumeric() || c == '_')
 }

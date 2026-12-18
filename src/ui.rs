@@ -6,6 +6,9 @@ use egui::{Button, Context, Key, KeyboardShortcut, Modifiers, Panel, RichText};
 use crate::bookmarks::Bookmarks;
 use crate::browser::{self, Browser, Control, PageCommand};
 use crate::downloads;
+use crate::search;
+use crate::codeview;
+use crate::languages;
 use crate::settings::{self, NewTab, Settings, Startup, Theme};
 
 pub enum Action {
@@ -37,6 +40,8 @@ pub enum Action {
     CloseRight(usize),
     OpenSettings,
     OpenDownloads,
+    FindAllTabs(search::Query),
+    OpenHit(usize),
     Page(PageCommand),
     SwitchEngine(bool),
     Stop,
@@ -75,6 +80,34 @@ pub struct UiState {
     pub page_fullscreen: bool,
     pub downloads_open: bool,
     downloads_seen: u64,
+    pub results_open: bool,
+    results_seen: u64,
+    find_files: Option<FindFiles>,
+}
+
+pub struct FindFiles {
+    query: search::Query,
+    dir: String,
+    filters: String,
+    subfolders: bool,
+    hidden: bool,
+    error: Option<String>,
+}
+
+impl UiState {
+    pub fn editor_prefs(&self) -> codeview::Prefs {
+        codeview::Prefs {
+            tab_width: self.settings.tab_width.max(1),
+            spaces: match self.settings.indent.as_str() {
+                "spaces" => Some(true),
+                "tabs" => Some(false),
+                _ => None,
+            },
+            autocomplete: self.settings.autocomplete,
+            guides: self.settings.indent_guides,
+            dark: self.applied.map(|applied| applied.0).unwrap_or(false),
+        }
+    }
 }
 
 pub struct Frame {
@@ -128,9 +161,6 @@ fn truncate(text: &str, max: usize) -> String {
     }
 }
 
-fn key_event(key: Key, modifiers: Modifiers) -> egui::Event {
-    egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
-}
 
 fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool, hint: &str) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
@@ -235,7 +265,11 @@ fn tab_widget(ui: &mut egui::Ui, label: &str, loading: bool, selected: bool, chr
             egui::Stroke::new(2.0, visuals.selection.bg_fill),
         );
     }
-    let room = if chromium { 20 } else { 23 };
+    let (dirty, label) = match label.strip_prefix("● ") {
+        Some(rest) => (true, rest),
+        None => (false, label),
+    };
+    let room = if chromium { 20 } else if dirty { 21 } else { 23 };
     let text = if loading { format!("Loading… {}", truncate(label, room - 8)) } else { truncate(label, room) };
     if chromium {
         let badge = egui::Rect::from_center_size(close_rect.center() - egui::vec2(24.0, 0.0), egui::vec2(16.0, 15.0));
@@ -243,8 +277,14 @@ fn tab_widget(ui: &mut egui::Ui, label: &str, loading: bool, selected: bool, chr
         painter.text(badge.center(), egui::Align2::CENTER_CENTER, "C", egui::FontId::proportional(10.0), egui::Color32::from_rgb(0x9A, 0x34, 0x12));
     }
     let text_color = if selected { visuals.strong_text_color() } else { visuals.text_color() };
+    let text_left = if dirty {
+        painter.circle_filled(rect.left_center() + egui::vec2(15.0, 0.0), 3.5, visuals.selection.bg_fill);
+        24.0
+    } else {
+        12.0
+    };
     painter.text(
-        rect.left_center() + egui::vec2(12.0, 0.0),
+        rect.left_center() + egui::vec2(text_left, 0.0),
         egui::Align2::LEFT_CENTER,
         text,
         egui::FontId::proportional(13.0),
@@ -446,6 +486,157 @@ fn draw_page_menu(ctx: &Context, browser: &Browser, top: f32, state: &UiState, a
     }
     if let Some(command) = command {
         actions.push(Action::Page(command));
+    }
+}
+
+fn home_dir() -> String {
+    std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| "/".into())
+}
+
+fn find_files_state(browser: &Browser, query: search::Query) -> FindFiles {
+    let dir = browser
+        .active_editor()
+        .and_then(|editor| editor.path.as_ref().and_then(|path| path.parent()).map(|dir| dir.display().to_string()))
+        .unwrap_or_else(home_dir);
+    FindFiles { query, dir, filters: "*.*".into(), subfolders: true, hidden: false, error: None }
+}
+
+fn draw_find_files(ctx: &Context, browser: &Browser, state: &mut UiState) {
+    let Some(find) = state.find_files.as_mut() else {
+        return;
+    };
+    let mut open = true;
+    let mut start = false;
+    egui::Window::new("Find in Files")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 90.0))
+        .show(ctx, |ui| {
+            egui::Grid::new("mimir-find-files").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                ui.label("Find what");
+                let field = ui.add(egui::TextEdit::singleline(&mut find.query.text).desired_width(360.0));
+                if field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
+                    start = true;
+                }
+                ui.end_row();
+                ui.label("Files");
+                ui.add(egui::TextEdit::singleline(&mut find.filters).desired_width(360.0).hint_text("*.rs *.c *.h"));
+                ui.end_row();
+                ui.label("In folder");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut find.dir).desired_width(280.0));
+                    if ui.button("Browse...").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().set_title("Find in Folder").set_directory(&find.dir).pick_folder() {
+                            find.dir = dir.display().to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut find.subfolders, "Include subfolders");
+                ui.checkbox(&mut find.hidden, "Include hidden");
+                ui.checkbox(&mut find.query.match_case, "Match case");
+                ui.checkbox(&mut find.query.whole_word, "Whole word");
+                ui.checkbox(&mut find.query.regex, "Regular expression");
+            });
+            if let Some(error) = &find.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Find All").clicked() {
+                    start = true;
+                }
+                if browser.active_editor().is_some_and(|editor| editor.path.is_some()) && ui.button("Use This File's Folder").clicked() {
+                    if let Some(dir) = browser.active_editor().and_then(|editor| editor.path.as_ref().and_then(|path| path.parent()).map(|dir| dir.display().to_string())) {
+                        find.dir = dir;
+                    }
+                }
+            });
+        });
+    if start {
+        let wake_ctx = ctx.clone();
+        let result = search::find_in_files(
+            search::FilesSearch {
+                query: find.query.clone(),
+                dir: std::path::PathBuf::from(find.dir.trim()),
+                filters: find.filters.clone(),
+                subfolders: find.subfolders,
+                hidden: find.hidden,
+            },
+            std::sync::Arc::new(move || wake_ctx.request_repaint()),
+        );
+        match result {
+            Ok(()) => {
+                find.error = None;
+                open = false;
+                state.results_open = true;
+            },
+            Err(error) => find.error = Some(error),
+        }
+    }
+    if !open {
+        state.find_files = None;
+    }
+}
+
+fn draw_results(root: &mut egui::Ui, browser: &Browser, state: &mut UiState, actions: &mut Vec<Action>) {
+    let _ = browser;
+    let mut close = false;
+    Panel::bottom("mimir-search-results").resizable(true).default_size(220.0).min_size(90.0).show(root, |ui| {
+        search::with(|results| {
+            let Some(results) = results else {
+                return;
+            };
+            ui.horizontal(|ui| {
+                let files: std::collections::HashSet<String> = results
+                    .hits
+                    .iter()
+                    .map(|hit| match &hit.source {
+                        search::Source::Tab(id, _) => format!("tab{id}"),
+                        search::Source::File(path) => path.display().to_string(),
+                    })
+                    .collect();
+                ui.label(RichText::new(format!(
+                    "Search {}: {} hit{} in {} file{}{}",
+                    results.title,
+                    results.hits.len(),
+                    if results.hits.len() == 1 { "" } else { "s" },
+                    files.len(),
+                    if files.len() == 1 { "" } else { "s" },
+                    if results.running { format!(" (searching, {} files read)", results.searched) } else { String::new() }
+                )).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Close").clicked() {
+                        close = true;
+                    }
+                    if results.running && ui.small_button("Stop").clicked() {
+                        search::stop();
+                    }
+                });
+            });
+            ui.separator();
+            let row_height = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_height, results.hits.len(), |ui, range| {
+                for index in range {
+                    let hit = &results.hits[index];
+                    let source = match &hit.source {
+                        search::Source::Tab(_, title) => title.trim_start_matches("● ").to_string(),
+                        search::Source::File(path) => path.display().to_string(),
+                    };
+                    let text = format!("{}:{}  {}", source, hit.line + 1, hit.text);
+                    if ui.add(egui::Button::new(RichText::new(text).monospace().size(12.0)).frame_when_inactive(false).wrap_mode(egui::TextWrapMode::Truncate)).clicked() {
+                        actions.push(Action::OpenHit(index));
+                    }
+                }
+            });
+        });
+    });
+    if close {
+        state.results_open = false;
+        search::clear();
     }
 }
 
@@ -873,6 +1064,32 @@ fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<Str
         });
         changed |= ui.checkbox(&mut settings.ask_downloads, "Always ask where to save files").changed();
 
+        ui.add_space(18.0);
+        ui.label(RichText::new("Text Editor").strong().size(16.0));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Tab width");
+            for width in [2usize, 4, 8] {
+                changed |= ui.radio_value(&mut settings.tab_width, width, width.to_string()).changed();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Indent with");
+            changed |= ui.radio_value(&mut settings.indent, "auto".to_string(), "Whatever the file uses").changed();
+            changed |= ui.radio_value(&mut settings.indent, "spaces".to_string(), "Spaces").changed();
+            changed |= ui.radio_value(&mut settings.indent, "tabs".to_string(), "Tabs").changed();
+        });
+        changed |= ui.checkbox(&mut settings.autocomplete, "Suggest words while typing").changed();
+        changed |= ui.checkbox(&mut settings.indent_guides, "Show indent guides").changed();
+        ui.horizontal(|ui| {
+            ui.label("Autosave");
+            for (seconds, label) in [(0u64, "Off"), (30, "After 30 seconds"), (60, "After 1 minute"), (300, "After 5 minutes")] {
+                changed |= ui.radio_value(&mut settings.autosave, seconds, label).changed();
+            }
+        });
+        changed |= ui.checkbox(&mut settings.autosave_leave, "Also save when leaving Mimir's window").changed();
+        ui.label(RichText::new("Autosave writes files that already have a name; new files still ask where to save.").small());
+
         ui.add_space(24.0);
         if ui.button("Restore All Settings to Default").clicked() {
             *settings = Settings::default();
@@ -949,6 +1166,18 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     }
     if shortcut(ctx, Modifiers::COMMAND, Key::Q) {
         request_quit(browser, state, &mut actions);
+    }
+    if editor_active {
+        if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
+            actions.push(Action::SaveAs(active_index));
+        }
+        let save = browser.active_editor().is_some_and(|mut editor| editor.shortcuts(ctx));
+        if save {
+            actions.push(Action::Save(active_index));
+        }
+    }
+    if !editor_active && shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::F) {
+        state.find_files = Some(find_files_state(browser, search::Query::default()));
     }
     if shortcut(ctx, Modifiers::COMMAND, Key::L)
         || shortcut(ctx, Modifiers::ALT, Key::D)
@@ -1044,15 +1273,6 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     if shortcut(ctx, Modifiers::COMMAND, Key::Num9) {
         actions.push(Action::Activate(browser.count().saturating_sub(1)));
     }
-    if editor_active {
-        if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
-            actions.push(Action::SaveAs(active_index));
-        }
-        let save = browser.active_editor().is_some_and(|mut editor| editor.shortcuts(ctx));
-        if save {
-            actions.push(Action::Save(active_index));
-        }
-    }
 
     let mut top: f32 = 0.0;
 
@@ -1106,11 +1326,27 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     }
                     if item(ui, label, keys) {
                         if editor_active {
-                            match key {
-                                Key::X => ctx.input_mut(|input| input.events.push(egui::Event::Cut)),
-                                Key::C => ctx.input_mut(|input| input.events.push(egui::Event::Copy)),
-                                Key::V => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
-                                other => ctx.input_mut(|input| input.events.push(key_event(other, Modifiers::COMMAND))),
+                            if let Some(mut editor) = browser.active_editor() {
+                                match key {
+                                    Key::X | Key::C => {
+                                        let text = editor.view.selected_text();
+                                        if !text.is_empty() {
+                                            ctx.copy_text(text);
+                                            if key == Key::X {
+                                                let (start, end) = editor.view.selection();
+                                                editor.view.replace_range(start, end, "");
+                                            }
+                                        }
+                                        editor.view.focus = true;
+                                    },
+                                    Key::V => {
+                                        editor.view.focus = true;
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                                    },
+                                    Key::Z => editor.command("undo"),
+                                    Key::Y => editor.command("redo"),
+                                    _ => editor.command("select_all"),
+                                }
                             }
                         } else {
                             actions.push(Action::PageShortcut(letter));
@@ -1130,13 +1366,50 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         }
                     }
                     if item(ui, "Go to Line...", "Ctrl+G") {
-                        ctx.input_mut(|input| input.events.push(key_event(Key::G, Modifiers::COMMAND)));
+                        if let Some(mut editor) = browser.active_editor() {
+                            editor.command("goto");
+                        }
                     }
+                    if item(ui, "Find in All Open Files", "") {
+                        if let Some(editor) = browser.active_editor() {
+                            actions.push(Action::FindAllTabs(editor.find_all_tabs_query()));
+                        }
+                    }
+                    ui.separator();
+                    let commands: [(&str, &str, &str); 12] = [
+                        ("Toggle Comment", "Ctrl+/", "comment"),
+                        ("Duplicate Line or Selection", "Ctrl+D", "duplicate"),
+                        ("Delete Line", "Ctrl+Shift+L", "delete_line"),
+                        ("Move Line Up", "Alt+Up", "line_up"),
+                        ("Move Line Down", "Alt+Down", "line_down"),
+                        ("UPPERCASE", "Ctrl+Shift+U", "upper"),
+                        ("lowercase", "Ctrl+Alt+U", "lower"),
+                        ("Suggest Words", "Ctrl+Space", "complete"),
+                        ("Fold Block", "Ctrl+Shift+[", "fold"),
+                        ("Unfold Block", "Ctrl+Shift+]", "unfold"),
+                        ("Fold All", "Alt+0", "fold_all"),
+                        ("Unfold All", "Alt+Shift+0", "unfold_all"),
+                    ];
+                    for (index, (label, keys, command)) in commands.into_iter().enumerate() {
+                        if index == 5 || index == 8 {
+                            ui.separator();
+                        }
+                        if item(ui, label, keys) {
+                            if let Some(mut editor) = browser.active_editor() {
+                                editor.command(command);
+                            }
+                        }
+                    }
+                    ui.separator();
                 } else {
                     if item_if(ui, active.is_some(), "Find in Page...", "Ctrl+F") {
                         state.find_open = true;
                         state.find_focus = true;
                     }
+                }
+                if item(ui, "Find in Files...", "Ctrl+Shift+F") {
+                    let query = browser.active_editor().map(|editor| editor.find_all_tabs_query()).unwrap_or_default();
+                    state.find_files = Some(find_files_state(browser, query));
                 }
                 if item(ui, "Settings", "") {
                     actions.push(Action::OpenSettings);
@@ -1153,6 +1426,28 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     if item_if(ui, editor_has_path && editor_is_html, "Open in Browser Tab", "") {
                         actions.push(Action::OpenInBrowser);
                     }
+                    let current_language = browser.active_editor().map(|editor| editor.language_name()).unwrap_or("Normal text");
+                    ui.menu_button("Language", |ui| {
+                        let mut chosen = None;
+                        if ui.selectable_label(current_language == "Normal text", "Normal text").clicked() {
+                            chosen = Some("Normal text");
+                        }
+                        for (letter, names) in languages::menu_groups() {
+                            ui.menu_button(letter.to_string(), |ui| {
+                                for name in names {
+                                    if ui.selectable_label(current_language == name, name).clicked() {
+                                        chosen = Some(name);
+                                    }
+                                }
+                            });
+                        }
+                        if let Some(name) = chosen {
+                            if let Some(mut editor) = browser.active_editor() {
+                                editor.set_language(name);
+                            }
+                            ui.close();
+                        }
+                    });
                 } else {
                     if item(ui, "Reload", "Ctrl+R") {
                         actions.push(Action::Reload);
@@ -1504,11 +1799,44 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         }
     }
 
+    let generation = search::generation();
+    if generation != state.results_seen {
+        state.results_seen = generation;
+        if search::with(|results| results.is_some()) {
+            state.results_open = true;
+        }
+    }
+    if state.results_open && search::with(|results| results.is_some()) {
+        draw_results(root, browser, state, &mut actions);
+    }
+    draw_find_files(ctx, browser, state);
+
     let mut page_visible = false;
     if editor_active {
         egui::CentralPanel::default().show(root, |ui| {
+            let prefs = state.editor_prefs();
             if let Some(mut editor) = browser.active_editor() {
-                editor.show(ui);
+                editor.show(ui, &prefs);
+                match editor.take_request() {
+                    Some(crate::editor::Request::FindAllTabs(query)) => actions.push(Action::FindAllTabs(query)),
+                    Some(crate::editor::Request::FindInFiles(query)) => {
+                        let dir = editor.path.as_ref().and_then(|path| path.parent()).map(|dir| dir.display().to_string());
+                        let mut find = FindFiles {
+                            query,
+                            dir: String::new(),
+                            filters: "*.*".into(),
+                            subfolders: true,
+                            hidden: false,
+                            error: None,
+                        };
+                        find.dir = dir.or_else(|| state.find_files.as_ref().map(|old| old.dir.clone())).unwrap_or_else(home_dir);
+                        state.find_files = Some(find);
+                    },
+                    None => {},
+                }
+            }
+            if state.settings.autosave > 0 && browser.dirty_editors() > 0 {
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
             }
         });
     } else if browser.downloads_active() {

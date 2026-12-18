@@ -247,6 +247,58 @@ impl Browser {
         self.window.request_redraw();
     }
 
+    pub fn editor_documents(&self) -> Vec<(u64, String, String)> {
+        self.tabs
+            .borrow()
+            .iter()
+            .filter_map(|tab| match &tab.content {
+                Content::Editor(editor) => Some((editor.id, editor.title(), editor.text())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn activate_editor(&self, id: u64) -> bool {
+        let index = self.tabs.borrow().iter().position(|tab| matches!(&tab.content, Content::Editor(editor) if editor.id == id));
+        match index {
+            Some(index) => {
+                self.activate(index);
+                true
+            },
+            None => false,
+        }
+    }
+
+    pub fn activate_path(&self, path: &Path) -> bool {
+        let wanted = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let index = self.tabs.borrow().iter().position(|tab| match &tab.content {
+            Content::Editor(editor) => editor.path.as_ref().is_some_and(|own| std::fs::canonicalize(own).unwrap_or_else(|_| own.clone()) == wanted),
+            _ => false,
+        });
+        match index {
+            Some(index) => {
+                self.activate(index);
+                true
+            },
+            None => false,
+        }
+    }
+
+    pub fn autosave(&self, seconds: u64, now: bool) -> Vec<String> {
+        let mut problems = Vec::new();
+        for tab in self.tabs.borrow_mut().iter_mut() {
+            if let Content::Editor(editor) = &mut tab.content {
+                let due = if now { editor.dirty && editor.path.is_some() } else { editor.autosave_due(seconds) };
+                if due {
+                    if let Err(error) = editor.autosave() {
+                        problems.push(format!("Could not autosave {}: {error}", editor.title()));
+                    }
+                }
+            }
+        }
+        problems
+    }
+
     pub fn open_downloads(&self) {
         let existing = self.tabs.borrow().iter().position(|tab| matches!(tab.content, Content::Downloads));
         match existing {
