@@ -4,12 +4,16 @@
 mod app;
 mod bookmarks;
 mod browser;
+mod chromium;
 mod editor;
 mod keys;
 mod settings;
 mod ui;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(code) = chromium::run_subprocess() {
+        std::process::exit(code);
+    }
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| "could not set up the TLS provider")?;

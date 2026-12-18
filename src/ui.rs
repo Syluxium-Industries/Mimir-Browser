@@ -35,6 +35,8 @@ pub enum Action {
     CloseOthers(usize),
     CloseRight(usize),
     OpenSettings,
+    SwitchEngine(bool),
+    Stop,
     Zoom(i32),
     Find(i32),
     EndFind,
@@ -206,7 +208,7 @@ enum TabClick {
     Close,
 }
 
-fn tab_widget(ui: &mut egui::Ui, label: &str, loading: bool, selected: bool) -> (TabClick, egui::Response) {
+fn tab_widget(ui: &mut egui::Ui, label: &str, loading: bool, selected: bool, chromium: bool) -> (TabClick, egui::Response) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(200.0, 30.0), egui::Sense::click());
     let close_rect = egui::Rect::from_center_size(rect.right_center() - egui::vec2(16.0, 0.0), egui::vec2(20.0, 20.0));
     let over_close = ui.input(|input| input.pointer.hover_pos()).is_some_and(|pos| close_rect.contains(pos));
@@ -226,7 +228,13 @@ fn tab_widget(ui: &mut egui::Ui, label: &str, loading: bool, selected: bool) -> 
             egui::Stroke::new(2.0, visuals.selection.bg_fill),
         );
     }
-    let text = if loading { format!("Loading… {}", truncate(label, 15)) } else { truncate(label, 23) };
+    let room = if chromium { 20 } else { 23 };
+    let text = if loading { format!("Loading… {}", truncate(label, room - 8)) } else { truncate(label, room) };
+    if chromium {
+        let badge = egui::Rect::from_center_size(close_rect.center() - egui::vec2(24.0, 0.0), egui::vec2(16.0, 15.0));
+        painter.rect_filled(badge, 3.0, egui::Color32::from_rgb(0xFF, 0xED, 0xD5));
+        painter.text(badge.center(), egui::Align2::CENTER_CENTER, "C", egui::FontId::proportional(10.0), egui::Color32::from_rgb(0x9A, 0x34, 0x12));
+    }
     let text_color = if selected { visuals.strong_text_color() } else { visuals.text_color() };
     painter.text(
         rect.left_center() + egui::vec2(12.0, 0.0),
@@ -542,18 +550,19 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         state.applied = Some(wanted);
     }
     let mut settings_changed = false;
-    if let Some(url) = browser.active().and_then(|webview| webview.url()).filter(|url| url.as_str() != "about:blank") {
+    let page = browser.page_state();
+    if let Some(url) = page.url.clone() {
         state.last_page = Some(url.to_string());
     }
-    let active = browser.active();
+    let active = page.web.then_some(());
     let active_index = browser.active_index();
     let editor_active = browser.active_editor().is_some();
     let (editor_has_path, editor_is_html) = browser
         .active_editor()
         .map(|editor| (editor.path.is_some(), editor.is_html()))
         .unwrap_or((false, false));
-    let can_back = active.as_ref().is_some_and(|webview| webview.can_go_back());
-    let can_forward = active.as_ref().is_some_and(|webview| webview.can_go_forward());
+    let can_back = page.can_back;
+    let can_forward = page.can_forward;
 
     if shortcut(ctx, Modifiers::COMMAND, Key::T) {
         actions.push(Action::NewTab);
@@ -609,6 +618,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         actions.push(Action::Zoom(0));
     }
     if !editor_active && active.is_some() {
+        if page.chromium && page.loading && shortcut(ctx, Modifiers::NONE, Key::Escape) {
+            actions.push(Action::Stop);
+        }
         if shortcut(ctx, Modifiers::COMMAND, Key::F) {
             state.find_open = true;
             state.find_focus = true;
@@ -771,7 +783,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     if item(ui, "Reload", "Ctrl+R") {
                         actions.push(Action::Reload);
                     }
-                    later(ui, "Stop", "Esc");
+                    if item_if(ui, page.chromium && page.loading, "Stop", "Esc") {
+                        actions.push(Action::Stop);
+                    }
                 }
                 ui.separator();
                 if item(ui, "Zoom In", "Ctrl++") {
@@ -812,7 +826,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 later(ui, "Clear Recent History...", "Ctrl+Shift+Del");
             });
             ui.menu_button("Bookmarks", |ui| {
-                let current = active.as_ref().and_then(|webview| webview.url()).filter(|url| url.as_str() != "about:blank");
+                let current = page.url.clone();
                 let marked = current.as_ref().is_some_and(|url| state.bookmarks.contains(url));
                 if item_if(ui, current.is_some(), if marked { "Remove Bookmark" } else { "Bookmark This Page" }, "Ctrl+D") {
                     actions.push(Action::ToggleBookmark(active_index));
@@ -832,9 +846,19 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             });
             ui.menu_button("Tools", |ui| {
                 later(ui, "Downloads", "Ctrl+J");
-                ui.menu_button("Site Engine", |ui| {
-                    ui.add_enabled(false, Button::new("✔ Servo (default)"));
-                    later(ui, "Chromium for this site", "");
+                ui.add_enabled_ui(page.web, |ui| {
+                    ui.menu_button("Site Engine", |ui| {
+                        let mut chromium = page.chromium;
+                        if ui.radio_value(&mut chromium, false, "Servo (default)").clicked() && page.chromium {
+                            actions.push(Action::SwitchEngine(false));
+                            ui.close();
+                        }
+                        if ui.radio_value(&mut chromium, true, "Chromium for this site").clicked() && !page.chromium {
+                            actions.push(Action::SwitchEngine(true));
+                            ui.close();
+                        }
+                        ui.label(RichText::new("Mimir remembers the choice for the whole site.").small());
+                    });
                 });
                 later(ui, "Clear Cookies for This Site", "");
                 ui.separator();
@@ -868,7 +892,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let count = infos.len();
                         for (index, info) in infos.iter().enumerate() {
-                            let (click, response) = tab_widget(ui, &info.label, info.loading, index == active_index);
+                            let (click, response) = tab_widget(ui, &info.label, info.loading, index == active_index, info.chromium);
                             match click {
                                 TabClick::Select => actions.push(Action::Activate(index)),
                                 TabClick::Close => request_close(browser, state, &mut actions, index),
@@ -936,9 +960,10 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         }
                     }
                     if state.settings.show_reload {
-                        let loading = active.as_ref().is_some_and(browser::is_loading);
-                        if loading {
-                            icon_button(ui, Icon::Stop, false, "Stop (not built yet)");
+                        if page.loading {
+                            if icon_button(ui, Icon::Stop, page.chromium, if page.chromium { "Stop (Esc)" } else { "Stop is not available in Servo yet" }) {
+                                actions.push(Action::Stop);
+                            }
                         } else if icon_button(ui, Icon::Reload, active.is_some(), "Reload (Ctrl+R)") {
                             actions.push(Action::Reload);
                         }
@@ -946,7 +971,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     if state.settings.show_home && icon_button(ui, Icon::Home, true, "Home (Alt+Home)") {
                         actions.push(Action::Home);
                     }
-                    let current = active.as_ref().and_then(|webview| webview.url()).filter(|url| url.as_str() != "about:blank");
+                    let current = page.url.clone();
                     let marked = current.as_ref().is_some_and(|url| state.bookmarks.contains(url));
                     if ctx.memory(|memory| memory.has_focus(location_id)) {
                         let completions: [(Modifiers, &'static str); 3] = [
@@ -969,7 +994,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                             ctx.memory_mut(|memory| memory.surrender_focus(location_id));
                         }
                     }
-                    let zoom = active.as_ref().map(|webview| webview.page_zoom()).unwrap_or(1.0);
+                    let zoom = page.zoom;
                     let zoom_width = if (zoom - 1.0).abs() > 0.001 { 58.0 } else { 0.0 };
                     let field = ui.add_sized(
                         [ui.available_width() - if state.settings.show_star { 36.0 } else { 0.0 } - zoom_width, 26.0],
@@ -1027,8 +1052,8 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     }
 
     if !state.editing {
-        state.location = if let Some(webview) = active.as_ref() {
-            webview.url().map(|url| browser::display_url(&url)).unwrap_or_default()
+        state.location = if page.web {
+            page.url.as_ref().map(browser::display_url).unwrap_or_default()
         } else if let Some(editor) = browser.active_editor() {
             editor.path.as_ref().map(|path| path.display().to_string()).unwrap_or_default()
         } else {
@@ -1063,7 +1088,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 if ui.checkbox(&mut state.find_case, "Match case").changed() {
                     actions.push(Action::Find(1));
                 }
-                match browser.find_status.get() {
+                match browser.find_result() {
                     Some((0, _)) if !state.find_text.is_empty() => {
                         ui.label(RichText::new("Not found").color(ui.style().visuals.error_fg_color));
                     },

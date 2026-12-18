@@ -205,3 +205,53 @@ pub fn load_session() -> Vec<Url> {
         .map(|text| text.lines().filter_map(|line| Url::parse(line.trim()).ok()).collect())
         .unwrap_or_default()
 }
+
+pub struct ChromiumSites {
+    hosts: Vec<String>,
+}
+
+impl ChromiumSites {
+    pub fn load() -> Self {
+        let saved = config_dir().and_then(|dir| std::fs::read_to_string(dir.join("chromium-sites.txt")).ok());
+        let hosts = match saved {
+            Some(text) => text.lines().map(|line| line.trim().to_lowercase()).filter(|line| !line.is_empty()).collect(),
+            None => vec!["youtube.com".into(), "youtu.be".into(), "youtube-nocookie.com".into()],
+        };
+        Self { hosts }
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let dir = config_dir().ok_or("no folder for settings was found")?;
+        let text: String = self.hosts.iter().map(|host| format!("{host}\n")).collect();
+        write_atomic(&dir.join("chromium-sites.txt"), &text)
+    }
+
+    fn site(url: &Url) -> Option<String> {
+        let host = url.host_str()?.to_lowercase();
+        Some(host.strip_prefix("www.").unwrap_or(&host).to_string())
+    }
+
+    pub fn wants_chromium(&self, url: &Url) -> bool {
+        let Some(host) = url.host_str().map(str::to_lowercase) else {
+            return false;
+        };
+        self.hosts.iter().any(|site| host == *site || host.ends_with(&format!(".{site}")))
+    }
+
+    pub fn set(&mut self, url: &Url, chromium: bool) -> Result<(), String> {
+        let Some(site) = Self::site(url) else {
+            return Ok(());
+        };
+        if chromium {
+            if !self.wants_chromium(url) {
+                self.hosts.push(site);
+            }
+        } else {
+            self.hosts.retain(|existing| {
+                let host = url.host_str().map(str::to_lowercase).unwrap_or_default();
+                !(host == *existing || host.ends_with(&format!(".{existing}")))
+            });
+        }
+        self.save()
+    }
+}

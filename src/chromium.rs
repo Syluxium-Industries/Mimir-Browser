@@ -1,0 +1,790 @@
+// Copyright (c) 2026 Syluxium Industries
+// SPDX-License-Identifier: MPL-2.0
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cef::args::Args;
+use cef::*;
+use url::Url;
+use winit::window::CursorIcon;
+
+const SHIFT: u32 = 2;
+const CONTROL: u32 = 4;
+const ALT: u32 = 8;
+const LEFT_BUTTON: u32 = 16;
+const MIDDLE_BUTTON: u32 = 32;
+const RIGHT_BUTTON: u32 = 64;
+
+static STARTED: AtomicBool = AtomicBool::new(false);
+static OPEN_BROWSERS: AtomicUsize = AtomicUsize::new(0);
+
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+struct MimirApp {
+    pump_due: Arc<Mutex<Option<Instant>>>,
+    wake: Option<Wake>,
+}
+
+wrap_app! {
+    struct AppBuilder {
+        app: MimirApp,
+    }
+
+    impl App {
+        fn on_before_command_line_processing(
+            &self,
+            _process_type: Option<&CefStringUtf16>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            if let Some(command_line) = command_line {
+                for switch in ["no-startup-window", "noerrdialogs", "disable-background-networking", "use-mock-keychain"] {
+                    command_line.append_switch(Some(&switch.into()));
+                }
+            }
+        }
+
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(PumpBuilder::new(self.app.clone()))
+        }
+    }
+}
+
+wrap_browser_process_handler! {
+    struct PumpBuilder {
+        app: MimirApp,
+    }
+
+    impl BrowserProcessHandler {
+        fn on_schedule_message_pump_work(&self, delay_ms: i64) {
+            let due = Instant::now() + Duration::from_millis(delay_ms.max(0) as u64);
+            if let Ok(mut slot) = self.app.pump_due.lock() {
+                if slot.is_none_or(|current| due < current) {
+                    *slot = Some(due);
+                }
+            }
+            if let Some(wake) = &self.app.wake {
+                wake();
+            }
+        }
+    }
+}
+
+pub fn run_subprocess() -> Option<i32> {
+    let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+    let args = Args::new();
+    let mut app = AppBuilder::new(MimirApp { pump_due: Arc::default(), wake: None });
+    let code = execute_process(Some(args.as_main_args()), Some(&mut app), std::ptr::null_mut());
+    (code >= 0).then_some(code)
+}
+
+pub fn runtime_dir() -> Option<PathBuf> {
+    let has_library = |dir: &PathBuf| dir.join(if cfg!(windows) { "libcef.dll" } else { "libcef.so" }).is_file();
+    if let Some(dir) = std::env::var_os("MIMIR_CEF_DIR").map(PathBuf::from).filter(has_library) {
+        return Some(dir);
+    }
+    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)).filter(has_library) {
+        return Some(dir);
+    }
+    option_env!("MIMIR_CEF_RUNTIME").map(PathBuf::from).filter(has_library)
+}
+
+pub fn start(pump_due: Arc<Mutex<Option<Instant>>>, wake: Wake) -> Result<(), String> {
+    if STARTED.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let runtime = runtime_dir().ok_or("Chromium's files were not found next to Mimir")?;
+    let cache = crate::bookmarks::data_dir().map(|dir| dir.join("chromium")).ok_or("no folder for Chromium's data was found")?;
+    std::fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
+    let runtime = runtime.to_string_lossy().into_owned();
+    let settings = Settings {
+        windowless_rendering_enabled: true as _,
+        external_message_pump: true as _,
+        resources_dir_path: runtime.as_str().into(),
+        locales_dir_path: format!("{runtime}/locales").as_str().into(),
+        root_cache_path: cache.to_string_lossy().as_ref().into(),
+        cache_path: cache.join("default").to_string_lossy().as_ref().into(),
+        persist_session_cookies: true as _,
+        log_severity: LogSeverity::ERROR,
+        ..Default::default()
+    };
+    let args = Args::new();
+    let mut app = AppBuilder::new(MimirApp { pump_due, wake: Some(wake) });
+    if initialize(Some(args.as_main_args()), Some(&settings), Some(&mut app), std::ptr::null_mut()) != 1 {
+        return Err("Chromium could not start".into());
+    }
+    STARTED.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+pub fn started() -> bool {
+    STARTED.load(Ordering::SeqCst)
+}
+
+pub fn pump() {
+    if started() {
+        do_message_loop_work();
+    }
+}
+
+pub fn stop() {
+    if !started() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while OPEN_BROWSERS.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        do_message_loop_work();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    shutdown();
+    STARTED.store(false, Ordering::SeqCst);
+}
+
+#[derive(Default)]
+struct Frame {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    popup: Option<(Rect, u32, u32, Vec<u8>)>,
+    popup_rect: Option<Rect>,
+    dirty: bool,
+}
+
+pub struct Shared {
+    size: Cell<(i32, i32)>,
+    scale: Cell<f32>,
+    frame: RefCell<Frame>,
+    pub title: RefCell<String>,
+    pub url: RefCell<Option<Url>>,
+    pub loading: Cell<bool>,
+    pub can_back: Cell<bool>,
+    pub can_forward: Cell<bool>,
+    pub cursor: Cell<Option<CursorIcon>>,
+    pub opened: RefCell<Vec<(Url, bool)>>,
+    pub find: Cell<Option<(usize, usize)>>,
+    pub source: RefCell<Option<String>>,
+    redraw: Wake,
+}
+
+#[derive(Clone)]
+struct Handlers {
+    shared: Rc<Shared>,
+}
+
+wrap_render_handler! {
+    struct RenderBuilder {
+        handlers: Handlers,
+    }
+
+    impl RenderHandler {
+        fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
+            if let Some(rect) = rect {
+                let (width, height) = self.handlers.shared.size.get();
+                rect.x = 0;
+                rect.y = 0;
+                rect.width = width.max(1);
+                rect.height = height.max(1);
+            }
+        }
+
+        fn screen_info(&self, _browser: Option<&mut Browser>, screen_info: Option<&mut ScreenInfo>) -> ::std::os::raw::c_int {
+            match screen_info {
+                Some(info) => {
+                    info.device_scale_factor = self.handlers.shared.scale.get();
+                    true as _
+                },
+                None => false as _,
+            }
+        }
+
+        fn on_popup_show(&self, _browser: Option<&mut Browser>, show: ::std::os::raw::c_int) {
+            let mut frame = self.handlers.shared.frame.borrow_mut();
+            if show == 0 {
+                frame.popup = None;
+                frame.popup_rect = None;
+            }
+            frame.dirty = true;
+            (self.handlers.shared.redraw)();
+        }
+
+        fn on_popup_size(&self, _browser: Option<&mut Browser>, rect: Option<&Rect>) {
+            if let Some(rect) = rect {
+                self.handlers.shared.frame.borrow_mut().popup_rect = Some(rect.clone());
+            }
+        }
+
+        fn on_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            _dirty_rects: Option<&[Rect]>,
+            buffer: *const u8,
+            width: ::std::os::raw::c_int,
+            height: ::std::os::raw::c_int,
+        ) {
+            if buffer.is_null() || width <= 0 || height <= 0 {
+                return;
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(buffer, width as usize * height as usize * 4) };
+            let mut frame = self.handlers.shared.frame.borrow_mut();
+            if type_ == PaintElementType::POPUP {
+                if let Some(rect) = frame.popup_rect.clone() {
+                    frame.popup = Some((rect, width as u32, height as u32, bytes.to_vec()));
+                }
+            } else {
+                frame.width = width as u32;
+                frame.height = height as u32;
+                frame.pixels.clear();
+                frame.pixels.extend_from_slice(bytes);
+            }
+            frame.dirty = true;
+            drop(frame);
+            (self.handlers.shared.redraw)();
+        }
+    }
+}
+
+wrap_display_handler! {
+    struct DisplayBuilder {
+        handlers: Handlers,
+    }
+
+    impl DisplayHandler {
+        fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut cef::Frame>, url: Option<&CefString>) {
+            let main = frame.map(|frame| frame.is_main() != 0).unwrap_or(true);
+            if main {
+                *self.handlers.shared.url.borrow_mut() = url.and_then(|url| Url::parse(&url.to_string()).ok());
+                (self.handlers.shared.redraw)();
+            }
+        }
+
+        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+            *self.handlers.shared.title.borrow_mut() = title.map(|title| title.to_string()).unwrap_or_default();
+            (self.handlers.shared.redraw)();
+        }
+
+        fn on_cursor_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            _cursor: ::std::os::raw::c_ulong,
+            type_: CursorType,
+            _custom_cursor_info: Option<&CursorInfo>,
+        ) -> ::std::os::raw::c_int {
+            let icon = if type_ == CursorType::HAND {
+                CursorIcon::Pointer
+            } else if type_ == CursorType::IBEAM {
+                CursorIcon::Text
+            } else if type_ == CursorType::WAIT {
+                CursorIcon::Wait
+            } else if type_ == CursorType::CROSS {
+                CursorIcon::Crosshair
+            } else if type_ == CursorType::HELP {
+                CursorIcon::Help
+            } else {
+                CursorIcon::Default
+            };
+            self.handlers.shared.cursor.set(Some(icon));
+            (self.handlers.shared.redraw)();
+            true as _
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct LoadBuilder {
+        handlers: Handlers,
+    }
+
+    impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            is_loading: ::std::os::raw::c_int,
+            can_go_back: ::std::os::raw::c_int,
+            can_go_forward: ::std::os::raw::c_int,
+        ) {
+            let shared = &self.handlers.shared;
+            shared.loading.set(is_loading != 0);
+            shared.can_back.set(can_go_back != 0);
+            shared.can_forward.set(can_go_forward != 0);
+            (shared.redraw)();
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct LifeSpanBuilder {
+        handlers: Handlers,
+    }
+
+    impl LifeSpanHandler {
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut cef::Frame>,
+            _popup_id: ::std::os::raw::c_int,
+            target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            _user_gesture: ::std::os::raw::c_int,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(url) = target_url.and_then(|url| Url::parse(&url.to_string()).ok()) {
+                let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB;
+                self.handlers.shared.opened.borrow_mut().push((url, background));
+                (self.handlers.shared.redraw)();
+            }
+            true as _
+        }
+
+        fn on_after_created(&self, _browser: Option<&mut Browser>) {
+            OPEN_BROWSERS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            OPEN_BROWSERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+wrap_find_handler! {
+    struct FindBuilder {
+        handlers: Handlers,
+    }
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            _identifier: ::std::os::raw::c_int,
+            count: ::std::os::raw::c_int,
+            _selection_rect: Option<&Rect>,
+            active_match_ordinal: ::std::os::raw::c_int,
+            _final_update: ::std::os::raw::c_int,
+        ) {
+            self.handlers.shared.find.set(Some((active_match_ordinal.max(0) as usize, count.max(0) as usize)));
+            (self.handlers.shared.redraw)();
+        }
+    }
+}
+
+wrap_client! {
+    struct ClientBuilder {
+        render: RenderHandler,
+        display: DisplayHandler,
+        load: LoadHandler,
+        life_span: LifeSpanHandler,
+        find: FindHandler,
+    }
+
+    impl Client {
+        fn render_handler(&self) -> Option<RenderHandler> {
+            Some(self.render.clone())
+        }
+
+        fn display_handler(&self) -> Option<DisplayHandler> {
+            Some(self.display.clone())
+        }
+
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(self.load.clone())
+        }
+
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(self.life_span.clone())
+        }
+
+        fn find_handler(&self) -> Option<FindHandler> {
+            Some(self.find.clone())
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SourceVisitor {
+    shared: Rc<Shared>,
+}
+
+wrap_string_visitor! {
+    struct SourceBuilder {
+        visitor: SourceVisitor,
+    }
+
+    impl CefStringVisitor {
+        fn visit(&self, string: Option<&CefString>) {
+            *self.visitor.shared.source.borrow_mut() = Some(string.map(|text| text.to_string()).unwrap_or_default());
+            (self.visitor.shared.redraw)();
+        }
+    }
+}
+
+pub struct Page {
+    browser: Browser,
+    pub shared: Rc<Shared>,
+    texture: RefCell<Option<egui::TextureHandle>>,
+    zoom: Cell<f32>,
+}
+
+impl Page {
+    pub fn new(url: &Url, scale: f32, redraw: Wake) -> Result<Self, String> {
+        let shared = Rc::new(Shared {
+            size: Cell::new((1024, 700)),
+            scale: Cell::new(scale),
+            frame: RefCell::default(),
+            title: RefCell::default(),
+            url: RefCell::new(Some(url.clone())),
+            loading: Cell::new(true),
+            can_back: Cell::new(false),
+            can_forward: Cell::new(false),
+            cursor: Cell::new(None),
+            opened: RefCell::default(),
+            find: Cell::new(None),
+            source: RefCell::new(None),
+            redraw,
+        });
+        let handlers = Handlers { shared: shared.clone() };
+        let mut client = ClientBuilder::new(
+            RenderBuilder::new(handlers.clone()),
+            DisplayBuilder::new(handlers.clone()),
+            LoadBuilder::new(handlers.clone()),
+            LifeSpanBuilder::new(handlers.clone()),
+            FindBuilder::new(handlers),
+        );
+        let window_info = WindowInfo { windowless_rendering_enabled: true as _, ..Default::default() };
+        let settings = BrowserSettings { windowless_frame_rate: 60, ..Default::default() };
+        let browser = browser_host_create_browser_sync(
+            Some(&window_info),
+            Some(&mut client),
+            Some(&url.as_str().into()),
+            Some(&settings),
+            None,
+            None,
+        )
+        .ok_or("Chromium could not open the page")?;
+        Ok(Self { browser, shared, texture: RefCell::new(None), zoom: Cell::new(1.0) })
+    }
+
+    fn host(&self) -> Option<BrowserHost> {
+        self.browser.host()
+    }
+
+    pub fn url(&self) -> Option<Url> {
+        self.shared.url.borrow().clone()
+    }
+
+    pub fn title(&self) -> String {
+        self.shared.title.borrow().clone()
+    }
+
+    pub fn load(&self, url: &Url) {
+        if let Some(frame) = self.browser.main_frame() {
+            frame.load_url(Some(&url.as_str().into()));
+        }
+    }
+
+    pub fn back(&self) {
+        self.browser.go_back();
+    }
+
+    pub fn forward(&self) {
+        self.browser.go_forward();
+    }
+
+    pub fn reload(&self) {
+        self.browser.reload();
+    }
+
+    pub fn stop(&self) {
+        self.browser.stop_load();
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.zoom.get()
+    }
+
+    pub fn set_zoom(&self, factor: f32) {
+        self.zoom.set(factor);
+        if let Some(host) = self.host() {
+            host.set_zoom_level((factor as f64).ln() / 1.2f64.ln());
+        }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        if let Some(host) = self.host() {
+            host.was_hidden((!visible) as _);
+            host.set_focus(visible as _);
+        }
+    }
+
+    pub fn focus(&self) {
+        if let Some(host) = self.host() {
+            host.set_focus(true as _);
+        }
+    }
+
+    pub fn find(&self, text: &str, forward: bool, match_case: bool) {
+        if let Some(host) = self.host() {
+            if text.is_empty() {
+                host.stop_finding(true as _);
+                self.shared.find.set(None);
+            } else {
+                host.find(Some(&text.into()), forward as _, match_case as _, true as _);
+            }
+        }
+    }
+
+    pub fn end_find(&self) {
+        if let Some(host) = self.host() {
+            host.stop_finding(true as _);
+        }
+        self.shared.find.set(None);
+    }
+
+    pub fn request_source(&self) {
+        if let Some(frame) = self.browser.main_frame() {
+            let mut visitor = SourceBuilder::new(SourceVisitor { shared: self.shared.clone() });
+            frame.source(Some(&mut visitor));
+        }
+    }
+
+    pub fn resize(&self, width: i32, height: i32, scale: f32) {
+        let size = (width.max(1), height.max(1));
+        let scale_changed = (self.shared.scale.get() - scale).abs() > 0.001;
+        if self.shared.size.get() != size || scale_changed {
+            self.shared.size.set(size);
+            self.shared.scale.set(scale);
+            if let Some(host) = self.host() {
+                if scale_changed {
+                    host.notify_screen_info_changed();
+                }
+                host.was_resized();
+            }
+        }
+    }
+
+    pub fn texture(&self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        let mut frame = self.shared.frame.borrow_mut();
+        if frame.dirty && frame.width > 0 {
+            frame.dirty = false;
+            let (width, height) = (frame.width as usize, frame.height as usize);
+            let mut rgba = frame.pixels.clone();
+            if let Some((rect, popup_width, popup_height, popup)) = &frame.popup {
+                let scale = self.shared.scale.get();
+                let left = (rect.x as f32 * scale).round() as isize;
+                let top = (rect.y as f32 * scale).round() as isize;
+                for row in 0..*popup_height as isize {
+                    let y = top + row;
+                    if y < 0 || y >= height as isize {
+                        continue;
+                    }
+                    for column in 0..*popup_width as isize {
+                        let x = left + column;
+                        if x < 0 || x >= width as isize {
+                            continue;
+                        }
+                        let source = ((row * *popup_width as isize + column) * 4) as usize;
+                        let target = ((y * width as isize + x) * 4) as usize;
+                        rgba[target..target + 4].copy_from_slice(&popup[source..source + 4]);
+                    }
+                }
+            }
+            for pixel in rgba.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+            let mut texture = self.texture.borrow_mut();
+            match texture.as_mut() {
+                Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
+                None => *texture = Some(ctx.load_texture("mimir-chromium-page", image, egui::TextureOptions::LINEAR)),
+            }
+        }
+        self.texture.borrow().clone()
+    }
+
+    fn mouse(&self, x: f32, y: f32, modifiers: u32) -> MouseEvent {
+        let scale = self.shared.scale.get();
+        MouseEvent { x: (x / scale) as i32, y: (y / scale) as i32, modifiers }
+    }
+
+    pub fn mouse_move(&self, x: f32, y: f32, modifiers: u32) {
+        if let Some(host) = self.host() {
+            host.send_mouse_move_event(Some(&self.mouse(x, y, modifiers)), false as _);
+        }
+    }
+
+    pub fn mouse_leave(&self) {
+        if let Some(host) = self.host() {
+            host.send_mouse_move_event(Some(&self.mouse(0.0, 0.0, 0)), true as _);
+        }
+    }
+
+    pub fn mouse_button(&self, x: f32, y: f32, button: u8, down: bool, clicks: i32, modifiers: u32) {
+        let (kind, flag) = match button {
+            1 => (MouseButtonType::MIDDLE, MIDDLE_BUTTON),
+            2 => (MouseButtonType::RIGHT, RIGHT_BUTTON),
+            _ => (MouseButtonType::LEFT, LEFT_BUTTON),
+        };
+        if let Some(host) = self.host() {
+            if down {
+                host.set_focus(true as _);
+            }
+            let modifiers = if down { modifiers | flag } else { modifiers };
+            host.send_mouse_click_event(Some(&self.mouse(x, y, modifiers)), kind, (!down) as _, clicks);
+        }
+    }
+
+    pub fn wheel(&self, x: f32, y: f32, dx: f64, dy: f64, modifiers: u32) {
+        if let Some(host) = self.host() {
+            host.send_mouse_wheel_event(Some(&self.mouse(x, y, modifiers)), dx as i32, dy as i32);
+        }
+    }
+
+    pub fn key(&self, event: &winit::event::KeyEvent, modifiers: u32) {
+        let Some(host) = self.host() else {
+            return;
+        };
+        let code = windows_key_code(event);
+        let native = {
+            use winit::platform::scancode::PhysicalKeyExtScancode;
+            event.physical_key.to_scancode().map(|scancode| scancode as i32 + 8).unwrap_or(0)
+        };
+        let pressed = event.state.is_pressed();
+        let base = KeyEvent {
+            size: std::mem::size_of::<sys::cef_key_event_t>(),
+            type_: if pressed { KeyEventType::RAWKEYDOWN } else { KeyEventType::KEYUP },
+            modifiers,
+            windows_key_code: code,
+            native_key_code: native,
+            ..Default::default()
+        };
+        host.send_key_event(Some(&base));
+        if pressed && modifiers & (CONTROL | ALT) == 0 {
+            let text = match &event.logical_key {
+                winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter) => Some("\r".to_string()),
+                _ => event.text.as_ref().map(|text| text.to_string()),
+            };
+            if let Some(text) = text {
+                for unit in text.encode_utf16() {
+                    let character = KeyEvent {
+                        type_: KeyEventType::CHAR,
+                        character: unit,
+                        unmodified_character: unit,
+                        windows_key_code: unit as i32,
+                        ..base.clone()
+                    };
+                    host.send_key_event(Some(&character));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        if let Some(host) = self.host() {
+            host.close_browser(true as _);
+        }
+    }
+}
+
+pub fn modifiers(state: winit::keyboard::ModifiersState) -> u32 {
+    let mut flags = 0;
+    if state.shift_key() {
+        flags |= SHIFT;
+    }
+    if state.control_key() {
+        flags |= CONTROL;
+    }
+    if state.alt_key() {
+        flags |= ALT;
+    }
+    flags
+}
+
+fn windows_key_code(event: &winit::event::KeyEvent) -> i32 {
+    use winit::keyboard::{KeyCode, NamedKey, PhysicalKey};
+    if let winit::keyboard::Key::Named(named) = &event.logical_key {
+        let code = match named {
+            NamedKey::Backspace => 0x08,
+            NamedKey::Tab => 0x09,
+            NamedKey::Enter => 0x0D,
+            NamedKey::Shift => 0x10,
+            NamedKey::Control => 0x11,
+            NamedKey::Alt => 0x12,
+            NamedKey::Pause => 0x13,
+            NamedKey::CapsLock => 0x14,
+            NamedKey::Escape => 0x1B,
+            NamedKey::Space => 0x20,
+            NamedKey::PageUp => 0x21,
+            NamedKey::PageDown => 0x22,
+            NamedKey::End => 0x23,
+            NamedKey::Home => 0x24,
+            NamedKey::ArrowLeft => 0x25,
+            NamedKey::ArrowUp => 0x26,
+            NamedKey::ArrowRight => 0x27,
+            NamedKey::ArrowDown => 0x28,
+            NamedKey::Insert => 0x2D,
+            NamedKey::Delete => 0x2E,
+            NamedKey::F1 => 0x70,
+            NamedKey::F2 => 0x71,
+            NamedKey::F3 => 0x72,
+            NamedKey::F4 => 0x73,
+            NamedKey::F5 => 0x74,
+            NamedKey::F6 => 0x75,
+            NamedKey::F7 => 0x76,
+            NamedKey::F8 => 0x77,
+            NamedKey::F9 => 0x78,
+            NamedKey::F10 => 0x79,
+            NamedKey::F11 => 0x7A,
+            NamedKey::F12 => 0x7B,
+            NamedKey::Super => 0x5B,
+            _ => 0,
+        };
+        if code != 0 {
+            return code;
+        }
+    }
+    let PhysicalKey::Code(code) = event.physical_key else {
+        return 0;
+    };
+    let letters = [
+        KeyCode::KeyA, KeyCode::KeyB, KeyCode::KeyC, KeyCode::KeyD, KeyCode::KeyE, KeyCode::KeyF, KeyCode::KeyG,
+        KeyCode::KeyH, KeyCode::KeyI, KeyCode::KeyJ, KeyCode::KeyK, KeyCode::KeyL, KeyCode::KeyM, KeyCode::KeyN,
+        KeyCode::KeyO, KeyCode::KeyP, KeyCode::KeyQ, KeyCode::KeyR, KeyCode::KeyS, KeyCode::KeyT, KeyCode::KeyU,
+        KeyCode::KeyV, KeyCode::KeyW, KeyCode::KeyX, KeyCode::KeyY, KeyCode::KeyZ,
+    ];
+    if let Some(index) = letters.iter().position(|letter| *letter == code) {
+        return 0x41 + index as i32;
+    }
+    let digits = [
+        KeyCode::Digit0, KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4,
+        KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9,
+    ];
+    if let Some(index) = digits.iter().position(|digit| *digit == code) {
+        return 0x30 + index as i32;
+    }
+    match code {
+        KeyCode::Semicolon => 0xBA,
+        KeyCode::Equal => 0xBB,
+        KeyCode::Comma => 0xBC,
+        KeyCode::Minus => 0xBD,
+        KeyCode::Period => 0xBE,
+        KeyCode::Slash => 0xBF,
+        KeyCode::Backquote => 0xC0,
+        KeyCode::BracketLeft => 0xDB,
+        KeyCode::Backslash => 0xDC,
+        KeyCode::BracketRight => 0xDD,
+        KeyCode::Quote => 0xDE,
+        _ => 0,
+    }
+}

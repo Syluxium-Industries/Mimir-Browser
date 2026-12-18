@@ -21,6 +21,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 egui_extras = { version = "0.38", default-features = false, features = ["syntect"] }
 rfd = "0.15"
 percent-encoding = "2"
+cef = "158.1.1"
 
 [profile.release]
 debug = 1

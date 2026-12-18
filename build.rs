@@ -1,0 +1,29 @@
+// Copyright (c) 2026 Syluxium Industries
+// SPDX-License-Identifier: MPL-2.0
+
+use std::path::{Path, PathBuf};
+
+fn find_runtime(dir: &Path, depth: u32) -> Option<PathBuf> {
+    if dir.join("libcef.so").is_file() || dir.join("libcef.dll").is_file() {
+        return Some(dir.to_path_buf());
+    }
+    if depth == 0 {
+        return None;
+    }
+    std::fs::read_dir(dir).ok()?.flatten().filter(|entry| entry.path().is_dir()).find_map(|entry| find_runtime(&entry.path(), depth - 1))
+}
+
+fn main() {
+    println!("cargo::rerun-if-env-changed=CEF_PATH");
+    println!("cargo::rerun-if-changed=build.rs");
+    let Some(base) = std::env::var_os("CEF_PATH").map(PathBuf::from) else {
+        return;
+    };
+    if let Some(runtime) = find_runtime(&base, 3) {
+        println!("cargo::rustc-env=MIMIR_CEF_RUNTIME={}", runtime.display());
+        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+            println!("cargo::rustc-link-arg-bins=-Wl,-rpath,$ORIGIN");
+            println!("cargo::rustc-link-arg-bins=-Wl,-rpath,{}", runtime.display());
+        }
+    }
+}

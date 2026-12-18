@@ -1,2 +1,5 @@
 [build]
 target-dir = "target-servo"
+
+[env]
+CEF_PATH = { value = "vendor/cef", relative = true }

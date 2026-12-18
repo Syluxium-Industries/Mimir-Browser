@@ -24,12 +24,16 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::bookmarks::Bookmarks;
 use crate::browser::{self, Browser, Control};
+use crate::chromium;
 use crate::editor::Editor;
 use crate::keys;
 use crate::settings::{self, NewTab, Settings, Startup};
 use crate::ui::{self, Action, UiState};
 
-pub struct Wake;
+pub enum Wake {
+    Servo,
+    Chromium,
+}
 
 #[derive(Clone)]
 pub struct Waker(EventLoopProxy<Wake>);
@@ -40,7 +44,7 @@ impl EventLoopWaker for Waker {
     }
 
     fn wake(&self) {
-        if self.0.send_event(Wake).is_err() {
+        if self.0.send_event(Wake::Servo).is_err() {
             warn!("could not wake the event loop");
         }
     }
@@ -60,6 +64,8 @@ pub struct Running {
     started: std::time::Instant,
     snapshot: Option<String>,
     alt_alone: bool,
+    pump_due: Arc<Mutex<Option<Instant>>>,
+    last_click: Option<(Instant, PhysicalPosition<f64>, u8, i32)>,
     held_link_click: Option<MouseButton>,
     test_steps: Vec<String>,
     repaint_at: Arc<Mutex<Option<Instant>>>,
@@ -114,6 +120,7 @@ impl ApplicationHandler<Wake> for App {
         let _ = offscreen.make_current();
 
         let repaint_proxy = Mutex::new(waker.0.clone());
+        let self_proxy = waker.0.clone();
         let servo = ServoBuilder::default().event_loop_waker(Box::new(waker)).build();
         servo.setup_logging();
 
@@ -133,12 +140,19 @@ impl ApplicationHandler<Wake> for App {
             }
             if info.delay.is_zero() {
                 if let Ok(proxy) = repaint_proxy.lock() {
-                    let _ = proxy.send_event(Wake);
+                    let _ = proxy.send_event(Wake::Servo);
                 }
             }
         });
 
-        let browser = Browser::new(window, servo, offscreen);
+        let pump_due: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let chromium_proxy = Mutex::new(self_proxy.clone());
+        let chromium_wake: chromium::Wake = Arc::new(move || {
+            if let Ok(proxy) = chromium_proxy.lock() {
+                let _ = proxy.send_event(Wake::Chromium);
+            }
+        });
+        let browser = Browser::new(window, servo, offscreen, chromium_wake, pump_due.clone());
         let mut ui = UiState::default();
         ui.bookmarks = Bookmarks::load();
         ui.settings = Settings::load();
@@ -184,15 +198,20 @@ impl ApplicationHandler<Wake> for App {
             started: std::time::Instant::now(),
             snapshot: std::env::var("MIMIR_SNAPSHOT").ok(),
             alt_alone: false,
+            pump_due,
+            last_click: None,
             held_link_click: None,
             test_steps: std::env::var("MIMIR_TEST").map(|steps| steps.split(';').map(str::to_string).collect()).unwrap_or_default(),
             repaint_at,
         }));
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, _: Wake) {
+    fn user_event(&mut self, _: &ActiveEventLoop, wake: Wake) {
         if let App::Running(running) = self {
-            running.browser.servo.spin_event_loop();
+            match wake {
+                Wake::Servo => running.browser.servo.spin_event_loop(),
+                Wake::Chromium => running.browser.window.request_redraw(),
+            }
         }
     }
 
@@ -204,15 +223,31 @@ impl ApplicationHandler<Wake> for App {
         let App::Running(running) = self else {
             return;
         };
+        let now = Instant::now();
+        let mut wait_until: Option<Instant> = None;
+        if chromium::started() {
+            let pump = running.pump_due.lock().ok().and_then(|slot| *slot);
+            if pump.is_none_or(|due| due <= now + Duration::from_millis(1)) {
+                if let Ok(mut slot) = running.pump_due.lock() {
+                    *slot = None;
+                }
+                chromium::pump();
+            }
+            let next_pump = running.pump_due.lock().ok().and_then(|slot| *slot).unwrap_or(now + Duration::from_millis(33));
+            wait_until = Some(next_pump.min(now + Duration::from_millis(33)));
+        }
         let due = running.repaint_at.lock().ok().and_then(|slot| *slot);
-        match due {
-            Some(due) if due <= Instant::now() + Duration::from_millis(1) => {
+        if let Some(due) = due {
+            if due <= now + Duration::from_millis(1) {
                 if let Ok(mut slot) = running.repaint_at.lock() {
                     *slot = None;
                 }
                 running.browser.window.request_redraw();
-                event_loop.set_control_flow(ControlFlow::Wait);
-            },
+            } else {
+                wait_until = Some(wait_until.map_or(due, |current| current.min(due)));
+            }
+        }
+        match wait_until {
             Some(due) => event_loop.set_control_flow(ControlFlow::WaitUntil(due)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
@@ -268,6 +303,20 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::ModifiersChanged(modifiers) => running.modifiers = modifiers.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 running.mouse = position;
+                if let Some(page) = running.browser.active_chromium() {
+                    match running.page_point() {
+                        Some(point) => {
+                            running.mouse_in_page = true;
+                            page.mouse_move(point.x, point.y, chromium::modifiers(running.modifiers));
+                        },
+                        None if running.mouse_in_page => {
+                            running.mouse_in_page = false;
+                            page.mouse_leave();
+                        },
+                        None => {},
+                    }
+                    return;
+                }
                 let Some(webview) = running.browser.active() else {
                     return;
                 };
@@ -286,6 +335,9 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::CursorLeft { .. } => {
                 if running.mouse_in_page {
                     running.mouse_in_page = false;
+                    if let Some(page) = running.browser.active_chromium() {
+                        page.mouse_leave();
+                    }
                     if let Some(webview) = running.browser.active() {
                         webview.notify_input_event(InputEvent::MouseLeftViewport(MouseLeftViewportEvent::default()));
                     }
@@ -293,6 +345,54 @@ impl ApplicationHandler<Wake> for App {
             },
             WindowEvent::MouseInput { state, button, .. } => {
                 if response.consumed {
+                    return;
+                }
+                if let (Some(point), Some(page)) = (running.page_point(), running.browser.active_chromium()) {
+                    let code = match button {
+                        winit::event::MouseButton::Middle => 1,
+                        winit::event::MouseButton::Right => 2,
+                        winit::event::MouseButton::Left => 0,
+                        winit::event::MouseButton::Back => {
+                            if state == ElementState::Pressed {
+                                page.back();
+                            }
+                            return;
+                        },
+                        winit::event::MouseButton::Forward => {
+                            if state == ElementState::Pressed {
+                                page.forward();
+                            }
+                            return;
+                        },
+                        _ => return,
+                    };
+                    let down = state == ElementState::Pressed;
+                    let clicks = if down {
+                        let now = Instant::now();
+                        let count = match running.last_click {
+                            Some((when, at, previous, count))
+                                if previous == code
+                                    && now.duration_since(when) < Duration::from_millis(500)
+                                    && (at.x - running.mouse.x).abs() < 5.0
+                                    && (at.y - running.mouse.y).abs() < 5.0 =>
+                            {
+                                count + 1
+                            },
+                            _ => 1,
+                        };
+                        running.last_click = Some((now, running.mouse, code, count));
+                        count
+                    } else {
+                        running.last_click.map(|(_, _, _, count)| count).unwrap_or(1)
+                    };
+                    if down {
+                        running.egui.egui_ctx.memory_mut(|memory| {
+                            if let Some(id) = memory.focused() {
+                                memory.surrender_focus(id);
+                            }
+                        });
+                    }
+                    page.mouse_button(point.x, point.y, code, down, clicks, chromium::modifiers(running.modifiers));
                     return;
                 }
                 let (Some(point), Some(webview)) = (running.page_point(), running.browser.active()) else {
@@ -344,7 +444,7 @@ impl ApplicationHandler<Wake> for App {
                 webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(action, button, point.into())));
             },
             WindowEvent::MouseWheel { delta, .. } => {
-                let (Some(point), Some(webview)) = (running.page_point(), running.browser.active()) else {
+                let Some(point) = running.page_point() else {
                     return;
                 };
                 let (x, y) = match delta {
@@ -357,6 +457,17 @@ impl ApplicationHandler<Wake> for App {
                     }
                     return;
                 }
+                if let Some(page) = running.browser.active_chromium() {
+                    let (dx, dy) = match delta {
+                        MouseScrollDelta::LineDelta(dx, dy) => ((dx * 120.0) as f64, (dy * 120.0) as f64),
+                        MouseScrollDelta::PixelDelta(delta) => (delta.x, delta.y),
+                    };
+                    page.wheel(point.x, point.y, dx, dy, chromium::modifiers(running.modifiers));
+                    return;
+                }
+                let Some(webview) = running.browser.active() else {
+                    return;
+                };
                 webview.notify_input_event(InputEvent::Wheel(WheelEvent::new(
                     WheelDelta { x, y, z: 0.0, mode: WheelMode::DeltaPixel },
                     point.into(),
@@ -380,6 +491,10 @@ impl ApplicationHandler<Wake> for App {
                 {
                     return;
                 }
+                if let Some(page) = running.browser.active_chromium() {
+                    page.key(&event, chromium::modifiers(running.modifiers));
+                    return;
+                }
                 if let (Some(webview), Some(key_event)) = (running.browser.active(), keys::to_servo(&event, running.modifiers)) {
                     webview.notify_input_event(InputEvent::Keyboard(key_event));
                 }
@@ -400,6 +515,12 @@ impl Running {
 
     fn redraw(&mut self) -> bool {
         let Running { browser, window_context, egui, ui: state, top_px, page_visible, title, started, snapshot, mouse, test_steps, .. } = self;
+        browser.poll_chromium();
+        if state.notice.is_none() {
+            if let Some(notice) = browser.notices.borrow_mut().pop() {
+                state.notice = Some(notice);
+            }
+        }
         let _ = browser.offscreen.make_current();
         let mut frame = None;
         egui.run(&browser.window, |root| {
@@ -409,7 +530,27 @@ impl Running {
             *top_px = drawn.top * pixels_per_point;
             *page_visible = drawn.page_visible;
             let page = root.available_rect_before_wrap();
-            if drawn.page_visible {
+            let chromium_page = browser.active_chromium();
+            if drawn.page_visible && chromium_page.is_some() {
+                if let Some(chromium_page) = chromium_page.as_ref() {
+                    let scale = browser.window.scale_factor() as f32;
+                    let physical = page.size() * pixels_per_point;
+                    chromium_page.resize((physical.x / scale).round() as i32, (physical.y / scale).round() as i32, scale);
+                    match chromium_page.texture(&ctx) {
+                        Some(texture) => {
+                            ctx.layer_painter(egui::LayerId::background()).image(
+                                texture.id(),
+                                page,
+                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                egui::Color32::WHITE,
+                            );
+                        },
+                        None => {
+                            ctx.layer_painter(egui::LayerId::background()).rect_filled(page, 0.0, egui::Color32::WHITE);
+                        },
+                    }
+                }
+            } else if drawn.page_visible {
                 if let Some(webview) = browser.active() {
                     let wanted = Size2D::new(page.width(), page.height()) * pixels_per_point;
                     if wanted != webview.size() && wanted.width >= 1.0 && wanted.height >= 1.0 {
@@ -460,7 +601,11 @@ impl Running {
         window_context.present();
 
         if *page_visible && mouse.y as f32 >= *top_px {
-            match browser.page_cursor.get() {
+            let cursor = match browser.active_chromium() {
+                Some(page) => page.shared.cursor.get().or(Some(winit::window::CursorIcon::Default)),
+                None => browser.page_cursor.get(),
+            };
+            match cursor {
                 Some(icon) => {
                     browser.window.set_cursor_visible(true);
                     browser.window.set_cursor(icon);
@@ -510,6 +655,15 @@ impl Running {
                     },
                     Some(("go", text)) => actions.push(Action::Go(text.to_string())),
                     Some(("gocom", text)) => actions.push(Action::GoWith(text.to_string(), ".com")),
+                    Some(("click", place)) => {
+                        if let (Some((x, y)), Some(page)) = (place.split_once(','), browser.active_chromium()) {
+                            if let (Ok(x), Ok(y)) = (x.parse::<f32>(), y.parse::<f32>()) {
+                                page.mouse_move(x, y, 0);
+                                page.mouse_button(x, y, 0, true, 1, 0);
+                                page.mouse_button(x, y, 0, false, 1, 0);
+                            }
+                        }
+                    },
                     _ => match step.as_str() {
                         "zoomin" => actions.push(Action::Zoom(1)),
                         "zoomout" => actions.push(Action::Zoom(-1)),
@@ -548,13 +702,7 @@ impl Running {
                         url::Url::parse(&format!("https://www.{word}{suffix}/")).ok()
                     };
                     if let Some(url) = completed {
-                        match browser.active() {
-                            Some(webview) => {
-                                webview.load(url);
-                                webview.set_focused(true);
-                            },
-                            None => browser.open_tab(url),
-                        }
+                        browser.load_active(url);
                     }
                 },
                 Action::GoNewTab(text) => {
@@ -587,21 +735,11 @@ impl Running {
                 },
                 Action::Activate(index) => browser.activate(index),
                 Action::Cycle(step) => browser.cycle(step),
-                Action::Back => {
-                    if let Some(webview) = browser.active() {
-                        webview.go_back(1);
-                    }
-                },
-                Action::Forward => {
-                    if let Some(webview) = browser.active() {
-                        webview.go_forward(1);
-                    }
-                },
-                Action::Reload => {
-                    if let Some(webview) = browser.active() {
-                        webview.reload();
-                    }
-                },
+                Action::Back => browser.go_back(),
+                Action::Forward => browser.go_forward(),
+                Action::Reload => browser.reload_active(),
+                Action::Stop => browser.stop_active(),
+                Action::SwitchEngine(chromium) => browser.switch_engine(chromium),
                 Action::Recover => browser.recover_active(),
                 Action::Go(text) => {
                     let path = PathBuf::from(text.trim());
@@ -612,13 +750,7 @@ impl Running {
                             state.notice = Some(error);
                         }
                     } else if let Some(url) = browser::address_to_url(&text, &state.settings.search_template()) {
-                        match browser.active() {
-                            Some(webview) => {
-                                webview.load(url);
-                                webview.set_focused(true);
-                            },
-                            None => browser.open_tab(url),
-                        }
+                        browser.load_active(url);
                     }
                 },
                 Action::PageShortcut(character) => {
@@ -634,11 +766,7 @@ impl Running {
                 },
                 Action::Quit => quit = true,
                 Action::Home => {
-                    let home = state.settings.home_url();
-                    match browser.active() {
-                        Some(webview) => webview.load(home),
-                        None => browser.open_tab(home),
-                    }
+                    browser.load_active(state.settings.home_url());
                 },
                 Action::ToggleBookmark(index) => {
                     if let Some(url) = browser.url_at(index) {
@@ -647,10 +775,7 @@ impl Running {
                         }
                     }
                 },
-                Action::OpenBookmark(url) => match browser.active() {
-                    Some(webview) => webview.load(url),
-                    None => browser.open_tab(url),
-                },
+                Action::OpenBookmark(url) => browser.load_active(url),
                 Action::ReopenClosed => browser.reopen_closed(),
                 Action::Duplicate(index) => browser.duplicate(index),
                 Action::ReloadTab(index) => browser.reload_at(index),

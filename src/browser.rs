@@ -1,24 +1,29 @@
 // Copyright (c) 2026 Syluxium Industries
 // SPDX-License-Identifier: MPL-2.0
 
-use std::cell::{Cell, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::HashSet;
 use std::path::Path;
 use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use euclid::Scale;
 use servo::{
     ColorPicker, ConsoleLogLevel, CreateNewWebViewRequest, Cursor, EmbedderControl, EmbedderControlId, FilePicker,
     JSValue, SelectElement, SimpleDialog, UserContentManager, UserScript, LoadStatus, NamedCursor, OffscreenRenderingContext,
-    RenderingContext, Servo, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
+    NavigationRequest, RenderingContext, Servo, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
 };
 use url::Url;
 use winit::window::{CursorIcon, Window};
 
+use crate::chromium::{self, Page};
 use crate::editor::Editor;
+use crate::settings::ChromiumSites;
 
 pub enum Content {
     Web(WebView),
+    Chromium(Box<Page>),
     Editor(Box<Editor>),
     Settings,
 }
@@ -48,6 +53,18 @@ impl Control {
 pub struct TabInfo {
     pub label: String,
     pub loading: bool,
+    pub chromium: bool,
+}
+
+#[derive(Default)]
+pub struct PageState {
+    pub url: Option<Url>,
+    pub can_back: bool,
+    pub can_forward: bool,
+    pub loading: bool,
+    pub zoom: f32,
+    pub web: bool,
+    pub chromium: bool,
 }
 
 pub struct Browser {
@@ -62,12 +79,23 @@ pub struct Browser {
     pub controls: RefCell<Vec<Control>>,
     pub find_status: Cell<Option<(usize, usize)>>,
     pub page_cursor: Cell<Option<CursorIcon>>,
+    sites: RefCell<ChromiumSites>,
+    chromium_wake: chromium::Wake,
+    pump_due: Arc<Mutex<Option<Instant>>>,
+    pub notices: RefCell<Vec<String>>,
+    handoffs: RefCell<Vec<(WebViewId, Url)>>,
     me: RefCell<Weak<Browser>>,
     pub window: Window,
 }
 
 impl Browser {
-    pub fn new(window: Window, servo: Servo, offscreen: Rc<OffscreenRenderingContext>) -> Rc<Self> {
+    pub fn new(
+        window: Window,
+        servo: Servo,
+        offscreen: Rc<OffscreenRenderingContext>,
+        chromium_wake: chromium::Wake,
+        pump_due: Arc<Mutex<Option<Instant>>>,
+    ) -> Rc<Self> {
         let user_content = Rc::new(UserContentManager::new(&servo));
         user_content.add_script(Rc::new(UserScript::new(include_str!("compat.js").to_string(), None)));
         let browser = Rc::new(Self {
@@ -83,6 +111,11 @@ impl Browser {
             controls: RefCell::new(Vec::new()),
             find_status: Cell::new(None),
             page_cursor: Cell::new(Some(CursorIcon::Default)),
+            sites: RefCell::new(ChromiumSites::load()),
+            chromium_wake,
+            pump_due,
+            notices: RefCell::new(Vec::new()),
+            handoffs: RefCell::new(Vec::new()),
             me: RefCell::new(Weak::new()),
         });
         *browser.me.borrow_mut() = Rc::downgrade(&browser);
@@ -116,9 +149,197 @@ impl Browser {
             .build()
     }
 
+    fn chromium_page(&self, url: &Url) -> Option<Content> {
+        if !self.sites.borrow().wants_chromium(url) {
+            return None;
+        }
+        self.new_chromium_page(url)
+    }
+
+    fn new_chromium_page(&self, url: &Url) -> Option<Content> {
+        if let Err(error) = chromium::start(self.pump_due.clone(), self.chromium_wake.clone()) {
+            self.notices.borrow_mut().push(format!("Chromium is not available, so Servo opened the page: {error}"));
+            return None;
+        }
+        match Page::new(url, self.window.scale_factor() as f32, self.chromium_wake.clone()) {
+            Ok(page) => Some(Content::Chromium(Box::new(page))),
+            Err(error) => {
+                self.notices.borrow_mut().push(format!("Chromium could not open the page, so Servo did: {error}"));
+                None
+            },
+        }
+    }
+
     pub fn open_tab(&self, url: Url) {
-        let webview = self.build_webview(url);
-        self.add(Content::Web(webview));
+        match self.chromium_page(&url) {
+            Some(content) => self.add(content),
+            None => {
+                let webview = self.build_webview(url);
+                self.add(Content::Web(webview));
+            },
+        }
+    }
+
+    fn replace_active(&self, content: Content) {
+        let index = self.active.get();
+        if let Some(tab) = self.tabs.borrow_mut().get_mut(index) {
+            tab.content = content;
+        }
+        self.activate(index);
+    }
+
+    pub fn load_active(&self, url: Url) {
+        let wants_chromium = self.sites.borrow().wants_chromium(&url);
+        let page = self.active_chromium().is_some();
+        if page {
+            if let Some(page) = self.active_chromium() {
+                page.load(&url);
+                page.focus();
+            }
+            return;
+        }
+        match self.active() {
+            Some(webview) => {
+                if wants_chromium {
+                    if let Some(content) = self.new_chromium_page(&url) {
+                        self.replace_active(content);
+                        return;
+                    }
+                }
+                webview.load(url);
+                webview.set_focused(true);
+            },
+            None => self.open_tab(url),
+        }
+    }
+
+    pub fn site_uses_chromium(&self) -> bool {
+        self.active_chromium().is_some()
+    }
+
+    pub fn switch_engine(&self, chromium: bool) {
+        let Some(url) = self.page_state().url else {
+            return;
+        };
+        if let Err(error) = self.sites.borrow_mut().set(&url, chromium) {
+            self.notices.borrow_mut().push(format!("Could not save the site engine: {error}"));
+        }
+        if chromium == self.site_uses_chromium() {
+            return;
+        }
+        let content = if chromium {
+            match self.new_chromium_page(&url) {
+                Some(content) => content,
+                None => return,
+            }
+        } else {
+            Content::Web(self.build_webview(url))
+        };
+        self.replace_active(content);
+    }
+
+    pub fn page_state(&self) -> PageState {
+        match self.tabs.borrow().get(self.active.get()).map(|tab| &tab.content) {
+            Some(Content::Web(webview)) => PageState {
+                url: webview.url().filter(|url| url.as_str() != "about:blank"),
+                can_back: webview.can_go_back(),
+                can_forward: webview.can_go_forward(),
+                loading: is_loading(webview),
+                zoom: webview.page_zoom(),
+                web: true,
+                chromium: false,
+            },
+            Some(Content::Chromium(page)) => PageState {
+                url: page.url().filter(|url| url.as_str() != "about:blank"),
+                can_back: page.shared.can_back.get(),
+                can_forward: page.shared.can_forward.get(),
+                loading: page.shared.loading.get(),
+                zoom: page.zoom(),
+                web: true,
+                chromium: true,
+            },
+            _ => PageState { zoom: 1.0, ..Default::default() },
+        }
+    }
+
+    pub fn go_back(&self) {
+        match self.tabs.borrow().get(self.active.get()).map(|tab| &tab.content) {
+            Some(Content::Web(webview)) => {
+                webview.go_back(1);
+            },
+            Some(Content::Chromium(page)) => page.back(),
+            _ => {},
+        }
+    }
+
+    pub fn go_forward(&self) {
+        match self.tabs.borrow().get(self.active.get()).map(|tab| &tab.content) {
+            Some(Content::Web(webview)) => {
+                webview.go_forward(1);
+            },
+            Some(Content::Chromium(page)) => page.forward(),
+            _ => {},
+        }
+    }
+
+    pub fn reload_active(&self) {
+        self.reload_at(self.active.get());
+    }
+
+    pub fn stop_active(&self) {
+        if let Some(page) = self.active_chromium() {
+            page.stop();
+        }
+    }
+
+    pub fn active_chromium(&self) -> Option<Ref<'_, Page>> {
+        let index = self.active.get();
+        Ref::filter_map(self.tabs.borrow(), |tabs| match tabs.get(index).map(|tab| &tab.content) {
+            Some(Content::Chromium(page)) => Some(page.as_ref()),
+            _ => None,
+        })
+        .ok()
+    }
+
+    pub fn poll_chromium(&self) {
+        let mut opened = Vec::new();
+        let mut sources = Vec::new();
+        for tab in self.tabs.borrow().iter() {
+            if let Content::Chromium(page) = &tab.content {
+                opened.extend(page.shared.opened.borrow_mut().drain(..));
+                if let Some(text) = page.shared.source.borrow_mut().take() {
+                    let label = page.url().map(|url| format!("Source of {}", display_url(&url))).unwrap_or_else(|| "Page source".into());
+                    sources.push((text, label));
+                }
+            }
+        }
+        for (url, background) in opened {
+            if background {
+                self.open_tab_background(url);
+            } else {
+                self.open_tab(url);
+            }
+        }
+        for (text, label) in sources {
+            let editor = Editor::from_text(self.next_id(), text, "html", label);
+            self.open_editor(editor);
+        }
+        let handoffs: Vec<(WebViewId, Url)> = self.handoffs.borrow_mut().drain(..).collect();
+        for (id, url) in handoffs {
+            let index = self
+                .tabs
+                .borrow()
+                .iter()
+                .position(|tab| matches!(&tab.content, Content::Web(webview) if webview.id() == id));
+            if let Some(index) = index {
+                if let Some(content) = self.new_chromium_page(&url) {
+                    if let Some(tab) = self.tabs.borrow_mut().get_mut(index) {
+                        tab.content = content;
+                    }
+                    self.activate(self.active.get());
+                }
+            }
+        }
     }
 
     pub fn open_settings(&self) {
@@ -139,24 +360,28 @@ impl Browser {
             .iter()
             .filter_map(|tab| match &tab.content {
                 Content::Web(webview) => webview.url().filter(|url| url.as_str() != "about:blank"),
+                Content::Chromium(page) => page.url().filter(|url| url.as_str() != "about:blank"),
                 _ => None,
             })
             .collect()
     }
 
     pub fn open_tab_background(&self, url: Url) {
-        let webview = self.build_webview(url);
-        webview.hide();
+        let content = match self.chromium_page(&url) {
+            Some(content) => content,
+            None => {
+                let webview = self.build_webview(url);
+                webview.hide();
+                Content::Web(webview)
+            },
+        };
         let active = self.active.get();
-        self.tabs.borrow_mut().push(Tab { content: Content::Web(webview) });
+        self.tabs.borrow_mut().push(Tab { content });
         self.activate(active);
     }
 
     pub fn zoom(&self, step: i32) {
-        let Some(webview) = self.active() else {
-            return;
-        };
-        let current = webview.page_zoom();
+        let current = self.page_state().zoom;
         let next = if step == 0 {
             1.0
         } else if step > 0 {
@@ -164,11 +389,19 @@ impl Browser {
         } else {
             ZOOM_STEPS.iter().rev().copied().find(|level| *level < current - 0.001).unwrap_or(current)
         };
-        webview.set_page_zoom(next);
+        if let Some(page) = self.active_chromium() {
+            page.set_zoom(next);
+        } else if let Some(webview) = self.active() {
+            webview.set_page_zoom(next);
+        }
         self.window.request_redraw();
     }
 
     pub fn find(&self, query: &str, direction: i32, match_case: bool) {
+        if let Some(page) = self.active_chromium() {
+            page.find(query, direction >= 0, match_case);
+            return;
+        }
         let Some(webview) = self.active() else {
             return;
         };
@@ -193,7 +426,18 @@ impl Browser {
         });
     }
 
+    pub fn find_result(&self) -> Option<(usize, usize)> {
+        match self.active_chromium() {
+            Some(page) => page.shared.find.get(),
+            None => self.find_status.get(),
+        }
+    }
+
     pub fn end_find(&self) {
+        if let Some(page) = self.active_chromium() {
+            page.end_find();
+            return;
+        }
         self.find_status.set(None);
         if let Some(webview) = self.active() {
             webview.evaluate_javascript(
@@ -224,6 +468,10 @@ impl Browser {
     }
 
     pub fn view_source(&self) {
+        if let Some(page) = self.active_chromium() {
+            page.request_source();
+            return;
+        }
         let Some(webview) = self.active() else {
             return;
         };
@@ -262,14 +510,18 @@ impl Browser {
         }
         self.active.set(index);
         for (i, tab) in tabs.iter().enumerate() {
-            if let Content::Web(webview) = &tab.content {
-                if i == index {
-                    webview.show();
-                    webview.set_focused(true);
-                } else {
-                    webview.set_focused(false);
-                    webview.hide();
-                }
+            match &tab.content {
+                Content::Web(webview) => {
+                    if i == index {
+                        webview.show();
+                        webview.set_focused(true);
+                    } else {
+                        webview.set_focused(false);
+                        webview.hide();
+                    }
+                },
+                Content::Chromium(page) => page.set_visible(i == index),
+                _ => {},
             }
         }
         self.window.request_redraw();
@@ -290,9 +542,16 @@ impl Browser {
                 return;
             }
             let tab = tabs.remove(index);
-            if let Content::Web(webview) = &tab.content {
-                self.crashed.borrow_mut().remove(&webview.id());
-                if let Some(url) = webview.url().filter(|url| url.as_str() != "about:blank") {
+            let closed_url = match &tab.content {
+                Content::Web(webview) => {
+                    self.crashed.borrow_mut().remove(&webview.id());
+                    webview.url()
+                },
+                Content::Chromium(page) => page.url(),
+                _ => None,
+            };
+            {
+                if let Some(url) = closed_url.filter(|url| url.as_str() != "about:blank") {
                     let mut closed = self.closed.borrow_mut();
                     closed.push(url);
                     if closed.len() > 25 {
@@ -316,6 +575,7 @@ impl Browser {
         let tabs = std::mem::take(&mut *self.tabs.borrow_mut());
         drop(tabs);
         self.servo.spin_event_loop();
+        chromium::stop();
     }
 
     pub fn has_closed(&self) -> bool {
@@ -332,6 +592,7 @@ impl Browser {
     pub fn url_at(&self, index: usize) -> Option<Url> {
         match self.tabs.borrow().get(index).map(|tab| &tab.content) {
             Some(Content::Web(webview)) => webview.url().filter(|url| url.as_str() != "about:blank"),
+            Some(Content::Chromium(page)) => page.url().filter(|url| url.as_str() != "about:blank"),
             _ => None,
         }
     }
@@ -341,12 +602,14 @@ impl Browser {
     }
 
     pub fn is_web(&self, index: usize) -> bool {
-        matches!(self.tabs.borrow().get(index).map(|tab| &tab.content), Some(Content::Web(_)))
+        matches!(self.tabs.borrow().get(index).map(|tab| &tab.content), Some(Content::Web(_) | Content::Chromium(_)))
     }
 
     pub fn reload_at(&self, index: usize) {
-        if let Some(Content::Web(webview)) = self.tabs.borrow().get(index).map(|tab| &tab.content) {
-            webview.reload();
+        match self.tabs.borrow().get(index).map(|tab| &tab.content) {
+            Some(Content::Web(webview)) => webview.reload(),
+            Some(Content::Chromium(page)) => page.reload(),
+            _ => {},
         }
     }
 
@@ -385,9 +648,18 @@ impl Browser {
             .borrow()
             .iter()
             .map(|tab| match &tab.content {
-                Content::Web(webview) => TabInfo { label: web_label(webview), loading: is_loading(webview) },
-                Content::Editor(editor) => TabInfo { label: editor.title(), loading: false },
-                Content::Settings => TabInfo { label: "Settings".into(), loading: false },
+                Content::Web(webview) => TabInfo { label: web_label(webview), loading: is_loading(webview), chromium: false },
+                Content::Chromium(page) => {
+                    let title = page.title();
+                    let label = if !title.trim().is_empty() {
+                        title
+                    } else {
+                        page.url().map(|url| display_url(&url)).filter(|text| !text.is_empty()).unwrap_or_else(|| "New Tab".into())
+                    };
+                    TabInfo { label, loading: page.shared.loading.get(), chromium: true }
+                },
+                Content::Editor(editor) => TabInfo { label: editor.title(), loading: false, chromium: false },
+                Content::Settings => TabInfo { label: "Settings".into(), loading: false, chromium: false },
             })
             .collect()
     }
@@ -538,6 +810,16 @@ impl WebViewDelegate for Browser {
     fn hide_embedder_control(&self, _webview: WebView, id: EmbedderControlId) {
         self.controls.borrow_mut().retain(|control| control.id() != Some(id));
         self.window.request_redraw();
+    }
+
+    fn request_navigation(&self, webview: WebView, request: NavigationRequest) {
+        if self.sites.borrow().wants_chromium(&request.url) && chromium::runtime_dir().is_some() {
+            self.handoffs.borrow_mut().push((webview.id(), request.url.clone()));
+            request.deny();
+            self.window.request_redraw();
+        } else {
+            request.allow();
+        }
     }
 
     fn request_create_new(&self, _parent: WebView, request: CreateNewWebViewRequest) {
