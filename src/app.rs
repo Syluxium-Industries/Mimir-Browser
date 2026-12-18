@@ -25,6 +25,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use crate::bookmarks::Bookmarks;
 use crate::browser::{self, Browser, Control};
 use crate::chromium;
+use crate::theme;
 use crate::editor::Editor;
 use crate::keys;
 use crate::settings::{self, NewTab, Settings, Startup};
@@ -65,6 +66,8 @@ pub struct Running {
     snapshot: Option<String>,
     alt_alone: bool,
     pump_due: Arc<Mutex<Option<Instant>>>,
+    system_theme: Arc<std::sync::atomic::AtomicU8>,
+    fullscreen_before: Option<bool>,
     last_click: Option<(Instant, PhysicalPosition<f64>, u8, i32)>,
     held_link_click: Option<MouseButton>,
     test_steps: Vec<String>,
@@ -152,6 +155,12 @@ impl ApplicationHandler<Wake> for App {
                 let _ = proxy.send_event(Wake::Chromium);
             }
         });
+        let theme_proxy = Mutex::new(self_proxy.clone());
+        let system_theme = theme::watch(Arc::new(move || {
+            if let Ok(proxy) = theme_proxy.lock() {
+                let _ = proxy.send_event(Wake::Chromium);
+            }
+        }));
         let browser = Browser::new(window, servo, offscreen, chromium_wake, pump_due.clone());
         let mut ui = UiState::default();
         ui.bookmarks = Bookmarks::load();
@@ -199,6 +208,8 @@ impl ApplicationHandler<Wake> for App {
             snapshot: std::env::var("MIMIR_SNAPSHOT").ok(),
             alt_alone: false,
             pump_due,
+            system_theme,
+            fullscreen_before: None,
             last_click: None,
             held_link_click: None,
             test_steps: std::env::var("MIMIR_TEST").map(|steps| steps.split(';').map(str::to_string).collect()).unwrap_or_default(),
@@ -485,6 +496,14 @@ impl ApplicationHandler<Wake> for App {
                         running.browser.window.request_redraw();
                     }
                 }
+                if running.browser.page_fullscreen.get()
+                    && event.state.is_pressed()
+                    && matches!(event.logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape))
+                {
+                    running.browser.exit_page_fullscreen();
+                    running.browser.window.request_redraw();
+                    return;
+                }
                 if !running.page_visible
                     || running.egui.egui_ctx.egui_wants_keyboard_input()
                     || is_browser_shortcut(&event, running.modifiers)
@@ -514,6 +533,22 @@ impl Running {
     }
 
     fn redraw(&mut self) -> bool {
+        state_theme(&self.system_theme, &mut self.ui);
+        if let Some(on) = self.browser.take_fullscreen_request() {
+            let window = &self.browser.window;
+            if on {
+                if self.fullscreen_before.is_none() {
+                    self.fullscreen_before = Some(window.fullscreen().is_some());
+                }
+                window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            } else if let Some(before) = self.fullscreen_before.take() {
+                if !before {
+                    window.set_fullscreen(None);
+                }
+            }
+            self.browser.page_fullscreen.set(on);
+            self.ui.page_fullscreen = on;
+        }
         let Running { browser, window_context, egui, ui: state, top_px, page_visible, title, started, snapshot, mouse, test_steps, .. } = self;
         browser.poll_chromium();
         if state.notice.is_none() {
@@ -655,6 +690,50 @@ impl Running {
                     },
                     Some(("go", text)) => actions.push(Action::Go(text.to_string())),
                     Some(("gocom", text)) => actions.push(Action::GoWith(text.to_string(), ".com")),
+                    Some(("rclick", place)) => {
+                        if let Some((x, y)) = place.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))) {
+                            if y >= *top_px && *page_visible {
+                                let page_y = y - *top_px;
+                                if let Some(page) = browser.active_chromium() {
+                                    let scale = page.scale();
+                                    page.mouse_move(x / scale, page_y / scale, 0);
+                                    page.mouse_button(x / scale, page_y / scale, 2, true, 1, 0);
+                                    page.mouse_button(x / scale, page_y / scale, 2, false, 1, 0);
+                                } else if let Some(webview) = browser.active() {
+                                    let point = DevicePoint::new(x, page_y);
+                                    webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(point.into())));
+                                    for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+                                        webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(action, MouseButton::Secondary, point.into())));
+                                    }
+                                }
+                            } else {
+                                let ppp = egui.egui_ctx.pixels_per_point();
+                                let pos = egui::pos2(x / ppp, y / ppp);
+                                let input = egui.egui_winit.egui_input_mut();
+                                input.events.push(egui::Event::PointerMoved(pos));
+                                for pressed in [true, false] {
+                                    input.events.push(egui::Event::PointerButton {
+                                        pos,
+                                        button: egui::PointerButton::Secondary,
+                                        pressed,
+                                        modifiers: egui::Modifiers::NONE,
+                                    });
+                                }
+                            }
+                            browser.window.request_redraw();
+                        }
+                    },
+                    Some(("dclick", place)) => {
+                        if let (Some((x, y)), Some(page)) = (place.split_once(','), browser.active_chromium()) {
+                            if let (Ok(x), Ok(y)) = (x.parse::<f32>(), y.parse::<f32>()) {
+                                page.mouse_move(x, y, 0);
+                                for clicks in [1, 2] {
+                                    page.mouse_button(x, y, 0, true, clicks, 0);
+                                    page.mouse_button(x, y, 0, false, clicks, 0);
+                                }
+                            }
+                        }
+                    },
                     Some(("click", place)) => {
                         if let (Some((x, y)), Some(page)) = (place.split_once(','), browser.active_chromium()) {
                             if let (Ok(x), Ok(y)) = (x.parse::<f32>(), y.parse::<f32>()) {
@@ -885,4 +964,12 @@ fn is_browser_shortcut(event: &winit::event::KeyEvent, modifiers: ModifiersState
         },
         _ => false,
     }
+}
+
+fn state_theme(system: &std::sync::atomic::AtomicU8, state: &mut UiState) {
+    state.system_dark = match system.load(std::sync::atomic::Ordering::SeqCst) {
+        theme::DARK => Some(true),
+        theme::LIGHT => Some(false),
+        _ => None,
+    };
 }

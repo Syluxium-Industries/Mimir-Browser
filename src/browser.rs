@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use euclid::Scale;
 use servo::{
-    ColorPicker, ConsoleLogLevel, CreateNewWebViewRequest, Cursor, EmbedderControl, EmbedderControlId, FilePicker,
+    ColorPicker, ConsoleLogLevel, ContextMenu, Theme, CreateNewWebViewRequest, Cursor, EmbedderControl, EmbedderControlId, FilePicker,
     JSValue, SelectElement, SimpleDialog, UserContentManager, UserScript, LoadStatus, NamedCursor, OffscreenRenderingContext,
     NavigationRequest, RenderingContext, Servo, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
 };
@@ -33,6 +33,7 @@ pub struct Tab {
 }
 
 pub enum Control {
+    Menu(ContextMenu),
     Select(SelectElement),
     Color(ColorPicker),
     Files(FilePicker),
@@ -42,6 +43,7 @@ pub enum Control {
 impl Control {
     fn id(&self) -> Option<EmbedderControlId> {
         match self {
+            Control::Menu(menu) => Some(menu.id()),
             Control::Select(select) => Some(select.id()),
             Control::Color(picker) => Some(picker.id()),
             Control::Files(picker) => Some(picker.id()),
@@ -84,6 +86,9 @@ pub struct Browser {
     pump_due: Arc<Mutex<Option<Instant>>>,
     pub notices: RefCell<Vec<String>>,
     handoffs: RefCell<Vec<(WebViewId, Url)>>,
+    fullscreen_request: Cell<Option<bool>>,
+    pub page_fullscreen: Cell<bool>,
+    page_dark: Cell<Option<bool>>,
     me: RefCell<Weak<Browser>>,
     pub window: Window,
 }
@@ -116,6 +121,9 @@ impl Browser {
             pump_due,
             notices: RefCell::new(Vec::new()),
             handoffs: RefCell::new(Vec::new()),
+            fullscreen_request: Cell::new(None),
+            page_fullscreen: Cell::new(false),
+            page_dark: Cell::new(None),
             me: RefCell::new(Weak::new()),
         });
         *browser.me.borrow_mut() = Rc::downgrade(&browser);
@@ -141,16 +149,51 @@ impl Browser {
     }
 
     fn build_webview(&self, url: Url) -> WebView {
-        WebViewBuilder::new(&self.servo, self.rendering_context())
+        let webview = WebViewBuilder::new(&self.servo, self.rendering_context())
             .url(url)
             .user_content_manager(self.user_content.clone())
             .hidpi_scale_factor(self.scale())
             .delegate(self.me())
-            .build()
+            .build();
+        if let Some(dark) = self.page_dark.get() {
+            webview.notify_theme_change(if dark { Theme::Dark } else { Theme::Light });
+        }
+        webview
+    }
+
+    pub fn set_page_theme(&self, dark: bool) {
+        self.page_dark.set(Some(dark));
+        for tab in self.tabs.borrow().iter() {
+            if let Content::Web(webview) = &tab.content {
+                webview.notify_theme_change(if dark { Theme::Dark } else { Theme::Light });
+            }
+        }
+        chromium::set_color_scheme(dark);
+    }
+
+    pub fn take_fullscreen_request(&self) -> Option<bool> {
+        let mut request = self.fullscreen_request.take();
+        for tab in self.tabs.borrow().iter() {
+            if let Content::Chromium(page) = &tab.content {
+                if let Some(value) = page.shared.fullscreen.take() {
+                    request = Some(value);
+                }
+            }
+        }
+        request
+    }
+
+    pub fn exit_page_fullscreen(&self) {
+        match self.tabs.borrow().get(self.active.get()).map(|tab| &tab.content) {
+            Some(Content::Web(webview)) => webview.exit_fullscreen(),
+            Some(Content::Chromium(page)) => page.exit_fullscreen(),
+            _ => {},
+        }
+        self.fullscreen_request.set(Some(false));
     }
 
     fn chromium_page(&self, url: &Url) -> Option<Content> {
-        if !self.sites.borrow().wants_chromium(url) {
+        if !self.sites.borrow().wants_chromium(url) && !matches!(url.scheme(), "view-source" | "devtools" | "chrome") {
             return None;
         }
         self.new_chromium_page(url)
@@ -160,6 +203,9 @@ impl Browser {
         if let Err(error) = chromium::start(self.pump_due.clone(), self.chromium_wake.clone()) {
             self.notices.borrow_mut().push(format!("Chromium is not available, so Servo opened the page: {error}"));
             return None;
+        }
+        if let Some(dark) = self.page_dark.get() {
+            chromium::set_color_scheme(dark);
         }
         match Page::new(url, self.window.scale_factor() as f32, self.chromium_wake.clone()) {
             Ok(page) => Some(Content::Chromium(Box::new(page))),
@@ -765,6 +811,11 @@ impl WebViewDelegate for Browser {
         }
     }
 
+    fn notify_fullscreen_state_changed(&self, _webview: WebView, is_fullscreen: bool) {
+        self.fullscreen_request.set(Some(is_fullscreen));
+        self.window.request_redraw();
+    }
+
     fn notify_crashed(&self, webview: WebView, reason: String, _backtrace: Option<String>) {
         eprintln!("mimir: page crashed: {reason}");
         self.crashed.borrow_mut().insert(webview.id());
@@ -791,6 +842,7 @@ impl WebViewDelegate for Browser {
 
     fn show_embedder_control(&self, _webview: WebView, control: EmbedderControl) {
         let control = match control {
+            EmbedderControl::ContextMenu(menu) => Control::Menu(menu),
             EmbedderControl::SelectElement(select) => Control::Select(select),
             EmbedderControl::ColorPicker(picker) => Control::Color(picker),
             EmbedderControl::FilePicker(picker) => Control::Files(picker),

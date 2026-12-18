@@ -122,6 +122,15 @@ pub fn start(pump_due: Arc<Mutex<Option<Instant>>>, wake: Wake) -> Result<(), St
     Ok(())
 }
 
+pub fn set_color_scheme(dark: bool) {
+    if !started() {
+        return;
+    }
+    if let Some(context) = request_context_get_global_context() {
+        context.set_chrome_color_scheme(if dark { ColorVariant::DARK } else { ColorVariant::LIGHT }, 0);
+    }
+}
+
 pub fn started() -> bool {
     STARTED.load(Ordering::SeqCst)
 }
@@ -143,6 +152,20 @@ pub fn stop() {
     }
     shutdown();
     STARTED.store(false, Ordering::SeqCst);
+}
+
+pub struct MenuEntry {
+    pub label: String,
+    pub command: i32,
+    pub enabled: bool,
+    pub separator: bool,
+}
+
+pub struct PageMenu {
+    pub x: i32,
+    pub y: i32,
+    pub entries: Vec<MenuEntry>,
+    callback: RunContextMenuCallback,
 }
 
 #[derive(Default)]
@@ -168,6 +191,8 @@ pub struct Shared {
     pub opened: RefCell<Vec<(Url, bool)>>,
     pub find: Cell<Option<(usize, usize)>>,
     pub source: RefCell<Option<String>>,
+    pub fullscreen: Cell<Option<bool>>,
+    pub menu: RefCell<Option<PageMenu>>,
     redraw: Wake,
 }
 
@@ -261,6 +286,11 @@ wrap_display_handler! {
                 *self.handlers.shared.url.borrow_mut() = url.and_then(|url| Url::parse(&url.to_string()).ok());
                 (self.handlers.shared.redraw)();
             }
+        }
+
+        fn on_fullscreen_mode_change(&self, _browser: Option<&mut Browser>, fullscreen: ::std::os::raw::c_int) {
+            self.handlers.shared.fullscreen.set(Some(fullscreen != 0));
+            (self.handlers.shared.redraw)();
         }
 
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
@@ -378,6 +408,57 @@ wrap_find_handler! {
     }
 }
 
+wrap_context_menu_handler! {
+    struct MenuBuilder {
+        handlers: Handlers,
+    }
+
+    impl ContextMenuHandler {
+        fn run_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut cef::Frame>,
+            params: Option<&mut ContextMenuParams>,
+            model: Option<&mut MenuModel>,
+            callback: Option<&mut RunContextMenuCallback>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(params), Some(model), Some(callback)) = (params, model, callback) else {
+                return false as _;
+            };
+            let mut entries = Vec::new();
+            for index in 0..model.count() {
+                let kind = model.type_at(index);
+                if kind == MenuItemType::SEPARATOR {
+                    if entries.last().is_some_and(|entry: &MenuEntry| !entry.separator) {
+                        entries.push(MenuEntry { label: String::new(), command: 0, enabled: false, separator: true });
+                    }
+                    continue;
+                }
+                if kind == MenuItemType::SUBMENU || kind == MenuItemType::NONE {
+                    continue;
+                }
+                let raw = CefString::from(&model.label_at(index)).to_string();
+                let mut label = raw.replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&");
+                if kind == MenuItemType::CHECK && model.is_checked_at(index) != 0 {
+                    label = format!("✔ {label}");
+                }
+                entries.push(MenuEntry { label, command: model.command_id_at(index), enabled: model.is_enabled_at(index) != 0, separator: false });
+            }
+            while entries.last().is_some_and(|entry| entry.separator) {
+                entries.pop();
+            }
+            if entries.is_empty() {
+                callback.cancel();
+                return true as _;
+            }
+            *self.handlers.shared.menu.borrow_mut() =
+                Some(PageMenu { x: params.xcoord(), y: params.ycoord(), entries, callback: callback.clone() });
+            (self.handlers.shared.redraw)();
+            true as _
+        }
+    }
+}
+
 wrap_client! {
     struct ClientBuilder {
         render: RenderHandler,
@@ -385,6 +466,7 @@ wrap_client! {
         load: LoadHandler,
         life_span: LifeSpanHandler,
         find: FindHandler,
+        menu: ContextMenuHandler,
     }
 
     impl Client {
@@ -406,6 +488,10 @@ wrap_client! {
 
         fn find_handler(&self) -> Option<FindHandler> {
             Some(self.find.clone())
+        }
+
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(self.menu.clone())
         }
     }
 }
@@ -450,6 +536,8 @@ impl Page {
             opened: RefCell::default(),
             find: Cell::new(None),
             source: RefCell::new(None),
+            fullscreen: Cell::new(None),
+            menu: RefCell::new(None),
             redraw,
         });
         let handlers = Handlers { shared: shared.clone() };
@@ -458,7 +546,8 @@ impl Page {
             DisplayBuilder::new(handlers.clone()),
             LoadBuilder::new(handlers.clone()),
             LifeSpanBuilder::new(handlers.clone()),
-            FindBuilder::new(handlers),
+            FindBuilder::new(handlers.clone()),
+            MenuBuilder::new(handlers),
         );
         let window_info = WindowInfo { windowless_rendering_enabled: true as _, ..Default::default() };
         let settings = BrowserSettings { windowless_frame_rate: 60, ..Default::default() };
@@ -502,6 +591,25 @@ impl Page {
 
     pub fn reload(&self) {
         self.browser.reload();
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.shared.scale.get()
+    }
+
+    pub fn choose_menu(&self, command: Option<i32>) {
+        if let Some(menu) = self.shared.menu.borrow_mut().take() {
+            match command {
+                Some(command) => menu.callback.cont(command, EventFlags::default()),
+                None => menu.callback.cancel(),
+            }
+        }
+    }
+
+    pub fn exit_fullscreen(&self) {
+        if let Some(host) = self.host() {
+            host.exit_fullscreen(true as _);
+        }
     }
 
     pub fn stop(&self) {

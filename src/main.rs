@@ -8,6 +8,7 @@ mod chromium;
 mod editor;
 mod keys;
 mod settings;
+mod theme;
 mod ui;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

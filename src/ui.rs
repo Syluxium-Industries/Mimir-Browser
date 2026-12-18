@@ -67,7 +67,9 @@ pub struct UiState {
     pub find_text: String,
     pub find_case: bool,
     find_focus: bool,
-    applied: Option<(Theme, f32)>,
+    applied: Option<(bool, f32)>,
+    pub system_dark: Option<bool>,
+    pub page_fullscreen: bool,
 }
 
 pub struct Frame {
@@ -261,18 +263,93 @@ fn tab_widget(ui: &mut egui::Ui, label: &str, loading: bool, selected: bool, chr
     (click, response)
 }
 
+fn menu_closed_by_outside_click(ctx: &Context, area: egui::Rect) -> bool {
+    ctx.input(|input| {
+        input.key_pressed(Key::Escape)
+            || (input.pointer.any_pressed() && input.pointer.interact_pos().is_some_and(|pos| !area.contains(pos)))
+    })
+}
+
+fn draw_page_menu(ctx: &Context, browser: &Browser, top: f32) {
+    let Some(page) = browser.active_chromium() else {
+        return;
+    };
+    let mut chosen = None;
+    let mut close = false;
+    {
+        let menu = page.shared.menu.borrow();
+        let Some(menu) = menu.as_ref() else {
+            return;
+        };
+        let factor = page.scale() / ctx.pixels_per_point();
+        let at = egui::pos2(menu.x as f32 * factor, top + menu.y as f32 * factor);
+        let area = egui::Area::new(egui::Id::unique("mimir-chromium-menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(at)
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::menu(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(220.0);
+                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| for entry in &menu.entries {
+                        if entry.separator {
+                            ui.separator();
+                        } else if ui.add_enabled(entry.enabled, Button::new(&entry.label).frame_when_inactive(false)).clicked() {
+                            chosen = Some(entry.command);
+                        }
+                    });
+                });
+            });
+        if chosen.is_none() && menu_closed_by_outside_click(ctx, area.response.rect) {
+            close = true;
+        }
+    }
+    if chosen.is_some() || close {
+        page.choose_menu(chosen);
+    }
+}
+
 fn draw_controls(ctx: &Context, browser: &Browser, top: f32) {
+    draw_page_menu(ctx, browser, top);
     let pixels_per_point = ctx.pixels_per_point();
     let count = browser.controls.borrow().len();
     for index in (0..count).rev() {
         let mut finished = false;
         let mut confirmed = false;
+        let mut menu_choice = None;
         {
             let mut controls = browser.controls.borrow_mut();
             let Some(control) = controls.get_mut(index) else {
                 continue;
             };
             match control {
+                Control::Menu(menu) => {
+                    let rect = menu.position();
+                    let at = egui::pos2(rect.min.x as f32 / pixels_per_point, top + rect.min.y as f32 / pixels_per_point);
+                    let area = egui::Area::new(egui::Id::unique(("mimir-page-menu", index)))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(at)
+                        .constrain(true)
+                        .show(ctx, |ui| {
+                            egui::Frame::menu(ui.style()).show(ui, |ui| {
+                                ui.set_min_width(220.0);
+                                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| for item in menu.items() {
+                                    match item {
+                                        servo::ContextMenuItem::Separator => {
+                                            ui.separator();
+                                        },
+                                        servo::ContextMenuItem::Item { label, action, enabled } => {
+                                            if ui.add_enabled(*enabled, Button::new(label).frame_when_inactive(false)).clicked() {
+                                                menu_choice = Some(*action);
+                                            }
+                                        },
+                                    }
+                                });
+                            });
+                        });
+                    if menu_choice.is_some() || menu_closed_by_outside_click(ctx, area.response.rect) {
+                        finished = true;
+                    }
+                },
                 Control::Select(select) => {
                     let rect = select.position();
                     let at = egui::pos2(
@@ -393,6 +470,10 @@ fn draw_controls(ctx: &Context, browser: &Browser, top: f32) {
         if finished {
             let control = browser.controls.borrow_mut().remove(index);
             match control {
+                Control::Menu(menu) => match menu_choice {
+                    Some(action) => menu.select(action),
+                    None => menu.dismiss(),
+                },
                 Control::Select(select) => select.submit(),
                 Control::Color(picker) => picker.submit(),
                 Control::Dialog(dialog, _) => {
@@ -539,14 +620,18 @@ fn request_quit(browser: &Browser, state: &mut UiState, actions: &mut Vec<Action
 pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Frame {
     let ctx = &root.ctx().clone();
     let mut actions = Vec::new();
-    let wanted = (state.settings.theme, state.settings.scale);
+    let dark = match state.settings.theme {
+        Theme::Light => false,
+        Theme::Dark => true,
+        Theme::System => state.system_dark.unwrap_or_else(|| ctx.system_theme() == Some(egui::Theme::Dark)),
+    };
+    let wanted = (dark, state.settings.scale);
     if state.applied != Some(wanted) {
-        ctx.set_theme(match wanted.0 {
-            Theme::System => egui::ThemePreference::System,
-            Theme::Light => egui::ThemePreference::Light,
-            Theme::Dark => egui::ThemePreference::Dark,
-        });
+        ctx.set_theme(if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
         ctx.set_zoom_factor(wanted.1);
+        if state.applied.map(|applied| applied.0) != Some(dark) {
+            browser.set_page_theme(dark);
+        }
         state.applied = Some(wanted);
     }
     let mut settings_changed = false;
@@ -682,7 +767,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
 
     let mut top: f32 = 0.0;
 
-    let show_menu = state.settings.menu_bar || state.menu_peek;
+    let show_menu = (state.settings.menu_bar || state.menu_peek) && !state.page_fullscreen;
     let menu = show_menu.then(|| Panel::top("menu").show(root, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
@@ -881,8 +966,14 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
 
     let infos = browser.infos();
     let location_id = egui::Id::unique("mimir-location");
-    let order: [u8; 3] = if state.settings.tabs_below { [1, 2, 0] } else { [0, 1, 2] };
-    for bar in order {
+    let order: &[u8] = if state.page_fullscreen {
+        &[]
+    } else if state.settings.tabs_below {
+        &[1, 2, 0]
+    } else {
+        &[0, 1, 2]
+    };
+    for &bar in order {
         match bar {
             0 => {
             let tabs = Panel::top("tabs").show(root, |ui| {

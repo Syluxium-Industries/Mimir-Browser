@@ -4029,6 +4029,7 @@ dependencies = [
  "tracing",
  "url",
  "winit",
+ "zbus",
 ]
 
 [[package]]
