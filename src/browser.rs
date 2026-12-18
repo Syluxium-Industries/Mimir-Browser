@@ -8,7 +8,8 @@ use std::rc::{Rc, Weak};
 
 use euclid::Scale;
 use servo::{
-    ConsoleLogLevel, CreateNewWebViewRequest, Cursor, LoadStatus, NamedCursor, OffscreenRenderingContext,
+    ColorPicker, ConsoleLogLevel, CreateNewWebViewRequest, Cursor, EmbedderControl, EmbedderControlId, FilePicker,
+    SelectElement, SimpleDialog, LoadStatus, NamedCursor, OffscreenRenderingContext,
     RenderingContext, Servo, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
 };
 use url::Url;
@@ -25,21 +26,41 @@ pub struct Tab {
     pub content: Content,
 }
 
+pub enum Control {
+    Select(SelectElement),
+    Color(ColorPicker),
+    Files(FilePicker),
+    Dialog(SimpleDialog, String),
+}
+
+impl Control {
+    fn id(&self) -> Option<EmbedderControlId> {
+        match self {
+            Control::Select(select) => Some(select.id()),
+            Control::Color(picker) => Some(picker.id()),
+            Control::Files(picker) => Some(picker.id()),
+            Control::Dialog(..) => None,
+        }
+    }
+}
+
 pub struct TabInfo {
     pub label: String,
     pub loading: bool,
 }
 
 pub struct Browser {
-    pub window: Window,
     pub servo: Servo,
     pub offscreen: Rc<OffscreenRenderingContext>,
     tabs: RefCell<Vec<Tab>>,
     active: Cell<usize>,
     next_id: Cell<u64>,
     crashed: RefCell<HashSet<WebViewId>>,
+    closed: RefCell<Vec<Url>>,
+    pub controls: RefCell<Vec<Control>>,
     pub page_cursor: Cell<Option<CursorIcon>>,
     me: RefCell<Weak<Browser>>,
+    pub window: Window,
 }
 
 impl Browser {
@@ -52,6 +73,8 @@ impl Browser {
             active: Cell::new(0),
             next_id: Cell::new(1),
             crashed: RefCell::new(HashSet::new()),
+            closed: RefCell::new(Vec::new()),
+            controls: RefCell::new(Vec::new()),
             page_cursor: Cell::new(Some(CursorIcon::Default)),
             me: RefCell::new(Weak::new()),
         });
@@ -140,6 +163,13 @@ impl Browser {
             let tab = tabs.remove(index);
             if let Content::Web(webview) = &tab.content {
                 self.crashed.borrow_mut().remove(&webview.id());
+                if let Some(url) = webview.url().filter(|url| url.as_str() != "about:blank") {
+                    let mut closed = self.closed.borrow_mut();
+                    closed.push(url);
+                    if closed.len() > 25 {
+                        closed.remove(0);
+                    }
+                }
             }
             tabs.len()
         };
@@ -150,6 +180,67 @@ impl Browser {
         let active = self.active.get();
         let next = if active > index || active >= remaining { active.saturating_sub(1) } else { active };
         self.activate(next.min(remaining - 1));
+    }
+
+    pub fn shut_down(&self) {
+        self.controls.borrow_mut().clear();
+        let tabs = std::mem::take(&mut *self.tabs.borrow_mut());
+        drop(tabs);
+        self.servo.spin_event_loop();
+    }
+
+    pub fn has_closed(&self) -> bool {
+        !self.closed.borrow().is_empty()
+    }
+
+    pub fn reopen_closed(&self) {
+        let url = self.closed.borrow_mut().pop();
+        if let Some(url) = url {
+            self.open_tab(url);
+        }
+    }
+
+    pub fn url_at(&self, index: usize) -> Option<Url> {
+        match self.tabs.borrow().get(index).map(|tab| &tab.content) {
+            Some(Content::Web(webview)) => webview.url().filter(|url| url.as_str() != "about:blank"),
+            _ => None,
+        }
+    }
+
+    pub fn title_at(&self, index: usize) -> String {
+        self.infos().get(index).map(|info| info.label.clone()).unwrap_or_default()
+    }
+
+    pub fn is_web(&self, index: usize) -> bool {
+        matches!(self.tabs.borrow().get(index).map(|tab| &tab.content), Some(Content::Web(_)))
+    }
+
+    pub fn reload_at(&self, index: usize) {
+        if let Some(Content::Web(webview)) = self.tabs.borrow().get(index).map(|tab| &tab.content) {
+            webview.reload();
+        }
+    }
+
+    pub fn duplicate(&self, index: usize) {
+        if let Some(url) = self.url_at(index) {
+            self.open_tab(url);
+        }
+    }
+
+    pub fn close_where(&self, keep: impl Fn(usize) -> bool) -> usize {
+        let count = self.count();
+        let mut skipped = 0;
+        for index in (0..count).rev() {
+            if keep(index) {
+                continue;
+            }
+            if self.editor_at(index).is_some_and(|editor| editor.dirty) {
+                skipped += 1;
+                continue;
+            }
+            self.close_tab(index);
+        }
+        skipped
     }
 
     pub fn count(&self) -> usize {
@@ -227,7 +318,13 @@ impl Browser {
 
     pub fn open_path(&self, path: &Path) -> Result<(), String> {
         let extension = path.extension().map(|extension| extension.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if matches!(extension.as_str(), "html" | "htm" | "xhtml" | "pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp") {
+        if extension == "pdf" {
+            return Err(format!(
+                "{} is a PDF. Mimir cannot show PDFs yet; a PDF viewer is planned.",
+                path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+            ));
+        }
+        if matches!(extension.as_str(), "html" | "htm" | "xhtml" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "avif") {
             let url = Url::from_file_path(path).map_err(|_| format!("{} is not a usable path", path.display()))?;
             self.open_tab(url);
         } else {
@@ -288,6 +385,29 @@ impl WebViewDelegate for Browser {
             let page = webview.url().map(|url| url.to_string()).unwrap_or_default();
             eprintln!("mimir console {level:?} [{page}]: {message}");
         }
+    }
+
+    fn show_embedder_control(&self, _webview: WebView, control: EmbedderControl) {
+        let control = match control {
+            EmbedderControl::SelectElement(select) => Control::Select(select),
+            EmbedderControl::ColorPicker(picker) => Control::Color(picker),
+            EmbedderControl::FilePicker(picker) => Control::Files(picker),
+            EmbedderControl::SimpleDialog(dialog) => {
+                let value = match &dialog {
+                    SimpleDialog::Prompt(prompt) => prompt.current_value().to_string(),
+                    _ => String::new(),
+                };
+                Control::Dialog(dialog, value)
+            },
+            _ => return,
+        };
+        self.controls.borrow_mut().push(control);
+        self.window.request_redraw();
+    }
+
+    fn hide_embedder_control(&self, _webview: WebView, id: EmbedderControlId) {
+        self.controls.borrow_mut().retain(|control| control.id() != Some(id));
+        self.window.request_redraw();
     }
 
     fn request_create_new(&self, _parent: WebView, request: CreateNewWebViewRequest) {

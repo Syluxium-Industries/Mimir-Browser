@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 mod app;
+mod bookmarks;
 mod browser;
 mod editor;
 mod keys;

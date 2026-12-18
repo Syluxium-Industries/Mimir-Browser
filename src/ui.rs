@@ -3,7 +3,8 @@
 
 use egui::{Button, Context, Key, KeyboardShortcut, Modifiers, Panel, RichText};
 
-use crate::browser::{self, Browser};
+use crate::bookmarks::Bookmarks;
+use crate::browser::{self, Browser, Control};
 
 pub enum Action {
     NewTab,
@@ -24,6 +25,14 @@ pub enum Action {
     PageShortcut(&'static str),
     FullScreen,
     Quit,
+    Home,
+    ToggleBookmark(usize),
+    OpenBookmark(url::Url),
+    ReopenClosed,
+    Duplicate(usize),
+    ReloadTab(usize),
+    CloseOthers(usize),
+    CloseRight(usize),
 }
 
 pub enum Confirm {
@@ -39,6 +48,8 @@ pub struct UiState {
     pub about_open: bool,
     pub confirm: Option<Confirm>,
     pub notice: Option<String>,
+    pub bookmarks: Bookmarks,
+    pub drop_hover: bool,
 }
 
 pub struct Frame {
@@ -53,6 +64,8 @@ enum Icon {
     Forward,
     Reload,
     Stop,
+    Home,
+    Star(bool),
 }
 
 fn shortcut(ctx: &Context, modifiers: Modifiers, key: Key) -> bool {
@@ -129,6 +142,44 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool, hint: &str) -> bool
             painter.line_segment([c + egui::vec2(-5.0, -5.0), c + egui::vec2(5.0, 5.0)], stroke);
             painter.line_segment([c + egui::vec2(5.0, -5.0), c + egui::vec2(-5.0, 5.0)], stroke);
         },
+        Icon::Home => {
+            let roof = vec![c + egui::vec2(-7.0, -0.5), c + egui::vec2(0.0, -7.0), c + egui::vec2(7.0, -0.5)];
+            painter.add(egui::Shape::line(roof, stroke));
+            let body = vec![
+                c + egui::vec2(-5.0, -2.0),
+                c + egui::vec2(-5.0, 6.5),
+                c + egui::vec2(5.0, 6.5),
+                c + egui::vec2(5.0, -2.0),
+            ];
+            painter.add(egui::Shape::line(body, stroke));
+            painter.line_segment([c + egui::vec2(-1.5, 6.5), c + egui::vec2(-1.5, 2.0)], stroke);
+            painter.line_segment([c + egui::vec2(-1.5, 2.0), c + egui::vec2(1.5, 2.0)], stroke);
+            painter.line_segment([c + egui::vec2(1.5, 2.0), c + egui::vec2(1.5, 6.5)], stroke);
+        },
+        Icon::Star(filled) => {
+            let points: Vec<egui::Pos2> = (0..10)
+                .map(|i| {
+                    let radius = if i % 2 == 0 { 7.5 } else { 3.2 };
+                    let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                    c + egui::vec2(angle.cos() * radius, angle.sin() * radius + 0.5)
+                })
+                .collect();
+            if filled {
+                let gold = egui::Color32::from_rgb(0xE8, 0xA3, 0x17);
+                painter.add(egui::Shape::convex_polygon(vec![c + egui::vec2(0.0, 0.5)], gold, egui::Stroke::NONE));
+                for i in 0..10 {
+                    let next = (i + 1) % 10;
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![c + egui::vec2(0.0, 0.5), points[i], points[next]],
+                        gold,
+                        egui::Stroke::NONE,
+                    ));
+                }
+                painter.add(egui::Shape::closed_line(points, egui::Stroke::new(1.2, gold)));
+            } else {
+                painter.add(egui::Shape::closed_line(points, egui::Stroke::new(1.4, color)));
+            }
+        },
     }
     enabled && response.clicked()
 }
@@ -139,7 +190,7 @@ enum TabClick {
     Close,
 }
 
-fn tab_widget(ui: &mut egui::Ui, label: &str, loading: bool, selected: bool) -> TabClick {
+fn tab_widget(ui: &mut egui::Ui, label: &str, loading: bool, selected: bool) -> (TabClick, egui::Response) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(200.0, 30.0), egui::Sense::click());
     let close_rect = egui::Rect::from_center_size(rect.right_center() - egui::vec2(16.0, 0.0), egui::vec2(20.0, 20.0));
     let over_close = ui.input(|input| input.pointer.hover_pos()).is_some_and(|pos| close_rect.contains(pos));
@@ -176,12 +227,160 @@ fn tab_widget(ui: &mut egui::Ui, label: &str, loading: bool, selected: bool) -> 
     painter.line_segment([c + egui::vec2(-4.0, -4.0), c + egui::vec2(4.0, 4.0)], cross);
     painter.line_segment([c + egui::vec2(4.0, -4.0), c + egui::vec2(-4.0, 4.0)], cross);
     let response = response.on_hover_text(label);
-    if response.middle_clicked() || (response.clicked() && over_close) {
+    let click = if response.middle_clicked() || (response.clicked() && over_close) {
         TabClick::Close
     } else if response.clicked() {
         TabClick::Select
     } else {
         TabClick::None
+    };
+    (click, response)
+}
+
+fn draw_controls(ctx: &Context, browser: &Browser, top: f32) {
+    let pixels_per_point = ctx.pixels_per_point();
+    let count = browser.controls.borrow().len();
+    for index in (0..count).rev() {
+        let mut finished = false;
+        let mut confirmed = false;
+        {
+            let mut controls = browser.controls.borrow_mut();
+            let Some(control) = controls.get_mut(index) else {
+                continue;
+            };
+            match control {
+                Control::Select(select) => {
+                    let rect = select.position();
+                    let at = egui::pos2(
+                        rect.min.x as f32 / pixels_per_point,
+                        top + rect.max.y as f32 / pixels_per_point,
+                    );
+                    let width = (rect.width() as f32 / pixels_per_point).max(160.0);
+                    let selected = select.selected_options();
+                    let mut chosen = None;
+                    let area = egui::Area::new(egui::Id::unique(("mimir-select", index)))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(at)
+                        .show(ctx, |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.set_min_width(width);
+                                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                                    let mut option = |ui: &mut egui::Ui, option: &servo::SelectElementOption, indent: bool| {
+                                        let label = if indent { format!("    {}", option.label) } else { option.label.clone() };
+                                        let response = ui.add_enabled(
+                                            !option.is_disabled,
+                                            Button::selectable(selected.contains(&option.id), label),
+                                        );
+                                        if response.clicked() {
+                                            chosen = Some(option.id);
+                                        }
+                                    };
+                                    for entry in select.options() {
+                                        match entry {
+                                            servo::SelectElementOptionOrOptgroup::Option(item) => option(ui, item, false),
+                                            servo::SelectElementOptionOrOptgroup::Optgroup { label, options } => {
+                                                ui.label(RichText::new(label).strong());
+                                                for item in options {
+                                                    option(ui, item, true);
+                                                }
+                                            },
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    let clicked_away = ctx.input(|input| input.pointer.any_pressed())
+                        && !area.response.contains_pointer();
+                    let escape = ctx.input(|input| input.key_pressed(Key::Escape));
+                    if let Some(id) = chosen {
+                        select.select(vec![id]);
+                        finished = true;
+                    } else if clicked_away || escape {
+                        finished = true;
+                    }
+                },
+                Control::Color(picker) => {
+                    let current = picker.current_color().map(|color| [color.red, color.green, color.blue]).unwrap_or([0, 0, 0]);
+                    let mut color = egui::Color32::from_rgb(current[0], current[1], current[2]);
+                    let mut done = None;
+                    egui::Window::new("Choose a colour")
+                        .id(egui::Id::unique(("mimir-color", index)))
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                        .show(ctx, |ui| {
+                            egui::widgets::color_picker::color_picker_color32(ui, &mut color, egui::color_picker::Alpha::Opaque);
+                            ui.horizontal(|ui| {
+                                if ui.button("OK").clicked() {
+                                    done = Some(true);
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    done = Some(false);
+                                }
+                            });
+                        });
+                    if color.r() != current[0] || color.g() != current[1] || color.b() != current[2] {
+                        picker.select(Some(servo::RgbColor { red: color.r(), green: color.g(), blue: color.b() }));
+                    }
+                    if let Some(keep) = done {
+                        if !keep {
+                            picker.select(Some(servo::RgbColor { red: current[0], green: current[1], blue: current[2] }));
+                        }
+                        finished = true;
+                    }
+                },
+                Control::Dialog(dialog, value) => {
+                    let mut outcome = None;
+                    let message = dialog.message().to_string();
+                    let is_prompt = matches!(dialog, servo::SimpleDialog::Prompt(_));
+                    let is_alert = matches!(dialog, servo::SimpleDialog::Alert(_));
+                    egui::Window::new("This page says")
+                        .id(egui::Id::unique(("mimir-dialog", index)))
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top + 24.0))
+                        .show(ctx, |ui| {
+                            ui.set_max_width(460.0);
+                            ui.label(&message);
+                            if is_prompt {
+                                ui.text_edit_singleline(value);
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("OK").clicked() {
+                                    outcome = Some(true);
+                                }
+                                if !is_alert && ui.button("Cancel").clicked() {
+                                    outcome = Some(false);
+                                }
+                            });
+                        });
+                    if let Some(accepted) = outcome {
+                        if let servo::SimpleDialog::Prompt(prompt) = dialog {
+                            prompt.set_current_value(value);
+                        }
+                        confirmed = accepted;
+                        finished = true;
+                    }
+                },
+                Control::Files(_) => {},
+            }
+        }
+        if finished {
+            let control = browser.controls.borrow_mut().remove(index);
+            match control {
+                Control::Select(select) => select.submit(),
+                Control::Color(picker) => picker.submit(),
+                Control::Dialog(dialog, _) => {
+                    if confirmed {
+                        dialog.confirm();
+                    } else {
+                        dialog.dismiss();
+                    }
+                },
+                Control::Files(_) => {},
+            }
+        }
     }
 }
 
@@ -255,6 +454,15 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         if shortcut(ctx, Modifiers::COMMAND, key) {
             actions.push(Action::Activate(index));
         }
+    }
+    if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::T) {
+        actions.push(Action::ReopenClosed);
+    }
+    if !editor_active && shortcut(ctx, Modifiers::COMMAND, Key::D) {
+        actions.push(Action::ToggleBookmark(active_index));
+    }
+    if shortcut(ctx, Modifiers::ALT, Key::Home) {
+        actions.push(Action::Home);
     }
     if shortcut(ctx, Modifiers::COMMAND, Key::Num9) {
         actions.push(Action::Activate(browser.count().saturating_sub(1)));
@@ -385,16 +593,34 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 if item_if(ui, can_forward, "Forward", "Alt+Right") {
                     actions.push(Action::Forward);
                 }
+                if item(ui, "Home", "Alt+Home") {
+                    actions.push(Action::Home);
+                }
                 ui.separator();
-                later(ui, "Reopen Closed Tab", "Ctrl+Shift+T");
+                if item_if(ui, browser.has_closed(), "Reopen Closed Tab", "Ctrl+Shift+T") {
+                    actions.push(Action::ReopenClosed);
+                }
                 later(ui, "Show All History", "Ctrl+H");
                 later(ui, "Clear Recent History...", "Ctrl+Shift+Del");
             });
             ui.menu_button("Bookmarks", |ui| {
-                later(ui, "Bookmark This Page", "Ctrl+D");
+                let current = active.as_ref().and_then(|webview| webview.url()).filter(|url| url.as_str() != "about:blank");
+                let marked = current.as_ref().is_some_and(|url| state.bookmarks.contains(url));
+                if item_if(ui, current.is_some(), if marked { "Remove Bookmark" } else { "Bookmark This Page" }, "Ctrl+D") {
+                    actions.push(Action::ToggleBookmark(active_index));
+                }
                 later(ui, "Bookmark All Tabs...", "Ctrl+Shift+D");
-                ui.separator();
                 later(ui, "Manage Bookmarks", "Ctrl+Shift+O");
+                ui.separator();
+                if state.bookmarks.items.is_empty() {
+                    ui.add_enabled(false, Button::new("No bookmarks yet"));
+                }
+                for (title, url) in &state.bookmarks.items {
+                    if ui.add(Button::new(truncate(title, 60))).on_hover_text(url.as_str()).clicked() {
+                        actions.push(Action::OpenBookmark(url.clone()));
+                        ui.close();
+                    }
+                }
             });
             ui.menu_button("Tools", |ui| {
                 later(ui, "Downloads", "Ctrl+J");
@@ -422,12 +648,54 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                let count = infos.len();
                 for (index, info) in infos.iter().enumerate() {
-                    match tab_widget(ui, &info.label, info.loading, index == active_index) {
+                    let (click, response) = tab_widget(ui, &info.label, info.loading, index == active_index);
+                    match click {
                         TabClick::Select => actions.push(Action::Activate(index)),
                         TabClick::Close => request_close(browser, state, &mut actions, index),
                         TabClick::None => {},
                     }
+                    let web = browser.is_web(index);
+                    let bookmarked = browser.url_at(index).is_some_and(|url| state.bookmarks.contains(&url));
+                    response.context_menu(|ui| {
+                        if web {
+                            if ui.button("Reload Tab").clicked() {
+                                actions.push(Action::ReloadTab(index));
+                                ui.close();
+                            }
+                            if ui.add_enabled(browser.url_at(index).is_some(), Button::new("Duplicate Tab")).clicked() {
+                                actions.push(Action::Duplicate(index));
+                                ui.close();
+                            }
+                            let label = if bookmarked { "Remove Bookmark" } else { "Bookmark Tab" };
+                            if ui.add_enabled(browser.url_at(index).is_some(), Button::new(label)).clicked() {
+                                actions.push(Action::ToggleBookmark(index));
+                                ui.close();
+                            }
+                        } else if ui.button("Save").clicked() {
+                            actions.push(Action::Save(index));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Close Tab").clicked() {
+                            request_close(browser, state, &mut actions, index);
+                            ui.close();
+                        }
+                        if ui.add_enabled(count > 1, Button::new("Close Other Tabs")).clicked() {
+                            actions.push(Action::CloseOthers(index));
+                            ui.close();
+                        }
+                        if ui.add_enabled(index + 1 < count, Button::new("Close Tabs to the Right")).clicked() {
+                            actions.push(Action::CloseRight(index));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.add_enabled(browser.has_closed(), Button::new("Reopen Closed Tab")).clicked() {
+                            actions.push(Action::ReopenClosed);
+                            ui.close();
+                        }
+                    });
                 }
                 ui.add_space(4.0);
                 if ui.add(Button::new("+").min_size(egui::vec2(28.0, 26.0))).on_hover_text("New tab (Ctrl+T)").clicked() {
@@ -453,8 +721,13 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             } else if icon_button(ui, Icon::Reload, active.is_some(), "Reload (Ctrl+R)") {
                 actions.push(Action::Reload);
             }
+            if icon_button(ui, Icon::Home, true, "Home (Alt+Home)") {
+                actions.push(Action::Home);
+            }
+            let current = active.as_ref().and_then(|webview| webview.url()).filter(|url| url.as_str() != "about:blank");
+            let marked = current.as_ref().is_some_and(|url| state.bookmarks.contains(url));
             let field = ui.add_sized(
-                [ui.available_width(), 26.0],
+                [ui.available_width() - 36.0, 26.0],
                 egui::TextEdit::singleline(&mut state.location)
                     .id(location_id)
                     .hint_text("Search with DuckDuckGo or enter address"),
@@ -466,6 +739,10 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             state.editing = field.has_focus();
             if field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
                 actions.push(Action::Go(state.location.clone()));
+            }
+            let hint = if marked { "Remove bookmark (Ctrl+D)" } else { "Bookmark this page (Ctrl+D)" };
+            if icon_button(ui, Icon::Star(marked), current.is_some(), hint) {
+                actions.push(Action::ToggleBookmark(active_index));
             }
         });
     });
@@ -502,6 +779,29 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         });
     } else {
         page_visible = true;
+    }
+
+    draw_controls(ctx, browser, top);
+
+    if state.drop_hover {
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("mimir-drop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(rect, 0.0, egui::Color32::from_black_alpha(90));
+                let inner = rect.shrink(40.0);
+                painter.rect_stroke(inner, 12.0, egui::Stroke::new(2.5, egui::Color32::WHITE), egui::StrokeKind::Inside);
+                painter.text(
+                    inner.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Drop to open in a new tab",
+                    egui::FontId::proportional(26.0),
+                    egui::Color32::WHITE,
+                );
+            });
     }
 
     if let Some(notice) = state.notice.clone() {

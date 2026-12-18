@@ -22,10 +22,13 @@ use winit::keyboard::ModifiersState;
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Fullscreen, Window, WindowId};
 
-use crate::browser::{self, Browser};
+use crate::bookmarks::Bookmarks;
+use crate::browser::{self, Browser, Control};
 use crate::editor::Editor;
 use crate::keys;
 use crate::ui::{self, Action, UiState};
+
+const HOME: &str = "https://duckduckgo.com/";
 
 pub struct Wake;
 
@@ -45,9 +48,9 @@ impl EventLoopWaker for Waker {
 }
 
 pub struct Running {
+    egui: EguiGlow,
     browser: Rc<Browser>,
     window_context: Rc<WindowRenderingContext>,
-    egui: EguiGlow,
     ui: UiState,
     top_px: f32,
     page_visible: bool,
@@ -58,6 +61,14 @@ pub struct Running {
     started: std::time::Instant,
     snapshot: Option<String>,
     repaint_at: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.browser.offscreen.make_current();
+        self.egui.destroy();
+        self.browser.shut_down();
+    }
 }
 
 pub enum App {
@@ -126,6 +137,7 @@ impl ApplicationHandler<Wake> for App {
 
         let browser = Browser::new(window, servo, offscreen);
         let mut ui = UiState::default();
+        ui.bookmarks = Bookmarks::load();
         let start_path = start.as_deref().map(PathBuf::from).filter(|path| path.is_file());
         if let Some(path) = start_path {
             if let Err(error) = browser.open_path(&path) {
@@ -159,6 +171,10 @@ impl ApplicationHandler<Wake> for App {
         if let App::Running(running) = self {
             running.browser.servo.spin_event_loop();
         }
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        *self = App::Done;
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -195,13 +211,30 @@ impl ApplicationHandler<Wake> for App {
                     running.ui.confirm = Some(ui::Confirm::Quit);
                     running.browser.window.request_redraw();
                 } else {
+                    running.browser.window.set_visible(false);
                     event_loop.exit();
                 }
             },
             WindowEvent::RedrawRequested => {
                 if running.redraw() {
+                    running.browser.window.set_visible(false);
                     event_loop.exit();
                 }
+            },
+            WindowEvent::HoveredFile(_) => {
+                running.ui.drop_hover = true;
+                running.browser.window.request_redraw();
+            },
+            WindowEvent::HoveredFileCancelled => {
+                running.ui.drop_hover = false;
+                running.browser.window.request_redraw();
+            },
+            WindowEvent::DroppedFile(path) => {
+                running.ui.drop_hover = false;
+                if let Err(error) = running.browser.open_path(&path) {
+                    running.ui.notice = Some(error);
+                }
+                running.browser.window.request_redraw();
             },
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
@@ -382,7 +415,16 @@ impl Running {
             *title = wanted_title;
         }
 
-        let mut quit = false;
+        let mut quit = std::env::var("MIMIR_QUIT_AFTER")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|seconds| started.elapsed().as_secs() >= seconds);
+        if quit {
+            eprintln!("mimir: quit requested at {:.3}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0));
+        }
+        if std::env::var_os("MIMIR_QUIT_AFTER").is_some() {
+            browser.window.request_redraw();
+        }
         let actions = frame.unwrap_or_default();
         let changed = !actions.is_empty();
         for action in actions {
@@ -460,6 +502,80 @@ impl Running {
                     browser.window.set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
                 },
                 Action::Quit => quit = true,
+                Action::Home => {
+                    let home = url::Url::parse(HOME).expect("home page address is valid");
+                    match browser.active() {
+                        Some(webview) => webview.load(home),
+                        None => browser.open_tab(home),
+                    }
+                },
+                Action::ToggleBookmark(index) => {
+                    if let Some(url) = browser.url_at(index) {
+                        if let Err(error) = state.bookmarks.toggle(browser.title_at(index), url) {
+                            state.notice = Some(format!("Could not save bookmarks: {error}"));
+                        }
+                    }
+                },
+                Action::OpenBookmark(url) => match browser.active() {
+                    Some(webview) => webview.load(url),
+                    None => browser.open_tab(url),
+                },
+                Action::ReopenClosed => browser.reopen_closed(),
+                Action::Duplicate(index) => browser.duplicate(index),
+                Action::ReloadTab(index) => browser.reload_at(index),
+                Action::CloseOthers(index) => {
+                    let skipped = browser.close_where(|other| other == index);
+                    if skipped > 0 {
+                        state.notice = Some(format!("{skipped} tab{} with unsaved changes stayed open.", if skipped == 1 { "" } else { "s" }));
+                    }
+                },
+                Action::CloseRight(index) => {
+                    let skipped = browser.close_where(|other| other <= index);
+                    if skipped > 0 {
+                        state.notice = Some(format!("{skipped} tab{} with unsaved changes stayed open.", if skipped == 1 { "" } else { "s" }));
+                    }
+                },
+            }
+        }
+        let pickers: Vec<servo::FilePicker> = {
+            let mut controls = browser.controls.borrow_mut();
+            let mut pickers = Vec::new();
+            let mut index = 0;
+            while index < controls.len() {
+                if matches!(controls[index], Control::Files(_)) {
+                    if let Control::Files(picker) = controls.remove(index) {
+                        pickers.push(picker);
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            pickers
+        };
+        for mut picker in pickers {
+            let mut dialog = rfd::FileDialog::new().set_title("Choose File");
+            let extensions: Vec<String> = picker
+                .filter_patterns()
+                .iter()
+                .map(|pattern| pattern.0.trim_start_matches('.').to_string())
+                .filter(|pattern| !pattern.is_empty() && !pattern.contains('/'))
+                .collect();
+            if !extensions.is_empty() {
+                dialog = dialog.add_filter("Accepted files", &extensions);
+            }
+            let chosen = if picker.select_directory() {
+                dialog.pick_folder().map(|path| vec![path])
+            } else if picker.allow_select_multiple() {
+                dialog.pick_files()
+            } else {
+                dialog.pick_file().map(|path| vec![path])
+            };
+            match chosen {
+                Some(paths) => {
+                    picker.select(&paths);
+                    picker.submit();
+                },
+                None => picker.dismiss(),
             }
         }
         if changed {
@@ -501,10 +617,11 @@ fn is_browser_shortcut(event: &winit::event::KeyEvent, modifiers: ModifiersState
         Key::Named(NamedKey::F5 | NamedKey::F11) => true,
         Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => modifiers.alt_key(),
         Key::Named(NamedKey::Tab | NamedKey::PageUp | NamedKey::PageDown) => modifiers.control_key(),
+        Key::Named(NamedKey::Home) => modifiers.alt_key(),
         Key::Character(text) => {
             let text = text.to_lowercase();
             (modifiers.control_key()
-                && (matches!(text.as_str(), "t" | "w" | "q" | "l" | "r" | "o")
+                && (matches!(text.as_str(), "t" | "w" | "q" | "l" | "r" | "o" | "d")
                     || text.chars().all(|character| character.is_ascii_digit())
                     || (modifiers.shift_key() && text == "n")))
                 || (modifiers.alt_key() && text == "d")
