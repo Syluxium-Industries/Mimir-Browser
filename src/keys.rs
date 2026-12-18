@@ -14,7 +14,7 @@ pub fn to_servo(event: &KeyEvent, modifiers: ModifiersState) -> Option<KeyboardE
         _ => return None,
     };
     let mut keyboard_event = KeyboardEvent::from_state_and_key(state, key);
-    keyboard_event.event.modifiers = servo_modifiers(modifiers);
+    keyboard_event.event.modifiers = self::modifiers(modifiers);
     keyboard_event.event.repeat = event.repeat;
     Some(keyboard_event)
 }
@@ -28,7 +28,7 @@ pub fn with_control(character: &str) -> [KeyboardEvent; 2] {
     [make(KeyState::Down), make(KeyState::Up)]
 }
 
-fn servo_modifiers(state: ModifiersState) -> Modifiers {
+pub fn modifiers(state: ModifiersState) -> Modifiers {
     let mut modifiers = Modifiers::empty();
     if state.shift_key() {
         modifiers |= Modifiers::SHIFT;

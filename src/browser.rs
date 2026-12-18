@@ -6,7 +6,7 @@ use std::rc::{Rc, Weak};
 
 use euclid::Scale;
 use servo::{
-    CreateNewWebViewRequest, LoadStatus, OffscreenRenderingContext, RenderingContext, Servo, WebView,
+    ConsoleLogLevel, CreateNewWebViewRequest, LoadStatus, OffscreenRenderingContext, RenderingContext, Servo, WebView,
     WebViewBuilder, WebViewDelegate,
 };
 use url::Url;
@@ -151,6 +151,13 @@ impl WebViewDelegate for Browser {
         let index = self.tabs.borrow().iter().position(|tab| tab.id() == webview.id());
         if let Some(index) = index {
             self.close_tab(index);
+        }
+    }
+
+    fn show_console_message(&self, webview: WebView, level: ConsoleLogLevel, message: String) {
+        if std::env::var_os("MIMIR_CONSOLE").is_some() || matches!(level, ConsoleLogLevel::Error) {
+            let page = webview.url().map(|url| url.to_string()).unwrap_or_default();
+            eprintln!("mimir console {level:?} [{page}]: {message}");
         }
     }
 

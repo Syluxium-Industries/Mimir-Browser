@@ -7,7 +7,7 @@ use std::sync::Arc;
 use egui_glow::{CallbackFn, EguiGlow};
 use euclid::{Point2D, Rect, Size2D};
 use servo::{
-    DevicePoint, EventLoopWaker, InputEvent, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent,
+    DevicePoint, EventLoopWaker, InputEvent, MouseButton, MouseButtonAction, MouseButtonEvent,
     MouseMoveEvent, RenderingContext, ServoBuilder, WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
 };
 use tracing::warn;
@@ -70,9 +70,16 @@ impl ApplicationHandler<Wake> for App {
         let App::Starting(waker, start) = std::mem::replace(self, App::Done) else {
             return;
         };
-        let attributes = Window::default_attributes()
+        let mut attributes = Window::default_attributes()
             .with_title("Mimir")
             .with_inner_size(LogicalSize::new(1280.0, 800.0));
+        if let Some((x, y)) = std::env::var("MIMIR_POSITION")
+            .ok()
+            .and_then(|value| value.split_once(',').map(|(x, y)| (x.trim().parse::<i32>(), y.trim().parse::<i32>())))
+            .and_then(|(x, y)| Some((x.ok()?, y.ok()?)))
+        {
+            attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
+        }
         let window = event_loop.create_window(attributes).expect("could not create the window");
         let display = event_loop.display_handle().expect("no display handle");
         let handle = window.window_handle().expect("no window handle");
@@ -196,14 +203,14 @@ impl ApplicationHandler<Wake> for App {
                 let Some(webview) = running.browser.active() else {
                     return;
                 };
-                let (x, y, mode) = match delta {
-                    MouseScrollDelta::LineDelta(dx, dy) => ((dx * 76.0) as f64, (dy * 76.0) as f64, WheelMode::DeltaLine),
-                    MouseScrollDelta::PixelDelta(delta) => (delta.x, delta.y, WheelMode::DeltaPixel),
+                let (x, y) = match delta {
+                    MouseScrollDelta::LineDelta(dx, dy) => ((dx * 76.0) as f64, (dy * 76.0) as f64),
+                    MouseScrollDelta::PixelDelta(delta) => (delta.x, delta.y),
                 };
                 webview.notify_input_event(InputEvent::Wheel(WheelEvent::new(
-                    WheelDelta { x, y, z: 0.0, mode },
+                    WheelDelta { x, y, z: 0.0, mode: WheelMode::DeltaPixel },
                     point.into(),
-                    Modifiers::default(),
+                    keys::modifiers(running.modifiers),
                 )));
             },
             WindowEvent::KeyboardInput { event, .. } => {
@@ -262,7 +269,7 @@ impl Running {
         let _ = browser.offscreen.make_current();
         window_context.prepare_for_rendering();
         egui.paint(&browser.window);
-        if started.elapsed().as_secs() >= 8 {
+        if started.elapsed().as_secs() >= std::env::var("MIMIR_SNAPSHOT_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(8) {
             if let Some(path) = snapshot.take() {
                 let size = window_context.size();
                 let rect = servo::DeviceIntRect::from_size(servo::DeviceIntSize::new(size.width as i32, size.height as i32));
