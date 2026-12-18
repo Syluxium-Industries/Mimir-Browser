@@ -3,6 +3,7 @@
 
 mod app;
 mod browser;
+mod editor;
 mod keys;
 mod ui;
 

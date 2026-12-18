@@ -1,25 +1,29 @@
 // Copyright (c) 2026 Syluxium Industries
 // SPDX-License-Identifier: MPL-2.0
 
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use egui_glow::{CallbackFn, EguiGlow};
 use euclid::{Point2D, Rect, Size2D};
 use servo::{
     DevicePoint, EventLoopWaker, InputEvent, MouseButton, MouseButtonAction, MouseButtonEvent,
-    MouseMoveEvent, RenderingContext, ServoBuilder, WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
+    MouseLeftViewportEvent, MouseMoveEvent, RenderingContext, ServoBuilder, WheelDelta, WheelEvent, WheelMode,
+    WindowRenderingContext,
 };
 use tracing::warn;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::browser::{self, Browser};
+use crate::editor::Editor;
 use crate::keys;
 use crate::ui::{self, Action, UiState};
 
@@ -46,11 +50,14 @@ pub struct Running {
     egui: EguiGlow,
     ui: UiState,
     top_px: f32,
+    page_visible: bool,
     mouse: PhysicalPosition<f64>,
+    mouse_in_page: bool,
     modifiers: ModifiersState,
     title: String,
     started: std::time::Instant,
     snapshot: Option<String>,
+    repaint_at: Arc<Mutex<Option<Instant>>>,
 }
 
 pub enum App {
@@ -72,7 +79,8 @@ impl ApplicationHandler<Wake> for App {
         };
         let mut attributes = Window::default_attributes()
             .with_title("Mimir")
-            .with_inner_size(LogicalSize::new(1280.0, 800.0));
+            .with_inner_size(LogicalSize::new(1280.0, 800.0))
+            .with_min_inner_size(LogicalSize::new(480.0, 320.0));
         if let Some((x, y)) = std::env::var("MIMIR_POSITION")
             .ok()
             .and_then(|value| value.split_once(',').map(|(x, y)| (x.trim().parse::<i32>(), y.trim().parse::<i32>())))
@@ -91,6 +99,7 @@ impl ApplicationHandler<Wake> for App {
         let offscreen = Rc::new(window_context.offscreen_context(window.inner_size()));
         let _ = offscreen.make_current();
 
+        let repaint_proxy = Mutex::new(waker.0.clone());
         let servo = ServoBuilder::default().event_loop_waker(Box::new(waker)).build();
         servo.setup_logging();
 
@@ -99,28 +108,50 @@ impl ApplicationHandler<Wake> for App {
             options.zoom_with_keyboard = false;
             options.fallback_theme = egui::Theme::Light;
         });
+        let repaint_at: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let pending = repaint_at.clone();
+        egui.egui_ctx.set_request_repaint_callback(move |info| {
+            let due = Instant::now() + info.delay;
+            if let Ok(mut slot) = pending.lock() {
+                if slot.is_none_or(|current| due < current) {
+                    *slot = Some(due);
+                }
+            }
+            if info.delay.is_zero() {
+                if let Ok(proxy) = repaint_proxy.lock() {
+                    let _ = proxy.send_event(Wake);
+                }
+            }
+        });
 
         let browser = Browser::new(window, servo, offscreen);
-        let first = start
-            .as_deref()
-            .and_then(browser::address_to_url)
-            .unwrap_or_else(browser::blank);
-        let blank_start = first.as_str() == "about:blank";
-        browser.open_tab(first);
-
         let mut ui = UiState::default();
-        ui.focus_location = blank_start;
+        let start_path = start.as_deref().map(PathBuf::from).filter(|path| path.is_file());
+        if let Some(path) = start_path {
+            if let Err(error) = browser.open_path(&path) {
+                ui.notice = Some(error);
+                browser.open_tab(browser::blank());
+            }
+        } else {
+            let first = start.as_deref().and_then(browser::address_to_url).unwrap_or_else(browser::blank);
+            ui.focus_location = first.as_str() == "about:blank";
+            browser.open_tab(first);
+        }
+
         *self = App::Running(Box::new(Running {
             browser,
             window_context,
             egui,
             ui,
             top_px: 0.0,
+            page_visible: true,
             mouse: PhysicalPosition::new(0.0, 0.0),
+            mouse_in_page: false,
             modifiers: ModifiersState::empty(),
             title: String::new(),
             started: std::time::Instant::now(),
             snapshot: std::env::var("MIMIR_SNAPSHOT").ok(),
+            repaint_at,
         }));
     }
 
@@ -130,33 +161,77 @@ impl ApplicationHandler<Wake> for App {
         }
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let App::Running(running) = self else {
+            return;
+        };
+        let due = running.repaint_at.lock().ok().and_then(|slot| *slot);
+        match due {
+            Some(due) if due <= Instant::now() + Duration::from_millis(1) => {
+                if let Ok(mut slot) = running.repaint_at.lock() {
+                    *slot = None;
+                }
+                running.browser.window.request_redraw();
+                event_loop.set_control_flow(ControlFlow::Wait);
+            },
+            Some(due) => event_loop.set_control_flow(ControlFlow::WaitUntil(due)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let App::Running(running) = self else {
             return;
         };
         running.browser.servo.spin_event_loop();
         let response = running.egui.on_window_event(&running.browser.window, &event);
-        if response.repaint {
+        if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
             running.browser.window.request_redraw();
         }
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if running.browser.dirty_editors() > 0 {
+                    running.ui.confirm = Some(ui::Confirm::Quit);
+                    running.browser.window.request_redraw();
+                } else {
+                    event_loop.exit();
+                }
+            },
             WindowEvent::RedrawRequested => {
                 if running.redraw() {
                     event_loop.exit();
                 }
             },
             WindowEvent::Resized(size) => {
-                running.window_context.resize(size);
+                if size.width > 0 && size.height > 0 {
+                    running.window_context.resize(size);
+                }
                 running.browser.window.request_redraw();
             },
             WindowEvent::ModifiersChanged(modifiers) => running.modifiers = modifiers.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 running.mouse = position;
-                if let Some(point) = running.page_point() {
-                    if let Some(webview) = running.browser.active() {
+                let Some(webview) = running.browser.active() else {
+                    return;
+                };
+                match running.page_point() {
+                    Some(point) => {
+                        running.mouse_in_page = true;
                         webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(point.into())));
+                    },
+                    None if running.mouse_in_page => {
+                        running.mouse_in_page = false;
+                        webview.notify_input_event(InputEvent::MouseLeftViewport(MouseLeftViewportEvent::default()));
+                    },
+                    None => {},
+                }
+            },
+            WindowEvent::CursorLeft { .. } => {
+                if running.mouse_in_page {
+                    running.mouse_in_page = false;
+                    if let Some(webview) = running.browser.active() {
+                        webview.notify_input_event(InputEvent::MouseLeftViewport(MouseLeftViewportEvent::default()));
                     }
                 }
             },
@@ -164,10 +239,7 @@ impl ApplicationHandler<Wake> for App {
                 if response.consumed {
                     return;
                 }
-                let Some(point) = running.page_point() else {
-                    return;
-                };
-                let Some(webview) = running.browser.active() else {
+                let (Some(point), Some(webview)) = (running.page_point(), running.browser.active()) else {
                     return;
                 };
                 let button = match button {
@@ -190,17 +262,10 @@ impl ApplicationHandler<Wake> for App {
                     });
                     webview.set_focused(true);
                 }
-                webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
-                    action,
-                    button,
-                    point.into(),
-                )));
+                webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(action, button, point.into())));
             },
             WindowEvent::MouseWheel { delta, .. } => {
-                let Some(point) = running.page_point() else {
-                    return;
-                };
-                let Some(webview) = running.browser.active() else {
+                let (Some(point), Some(webview)) = (running.page_point(), running.browser.active()) else {
                     return;
                 };
                 let (x, y) = match delta {
@@ -214,7 +279,10 @@ impl ApplicationHandler<Wake> for App {
                 )));
             },
             WindowEvent::KeyboardInput { event, .. } => {
-                if running.egui.egui_ctx.egui_wants_keyboard_input() || is_browser_shortcut(&event, running.modifiers) {
+                if !running.page_visible
+                    || running.egui.egui_ctx.egui_wants_keyboard_input()
+                    || is_browser_shortcut(&event, running.modifiers)
+                {
                     return;
                 }
                 if let (Some(webview), Some(key_event)) = (running.browser.active(), keys::to_servo(&event, running.modifiers)) {
@@ -228,12 +296,15 @@ impl ApplicationHandler<Wake> for App {
 
 impl Running {
     fn page_point(&self) -> Option<DevicePoint> {
+        if !self.page_visible {
+            return None;
+        }
         let y = self.mouse.y as f32 - self.top_px;
         (y >= 0.0).then(|| DevicePoint::new(self.mouse.x as f32, y))
     }
 
     fn redraw(&mut self) -> bool {
-        let Running { browser, window_context, egui, ui: state, top_px, title, started, snapshot, .. } = self;
+        let Running { browser, window_context, egui, ui: state, top_px, page_visible, title, started, snapshot, mouse, .. } = self;
         let _ = browser.offscreen.make_current();
         let mut frame = None;
         egui.run(&browser.window, |root| {
@@ -241,35 +312,40 @@ impl Running {
             let ctx = root.ctx().clone();
             let pixels_per_point = ctx.pixels_per_point();
             *top_px = drawn.top * pixels_per_point;
+            *page_visible = drawn.page_visible;
             let page = root.available_rect_before_wrap();
-            if let Some(webview) = browser.active() {
-                let wanted = Size2D::new(page.width(), page.height()) * pixels_per_point;
-                if wanted != webview.size() && wanted.width >= 1.0 && wanted.height >= 1.0 {
-                    webview.resize(PhysicalSize::new(wanted.width as u32, wanted.height as u32));
+            if drawn.page_visible {
+                if let Some(webview) = browser.active() {
+                    let wanted = Size2D::new(page.width(), page.height()) * pixels_per_point;
+                    if wanted != webview.size() && wanted.width >= 1.0 && wanted.height >= 1.0 {
+                        webview.resize(PhysicalSize::new(wanted.width as u32, wanted.height as u32));
+                    }
+                    webview.paint();
                 }
-                webview.paint();
-            }
-            if let Some(blit) = browser.offscreen.render_to_parent_callback() {
-                ctx.layer_painter(egui::LayerId::background()).add(egui::PaintCallback {
-                    rect: page,
-                    callback: Arc::new(CallbackFn::new(move |info, painter| {
-                        let clip = info.viewport_in_pixels();
-                        blit(
-                            painter.gl(),
-                            Rect::new(
-                                Point2D::new(clip.left_px, clip.from_bottom_px),
-                                Size2D::new(clip.width_px, clip.height_px),
-                            ),
-                        );
-                    })),
-                });
+                if let Some(blit) = browser.offscreen.render_to_parent_callback() {
+                    ctx.layer_painter(egui::LayerId::background()).add(egui::PaintCallback {
+                        rect: page,
+                        callback: Arc::new(CallbackFn::new(move |info, painter| {
+                            let clip = info.viewport_in_pixels();
+                            blit(
+                                painter.gl(),
+                                Rect::new(
+                                    Point2D::new(clip.left_px, clip.from_bottom_px),
+                                    Size2D::new(clip.width_px, clip.height_px),
+                                ),
+                            );
+                        })),
+                    });
+                }
             }
             frame = Some(drawn.actions);
         });
         let _ = browser.offscreen.make_current();
         window_context.prepare_for_rendering();
         egui.paint(&browser.window);
-        if started.elapsed().as_secs() >= std::env::var("MIMIR_SNAPSHOT_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(8) {
+        if started.elapsed().as_secs()
+            >= std::env::var("MIMIR_SNAPSHOT_AFTER").ok().and_then(|value| value.parse().ok()).unwrap_or(8)
+        {
             if let Some(path) = snapshot.take() {
                 let size = window_context.size();
                 let rect = servo::DeviceIntRect::from_size(servo::DeviceIntSize::new(size.width as i32, size.height as i32));
@@ -288,10 +364,19 @@ impl Running {
         }
         window_context.present();
 
-        let wanted_title = match browser.active() {
-            Some(webview) => format!("{} - Mimir", Browser::tab_label(&webview)),
-            None => "Mimir".into(),
-        };
+        if *page_visible && mouse.y as f32 >= *top_px {
+            match browser.page_cursor.get() {
+                Some(icon) => {
+                    browser.window.set_cursor_visible(true);
+                    browser.window.set_cursor(icon);
+                },
+                None => browser.window.set_cursor_visible(false),
+            }
+        } else {
+            browser.window.set_cursor_visible(true);
+        }
+
+        let wanted_title = format!("{} - Mimir", browser.active_label());
         if *title != wanted_title {
             browser.window.set_title(&wanted_title);
             *title = wanted_title;
@@ -306,8 +391,31 @@ impl Running {
                     browser.open_tab(browser::blank());
                     state.focus_location = true;
                 },
+                Action::NewEditor => browser.open_editor(Editor::empty(browser.next_id())),
+                Action::OpenFile => {
+                    if let Some(path) = rfd::FileDialog::new().set_title("Open File").pick_file() {
+                        if let Err(error) = browser.open_path(&path) {
+                            state.notice = Some(error);
+                        }
+                    }
+                },
                 Action::CloseTab(index) => browser.close_tab(index),
+                Action::Save(index) => save(browser, state, index, false),
+                Action::SaveAs(index) => save(browser, state, index, true),
+                Action::SaveAndClose(index) => {
+                    save(browser, state, index, false);
+                    if browser.editor_at(index).is_some_and(|editor| !editor.dirty) {
+                        browser.close_tab(index);
+                    }
+                },
+                Action::OpenInBrowser => {
+                    let path = browser.active_editor().and_then(|editor| editor.path.clone());
+                    if let Some(url) = path.and_then(|path| url::Url::from_file_path(path).ok()) {
+                        browser.open_tab(url);
+                    }
+                },
                 Action::Activate(index) => browser.activate(index),
+                Action::Cycle(step) => browser.cycle(step),
                 Action::Back => {
                     if let Some(webview) = browser.active() {
                         webview.go_back(1);
@@ -323,10 +431,21 @@ impl Running {
                         webview.reload();
                     }
                 },
+                Action::Recover => browser.recover_active(),
                 Action::Go(text) => {
-                    if let (Some(webview), Some(url)) = (browser.active(), browser::address_to_url(&text)) {
-                        webview.load(url);
-                        webview.set_focused(true);
+                    let path = PathBuf::from(text.trim());
+                    if path.is_absolute() && path.is_file() {
+                        if let Err(error) = browser.open_path(&path) {
+                            state.notice = Some(error);
+                        }
+                    } else if let Some(url) = browser::address_to_url(&text) {
+                        match browser.active() {
+                            Some(webview) => {
+                                webview.load(url);
+                                webview.set_focused(true);
+                            },
+                            None => browser.open_tab(url),
+                        }
                     }
                 },
                 Action::PageShortcut(character) => {
@@ -350,14 +469,44 @@ impl Running {
     }
 }
 
+fn save(browser: &Browser, state: &mut UiState, index: usize, choose: bool) {
+    let needs_path = browser.editor_at(index).is_some_and(|editor| editor.path.is_none());
+    let chosen = if choose || needs_path {
+        let suggested = browser
+            .editor_at(index)
+            .and_then(|editor| editor.path.as_ref().and_then(|path| path.file_name()).map(|name| name.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "Untitled.txt".into());
+        match rfd::FileDialog::new().set_title("Save As").set_file_name(suggested).save_file() {
+            Some(path) => Some(path),
+            None => return,
+        }
+    } else {
+        None
+    };
+    let result = match browser.editor_at(index) {
+        Some(mut editor) => match chosen {
+            Some(path) => editor.save_to(path),
+            None => editor.save(),
+        },
+        None => return,
+    };
+    if let Err(error) = result {
+        state.notice = Some(format!("Could not save: {error}"));
+    }
+}
+
 fn is_browser_shortcut(event: &winit::event::KeyEvent, modifiers: ModifiersState) -> bool {
     use winit::keyboard::{Key, NamedKey};
     match &event.logical_key {
         Key::Named(NamedKey::F5 | NamedKey::F11) => true,
         Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => modifiers.alt_key(),
+        Key::Named(NamedKey::Tab | NamedKey::PageUp | NamedKey::PageDown) => modifiers.control_key(),
         Key::Character(text) => {
             let text = text.to_lowercase();
-            (modifiers.control_key() && matches!(text.as_str(), "t" | "w" | "q" | "l" | "r"))
+            (modifiers.control_key()
+                && (matches!(text.as_str(), "t" | "w" | "q" | "l" | "r" | "o")
+                    || text.chars().all(|character| character.is_ascii_digit())
+                    || (modifiers.shift_key() && text == "n")))
                 || (modifiers.alt_key() && text == "d")
         },
         _ => false,

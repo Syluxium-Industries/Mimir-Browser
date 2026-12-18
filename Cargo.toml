@@ -18,6 +18,9 @@ egui_glow = { version = "0.38", features = ["winit"] }
 glow = "0.17.0"
 tracing = "0.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
+egui_extras = { version = "0.38", default-features = false, features = ["syntect"] }
+rfd = "0.15"
+percent-encoding = "2"
 
 [profile.release]
 debug = 1
