@@ -154,20 +154,6 @@ pub fn stop() {
     STARTED.store(false, Ordering::SeqCst);
 }
 
-pub struct MenuEntry {
-    pub label: String,
-    pub command: i32,
-    pub enabled: bool,
-    pub separator: bool,
-}
-
-pub struct PageMenu {
-    pub x: i32,
-    pub y: i32,
-    pub entries: Vec<MenuEntry>,
-    callback: RunContextMenuCallback,
-}
-
 #[derive(Default)]
 struct Frame {
     width: u32,
@@ -192,7 +178,7 @@ pub struct Shared {
     pub find: Cell<Option<(usize, usize)>>,
     pub source: RefCell<Option<String>>,
     pub fullscreen: Cell<Option<bool>>,
-    pub menu: RefCell<Option<PageMenu>>,
+    pub hit: RefCell<Option<crate::browser::PageHit>>,
     redraw: Wake,
 }
 
@@ -408,6 +394,15 @@ wrap_find_handler! {
     }
 }
 
+fn text(value: CefStringUserfree) -> String {
+    CefString::from(&value).to_string()
+}
+
+fn url_of(value: CefStringUserfree) -> Option<Url> {
+    let value = text(value);
+    if value.is_empty() { None } else { Url::parse(&value).ok() }
+}
+
 wrap_context_menu_handler! {
     struct MenuBuilder {
         handlers: Handlers,
@@ -419,42 +414,125 @@ wrap_context_menu_handler! {
             _browser: Option<&mut Browser>,
             _frame: Option<&mut cef::Frame>,
             params: Option<&mut ContextMenuParams>,
-            model: Option<&mut MenuModel>,
+            _model: Option<&mut MenuModel>,
             callback: Option<&mut RunContextMenuCallback>,
         ) -> ::std::os::raw::c_int {
-            let (Some(params), Some(model), Some(callback)) = (params, model, callback) else {
-                return false as _;
-            };
-            let mut entries = Vec::new();
-            for index in 0..model.count() {
-                let kind = model.type_at(index);
-                if kind == MenuItemType::SEPARATOR {
-                    if entries.last().is_some_and(|entry: &MenuEntry| !entry.separator) {
-                        entries.push(MenuEntry { label: String::new(), command: 0, enabled: false, separator: true });
-                    }
-                    continue;
-                }
-                if kind == MenuItemType::SUBMENU || kind == MenuItemType::NONE {
-                    continue;
-                }
-                let raw = CefString::from(&model.label_at(index)).to_string();
-                let mut label = raw.replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&");
-                if kind == MenuItemType::CHECK && model.is_checked_at(index) != 0 {
-                    label = format!("✔ {label}");
-                }
-                entries.push(MenuEntry { label, command: model.command_id_at(index), enabled: model.is_enabled_at(index) != 0, separator: false });
-            }
-            while entries.last().is_some_and(|entry| entry.separator) {
-                entries.pop();
-            }
-            if entries.is_empty() {
+            if let Some(callback) = callback {
                 callback.cancel();
-                return true as _;
             }
-            *self.handlers.shared.menu.borrow_mut() =
-                Some(PageMenu { x: params.xcoord(), y: params.ycoord(), entries, callback: callback.clone() });
+            let Some(params) = params else {
+                return true as _;
+            };
+            let flags: sys::cef_context_menu_edit_state_flags_t = params.edit_state_flags().into();
+            let flags = flags.0;
+            let media = params.media_type();
+            let source = url_of(params.source_url());
+            let scale = self.handlers.shared.scale.get();
+            let selection = text(params.selection_text());
+            *self.handlers.shared.hit.borrow_mut() = Some(crate::browser::PageHit {
+                x: params.xcoord() as f32 * scale,
+                y: params.ycoord() as f32 * scale,
+                link: url_of(params.link_url()),
+                image: if media == ContextMenuMediaType::IMAGE { source.clone() } else { None },
+                media: if media == ContextMenuMediaType::VIDEO || media == ContextMenuMediaType::AUDIO { source } else { None },
+                selection: if selection.trim().is_empty() { None } else { Some(selection) },
+                editable: params.is_editable() != 0,
+                can_undo: flags & 1 != 0,
+                can_redo: flags & 2 != 0,
+                can_cut: flags & 4 != 0,
+                can_copy: flags & 8 != 0,
+                can_paste: flags & 16 != 0,
+                chromium: true,
+            });
             (self.handlers.shared.redraw)();
             true as _
+        }
+    }
+}
+
+thread_local! {
+    static DOWNLOADS: RefCell<std::collections::HashMap<u32, DownloadItemCallback>> = RefCell::new(std::collections::HashMap::new());
+}
+
+pub fn cancel_download(id: u32) {
+    DOWNLOADS.with_borrow(|downloads| {
+        if let Some(callback) = downloads.get(&id) {
+            callback.cancel();
+        }
+    });
+}
+
+pub fn pause_download(id: u32, paused: bool) {
+    DOWNLOADS.with_borrow(|downloads| {
+        if let Some(callback) = downloads.get(&id) {
+            if paused { callback.pause() } else { callback.resume() }
+        }
+    });
+}
+
+wrap_download_handler! {
+    struct DownloadBuilder {
+        handlers: Handlers,
+    }
+
+    impl DownloadHandler {
+        fn can_download(&self, _browser: Option<&mut Browser>, _url: Option<&CefString>, _method: Option<&CefString>) -> ::std::os::raw::c_int {
+            true as _
+        }
+
+        fn on_before_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            item: Option<&mut DownloadItem>,
+            suggested_name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(item), Some(callback)) = (item, callback) else {
+                return false as _;
+            };
+            let url = url_of(item.url()).or_else(|| url_of(item.original_url())).unwrap_or_else(crate::browser::blank);
+            let suggested = suggested_name.map(|name| name.to_string()).filter(|name| !name.is_empty()).unwrap_or_else(|| crate::downloads::name_from_url(&url));
+            let name = crate::downloads::clean_name(&suggested);
+            let Some(path) = crate::downloads::choose_path(&name) else {
+                return true as _;
+            };
+            let total = Some(item.total_bytes()).filter(|total| *total > 0).map(|total| total as u64);
+            crate::downloads::chromium_begin(item.id(), url, name, path.clone(), total);
+            callback.cont(Some(&path.to_string_lossy().as_ref().into()), false as _);
+            (self.handlers.shared.redraw)();
+            true as _
+        }
+
+        fn on_download_updated(&self, _browser: Option<&mut Browser>, item: Option<&mut DownloadItem>, callback: Option<&mut DownloadItemCallback>) {
+            let Some(item) = item else {
+                return;
+            };
+            let id = item.id();
+            let state = if item.is_complete() != 0 {
+                Some(crate::downloads::State::Done)
+            } else if item.is_canceled() != 0 {
+                Some(crate::downloads::State::Cancelled)
+            } else if item.is_interrupted() != 0 {
+                Some(crate::downloads::State::Failed("the download was interrupted".into()))
+            } else {
+                None
+            };
+            DOWNLOADS.with_borrow_mut(|downloads| {
+                if state.is_some() {
+                    downloads.remove(&id);
+                } else if let Some(callback) = callback {
+                    downloads.insert(id, callback.clone());
+                }
+            });
+            let path = text(item.full_path());
+            crate::downloads::chromium_update(
+                id,
+                item.received_bytes().max(0) as u64,
+                Some(item.total_bytes()).filter(|total| *total > 0).map(|total| total as u64),
+                item.current_speed().max(0) as u64,
+                (!path.is_empty()).then(|| PathBuf::from(path)),
+                state,
+            );
         }
     }
 }
@@ -467,6 +545,7 @@ wrap_client! {
         life_span: LifeSpanHandler,
         find: FindHandler,
         menu: ContextMenuHandler,
+        download: DownloadHandler,
     }
 
     impl Client {
@@ -492,6 +571,10 @@ wrap_client! {
 
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
             Some(self.menu.clone())
+        }
+
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(self.download.clone())
         }
     }
 }
@@ -537,7 +620,7 @@ impl Page {
             find: Cell::new(None),
             source: RefCell::new(None),
             fullscreen: Cell::new(None),
-            menu: RefCell::new(None),
+            hit: RefCell::new(None),
             redraw,
         });
         let handlers = Handlers { shared: shared.clone() };
@@ -547,10 +630,11 @@ impl Page {
             LoadBuilder::new(handlers.clone()),
             LifeSpanBuilder::new(handlers.clone()),
             FindBuilder::new(handlers.clone()),
-            MenuBuilder::new(handlers),
+            MenuBuilder::new(handlers.clone()),
+            DownloadBuilder::new(handlers),
         );
         let window_info = WindowInfo { windowless_rendering_enabled: true as _, ..Default::default() };
-        let settings = BrowserSettings { windowless_frame_rate: 60, ..Default::default() };
+        let settings = BrowserSettings { windowless_frame_rate: 60, background_color: 0xFFFF_FFFF, ..Default::default() };
         let browser = browser_host_create_browser_sync(
             Some(&window_info),
             Some(&mut client),
@@ -597,12 +681,31 @@ impl Page {
         self.shared.scale.get()
     }
 
-    pub fn choose_menu(&self, command: Option<i32>) {
-        if let Some(menu) = self.shared.menu.borrow_mut().take() {
-            match command {
-                Some(command) => menu.callback.cont(command, EventFlags::default()),
-                None => menu.callback.cancel(),
-            }
+    pub fn edit(&self, command: &str) {
+        let Some(frame) = self.browser.focused_frame().or_else(|| self.browser.main_frame()) else {
+            return;
+        };
+        match command {
+            "undo" => frame.undo(),
+            "redo" => frame.redo(),
+            "cut" => frame.cut(),
+            "copy" => frame.copy(),
+            "paste" => frame.paste(),
+            "delete" => frame.del(),
+            "select_all" => frame.select_all(),
+            _ => {},
+        }
+    }
+
+    pub fn download(&self, url: &Url) {
+        if let Some(host) = self.host() {
+            host.start_download(Some(&url.as_str().into()));
+        }
+    }
+
+    pub fn print(&self) {
+        if let Some(host) = self.host() {
+            host.print();
         }
     }
 

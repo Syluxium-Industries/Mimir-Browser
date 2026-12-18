@@ -1,0 +1,15 @@
+--- a/style/device/servo.rs	2026-12-17 21:08:08.033172016 -0600
++++ b/style/device/servo.rs	2026-12-17 23:14:27.967347334 -0600
+@@ -433,8 +433,10 @@
+             return supports_dark_mode;
+         }
+ 
+-        // If either both or none are supported, then use the preferred color scheme
+-        // to determine whether the user wants dark mode.
++        if !supports_dark_mode {
++            return false;
++        }
++
+         return self.color_scheme() == PrefersColorScheme::Dark;
+     }
+ 

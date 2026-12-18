@@ -161,6 +161,12 @@ impl ApplicationHandler<Wake> for App {
                 let _ = proxy.send_event(Wake::Chromium);
             }
         }));
+        let download_proxy = Mutex::new(self_proxy.clone());
+        crate::downloads::init(Arc::new(move || {
+            if let Ok(proxy) = download_proxy.lock() {
+                let _ = proxy.send_event(Wake::Chromium);
+            }
+        }));
         let browser = Browser::new(window, servo, offscreen, chromium_wake, pump_due.clone());
         let mut ui = UiState::default();
         ui.bookmarks = Bookmarks::load();
@@ -276,7 +282,7 @@ impl ApplicationHandler<Wake> for App {
 
         match event {
             WindowEvent::CloseRequested => {
-                if running.browser.dirty_editors() > 0 {
+                if running.browser.dirty_editors() > 0 || crate::downloads::running() > 0 {
                     running.ui.confirm = Some(ui::Confirm::Quit);
                     running.browser.window.request_redraw();
                 } else {
@@ -818,12 +824,16 @@ impl Running {
                 Action::Forward => browser.go_forward(),
                 Action::Reload => browser.reload_active(),
                 Action::Stop => browser.stop_active(),
+                Action::OpenDownloads => browser.open_downloads(),
+                Action::Page(command) => browser.page_command(command),
                 Action::SwitchEngine(chromium) => browser.switch_engine(chromium),
                 Action::Recover => browser.recover_active(),
                 Action::Go(text) => {
                     let path = PathBuf::from(text.trim());
                     if matches!(text.trim(), "about:settings" | "about:preferences" | "mimir:settings") {
                         browser.open_settings();
+                    } else if matches!(text.trim(), "about:downloads" | "mimir:downloads") {
+                        browser.open_downloads();
                     } else if path.is_absolute() && path.is_file() {
                         if let Err(error) = browser.open_path(&path) {
                             state.notice = Some(error);

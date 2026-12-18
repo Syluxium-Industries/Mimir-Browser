@@ -5,6 +5,7 @@ mod app;
 mod bookmarks;
 mod browser;
 mod chromium;
+mod downloads;
 mod editor;
 mod keys;
 mod settings;

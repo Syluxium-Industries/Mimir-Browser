@@ -21,6 +21,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 egui_extras = { version = "0.38", default-features = false, features = ["syntect"] }
 rfd = "0.15"
 percent-encoding = "2"
+ureq = "3.6"
 cef = "158.1.1"
 
 [profile.release]
@@ -28,3 +29,16 @@ debug = 1
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5.19"
+
+[patch."https://github.com/servo/stylo"]
+selectors = { path = "vendor/stylo/selectors" }
+servo_arc = { path = "vendor/stylo/servo_arc" }
+stylo = { path = "vendor/stylo/style" }
+stylo_atoms = { path = "vendor/stylo/stylo_atoms" }
+stylo_derive = { path = "vendor/stylo/style_derive" }
+stylo_dom = { path = "vendor/stylo/stylo_dom" }
+stylo_malloc_size_of = { path = "vendor/stylo/malloc_size_of" }
+stylo_static_prefs = { path = "vendor/stylo/stylo_static_prefs" }
+stylo_traits = { path = "vendor/stylo/style_traits" }
+to_shmem = { path = "vendor/stylo/to_shmem" }
+to_shmem_derive = { path = "vendor/stylo/to_shmem_derive" }

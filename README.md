@@ -15,7 +15,12 @@ Early development. Working today: one window with tabs, a menu bar, an address b
 Mimir builds against a local checkout of Servo:
 
     git clone --depth 1 https://github.com/servo/servo.git vendor/servo
+    git clone https://github.com/servo/stylo.git vendor/stylo
+    git -C vendor/stylo checkout 665509c410889aceb4efeb7aa986fa20306652d7
+    git -C vendor/stylo apply ../../patches/stylo-color-scheme.patch
     cargo build --release
+
+The Stylo patch keeps pages that only support a light colour scheme light when the desktop uses a dark theme. The first build also downloads the Chromium Embedded Framework (about 1.9 GB) into `vendor/cef` for the Chromium fallback.
     ./target-servo/release/mimir https://example.com
 
 Servo's build needs Clang, CMake, Python 3, pkg-config and the GStreamer, fontconfig, freetype, harfbuzz, xkbcommon, Wayland and X11 development packages. The Rust version is set in `rust-toolchain.toml`.

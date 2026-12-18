@@ -4,7 +4,8 @@
 use egui::{Button, Context, Key, KeyboardShortcut, Modifiers, Panel, RichText};
 
 use crate::bookmarks::Bookmarks;
-use crate::browser::{self, Browser, Control};
+use crate::browser::{self, Browser, Control, PageCommand};
+use crate::downloads;
 use crate::settings::{self, NewTab, Settings, Startup, Theme};
 
 pub enum Action {
@@ -35,6 +36,8 @@ pub enum Action {
     CloseOthers(usize),
     CloseRight(usize),
     OpenSettings,
+    OpenDownloads,
+    Page(PageCommand),
     SwitchEngine(bool),
     Stop,
     Zoom(i32),
@@ -70,6 +73,8 @@ pub struct UiState {
     applied: Option<(bool, f32)>,
     pub system_dark: Option<bool>,
     pub page_fullscreen: bool,
+    pub downloads_open: bool,
+    downloads_seen: u64,
 }
 
 pub struct Frame {
@@ -270,86 +275,347 @@ fn menu_closed_by_outside_click(ctx: &Context, area: egui::Rect) -> bool {
     })
 }
 
-fn draw_page_menu(ctx: &Context, browser: &Browser, top: f32) {
-    let Some(page) = browser.active_chromium() else {
+fn short(text: &str, max: usize) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate(&flat, max)
+}
+
+fn draw_page_menu(ctx: &Context, browser: &Browser, top: f32, state: &UiState, actions: &mut Vec<Action>, active_index: usize) {
+    let Some(hit) = browser.page_menu.borrow().as_ref().map(|pending| pending.hit.clone()) else {
         return;
     };
-    let mut chosen = None;
-    let mut close = false;
-    {
-        let menu = page.shared.menu.borrow();
-        let Some(menu) = menu.as_ref() else {
-            return;
-        };
-        let factor = page.scale() / ctx.pixels_per_point();
-        let at = egui::pos2(menu.x as f32 * factor, top + menu.y as f32 * factor);
-        let area = egui::Area::new(egui::Id::unique("mimir-chromium-menu"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(at)
-            .constrain(true)
-            .show(ctx, |ui| {
-                egui::Frame::menu(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(220.0);
-                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| for entry in &menu.entries {
-                        if entry.separator {
-                            ui.separator();
-                        } else if ui.add_enabled(entry.enabled, Button::new(&entry.label).frame_when_inactive(false)).clicked() {
-                            chosen = Some(entry.command);
+    let page = browser.page_state();
+    let pixels_per_point = ctx.pixels_per_point();
+    let at = egui::pos2(hit.x / pixels_per_point, top + hit.y / pixels_per_point);
+    let mut command: Option<PageCommand> = None;
+    let engine = if state.settings.engine == "Custom" { "the web".to_string() } else { state.settings.engine.clone() };
+    let marked = page.url.as_ref().is_some_and(|url| state.bookmarks.contains(url));
+    let area = egui::Area::new(egui::Id::unique("mimir-page-menu"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(at)
+        .constrain(true)
+        .show(ctx, |ui| {
+            egui::Frame::menu(ui.style()).show(ui, |ui| {
+                ui.set_min_width(250.0);
+                let visuals = ui.visuals_mut();
+                visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                visuals.widgets.noninteractive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                    let mut any = false;
+                    if let Some(link) = &hit.link {
+                        if item(ui, "Open Link in New Tab", "") {
+                            command = Some(PageCommand::OpenTab(link.clone()));
                         }
-                    });
+                        if item(ui, "Open Link in Background Tab", "") {
+                            command = Some(PageCommand::OpenBackground(link.clone()));
+                        }
+                        ui.separator();
+                        if item(ui, "Copy Link", "") {
+                            ctx.copy_text(link.to_string());
+                            command = Some(PageCommand::Dismiss);
+                        }
+                        if item(ui, "Save Link As...", "") {
+                            command = Some(PageCommand::Save(link.clone()));
+                        }
+                        any = true;
+                    }
+                    if let Some(image) = &hit.image {
+                        if any {
+                            ui.separator();
+                        }
+                        if item(ui, "Open Image in New Tab", "") {
+                            command = Some(PageCommand::OpenTab(image.clone()));
+                        }
+                        if item(ui, "Copy Image Address", "") {
+                            ctx.copy_text(image.to_string());
+                            command = Some(PageCommand::Dismiss);
+                        }
+                        if item(ui, "Save Image As...", "") {
+                            command = Some(PageCommand::Save(image.clone()));
+                        }
+                        any = true;
+                    }
+                    if let Some(media) = &hit.media {
+                        if any {
+                            ui.separator();
+                        }
+                        if item(ui, "Open Video in New Tab", "") {
+                            command = Some(PageCommand::OpenTab(media.clone()));
+                        }
+                        if item(ui, "Copy Video Address", "") {
+                            ctx.copy_text(media.to_string());
+                            command = Some(PageCommand::Dismiss);
+                        }
+                        if item(ui, "Save Video As...", "") {
+                            command = Some(PageCommand::Save(media.clone()));
+                        }
+                        any = true;
+                    }
+                    if hit.editable {
+                        if any {
+                            ui.separator();
+                        }
+                        if hit.chromium {
+                            if item_if(ui, hit.can_undo, "Undo", "Ctrl+Z") {
+                                command = Some(PageCommand::Undo);
+                            }
+                            if item_if(ui, hit.can_redo, "Redo", "Ctrl+Shift+Z") {
+                                command = Some(PageCommand::Redo);
+                            }
+                            ui.separator();
+                        }
+                        if item_if(ui, hit.can_cut, "Cut", "Ctrl+X") {
+                            command = Some(PageCommand::Cut);
+                        }
+                        if item_if(ui, hit.can_copy, "Copy", "Ctrl+C") {
+                            command = Some(PageCommand::Copy);
+                        }
+                        if item_if(ui, hit.can_paste, "Paste", "Ctrl+V") {
+                            command = Some(PageCommand::Paste);
+                        }
+                        ui.separator();
+                        if item(ui, "Select All", "Ctrl+A") {
+                            command = Some(PageCommand::SelectAll);
+                        }
+                        any = true;
+                    } else if hit.selection.is_some() || hit.can_copy {
+                        if any {
+                            ui.separator();
+                        }
+                        if item(ui, "Copy", "Ctrl+C") {
+                            match (&hit.selection, hit.chromium) {
+                                (Some(text), false) => {
+                                    ctx.copy_text(text.clone());
+                                    command = Some(PageCommand::Dismiss);
+                                },
+                                _ => command = Some(PageCommand::Copy),
+                            }
+                        }
+                        if let Some(text) = &hit.selection {
+                            if item(ui, &format!("Search {engine} for \u{201c}{}\u{201d}", short(text, 24)), "") {
+                                actions.push(Action::GoNewTab(text.clone()));
+                                command = Some(PageCommand::Dismiss);
+                            }
+                        }
+                        any = true;
+                    }
+                    if !any {
+                        if item_if(ui, page.can_back, "Back", "Alt+Left") {
+                            command = Some(PageCommand::Back);
+                        }
+                        if item_if(ui, page.can_forward, "Forward", "Alt+Right") {
+                            command = Some(PageCommand::Forward);
+                        }
+                        if item(ui, "Reload", "Ctrl+R") {
+                            command = Some(PageCommand::Reload);
+                        }
+                        ui.separator();
+                        if item_if(ui, page.url.is_some(), if marked { "Remove Bookmark" } else { "Bookmark This Page" }, "Ctrl+D") {
+                            actions.push(Action::ToggleBookmark(active_index));
+                            command = Some(PageCommand::Dismiss);
+                        }
+                        if item_if(ui, page.url.is_some(), "Save Page As...", "") {
+                            command = Some(PageCommand::SavePage);
+                        }
+                        if hit.chromium && item(ui, "Print...", "") {
+                            command = Some(PageCommand::Print);
+                        }
+                        if item_if(ui, page.url.is_some(), "Copy Page Address", "") {
+                            if let Some(url) = &page.url {
+                                ctx.copy_text(url.to_string());
+                            }
+                            command = Some(PageCommand::Dismiss);
+                        }
+                        ui.separator();
+                        if item(ui, "Select All", "Ctrl+A") {
+                            command = Some(PageCommand::SelectAll);
+                        }
+                        if item(ui, "View Page Source", "Ctrl+U") {
+                            command = Some(PageCommand::ViewSource);
+                        }
+                        if item(ui, if hit.chromium { "Open This Site in Servo" } else { "Open This Site in Chromium" }, "") {
+                            command = Some(PageCommand::OtherEngine);
+                        }
+                    }
                 });
             });
-        if chosen.is_none() && menu_closed_by_outside_click(ctx, area.response.rect) {
-            close = true;
-        }
+        });
+    if command.is_none() && menu_closed_by_outside_click(ctx, area.response.rect) {
+        command = Some(PageCommand::Dismiss);
     }
-    if chosen.is_some() || close {
-        page.choose_menu(chosen);
+    if let Some(command) = command {
+        actions.push(Action::Page(command));
+    }
+}
+
+fn download_row(ui: &mut egui::Ui, entry: &downloads::Item, wide: bool) {
+    ui.horizontal(|ui| {
+        let buttons = if wide { 230.0 } else { 150.0 };
+        ui.vertical(|ui| {
+            ui.set_width((ui.available_width() - buttons).max(120.0));
+            let name = if entry.finished() && entry.state == downloads::State::Done && !entry.path.exists() {
+                format!("{} (moved or deleted)", entry.name)
+            } else {
+                entry.name.clone()
+            };
+            ui.label(RichText::new(truncate(&name, if wide { 70 } else { 34 })).strong()).on_hover_text(entry.path.display().to_string());
+            if entry.state == downloads::State::Running || entry.state == downloads::State::Paused {
+                ui.add(egui::ProgressBar::new(entry.fraction().unwrap_or(0.0)).desired_height(5.0).animate(entry.fraction().is_none()));
+            }
+            let mut status = entry.status();
+            if wide {
+                if let Some(host) = entry.url.host_str() {
+                    status.push_str(&format!(" · {host}"));
+                }
+            }
+            ui.label(RichText::new(status).small());
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            match &entry.state {
+                downloads::State::Running | downloads::State::Paused => {
+                    if ui.small_button("Cancel").clicked() {
+                        downloads::cancel(entry.id);
+                    }
+                    if entry.chromium.is_some() {
+                        let paused = entry.state == downloads::State::Paused;
+                        if ui.small_button(if paused { "Resume" } else { "Pause" }).clicked() {
+                            downloads::pause(entry.id, !paused);
+                        }
+                    }
+                },
+                downloads::State::Done => {
+                    if ui.small_button("Remove").on_hover_text("Remove from the list").clicked() {
+                        downloads::remove(entry.id);
+                    }
+                    if ui.small_button("Folder").on_hover_text("Show in folder").clicked() {
+                        downloads::show_in_folder(&entry.path);
+                    }
+                    if ui.add_enabled(entry.path.exists(), Button::new("Open").small()).clicked() {
+                        downloads::open(&entry.path);
+                    }
+                },
+                _ => {
+                    if ui.small_button("Remove").on_hover_text("Remove from the list").clicked() {
+                        downloads::remove(entry.id);
+                    }
+                    if ui.small_button("Retry").clicked() {
+                        downloads::retry(entry.id, &downloads::folder());
+                    }
+                },
+            }
+        });
+    });
+}
+
+fn downloads_page(ui: &mut egui::Ui) {
+    let items = downloads::items();
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.heading("Downloads");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add_enabled(items.iter().any(|entry| entry.finished()), Button::new("Clear List")).clicked() {
+                downloads::clear_finished();
+            }
+            if ui.button("Open Downloads Folder").clicked() {
+                downloads::open(&downloads::folder());
+            }
+        });
+    });
+    ui.label(RichText::new(format!("Files are saved to {}", downloads::folder().display())).small());
+    ui.add_space(10.0);
+    if items.is_empty() {
+        ui.add_space(40.0);
+        ui.vertical_centered(|ui| ui.label("Nothing downloaded yet."));
+        return;
+    }
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_max_width(900.0);
+        for entry in &items {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                download_row(ui, entry, true);
+            });
+            ui.add_space(4.0);
+        }
+    });
+}
+
+fn download_button(ui: &mut egui::Ui, items: &[downloads::Item], open: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+    let running: Vec<&downloads::Item> = items.iter().filter(|entry| !entry.finished()).collect();
+    let response = response.on_hover_text(if running.is_empty() {
+        "Downloads (Ctrl+Shift+Y)".to_string()
+    } else {
+        format!("{} download{} in progress", running.len(), if running.len() == 1 { "" } else { "s" })
+    });
+    if response.hovered() || open {
+        ui.painter().rect_filled(rect, 5.0, ui.style().visuals.widgets.hovered.weak_bg_fill);
+    }
+    let color = if running.is_empty() { ui.style().visuals.text_color() } else { ui.style().visuals.selection.bg_fill };
+    let stroke = egui::Stroke::new(1.8, color);
+    let c = rect.center() - egui::vec2(0.0, 1.5);
+    let painter = ui.painter();
+    painter.line_segment([c + egui::vec2(0.0, -7.0), c + egui::vec2(0.0, 3.0)], stroke);
+    painter.line_segment([c + egui::vec2(-4.0, -1.0), c + egui::vec2(0.0, 3.0)], stroke);
+    painter.line_segment([c + egui::vec2(4.0, -1.0), c + egui::vec2(0.0, 3.0)], stroke);
+    painter.line_segment([c + egui::vec2(-6.0, 6.0), c + egui::vec2(6.0, 6.0)], stroke);
+    if !running.is_empty() {
+        let (received, total) = running.iter().fold((0u64, 0u64), |(r, t), entry| (r + entry.received, t + entry.total.unwrap_or(0)));
+        let fraction = if total > 0 { received as f32 / total as f32 } else { 0.0 };
+        let bar = egui::Rect::from_min_size(rect.left_bottom() + egui::vec2(5.0, -4.0), egui::vec2(18.0, 2.5));
+        painter.rect_filled(bar, 1.0, ui.style().visuals.widgets.inactive.bg_fill);
+        painter.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(18.0 * fraction.clamp(0.0, 1.0), 2.5)), 1.0, color);
+    }
+    response
+}
+
+fn draw_downloads_popup(ctx: &Context, state: &mut UiState, actions: &mut Vec<Action>, anchor: egui::Rect) {
+    let items = downloads::items();
+    let width = 400.0;
+    let at = egui::pos2((anchor.right() - width).max(4.0), anchor.bottom() + 4.0);
+    let area = egui::Area::new(egui::Id::unique("mimir-downloads-popup")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_width(width);
+            if items.is_empty() {
+                ui.label("Nothing downloaded yet.");
+            }
+            for (index, entry) in items.iter().take(6).enumerate() {
+                if index > 0 {
+                    ui.separator();
+                }
+                download_row(ui, entry, false);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Show All Downloads").clicked() {
+                    actions.push(Action::OpenDownloads);
+                    state.downloads_open = false;
+                }
+                if ui.add_enabled(items.iter().any(|entry| entry.finished()), Button::new("Clear List")).clicked() {
+                    downloads::clear_finished();
+                }
+            });
+        });
+    });
+    let clicked_button = ctx.input(|input| input.pointer.interact_pos()).is_some_and(|pos| anchor.contains(pos));
+    if !clicked_button && menu_closed_by_outside_click(ctx, area.response.rect) {
+        state.downloads_open = false;
     }
 }
 
 fn draw_controls(ctx: &Context, browser: &Browser, top: f32) {
-    draw_page_menu(ctx, browser, top);
     let pixels_per_point = ctx.pixels_per_point();
     let count = browser.controls.borrow().len();
     for index in (0..count).rev() {
         let mut finished = false;
         let mut confirmed = false;
-        let mut menu_choice = None;
         {
             let mut controls = browser.controls.borrow_mut();
             let Some(control) = controls.get_mut(index) else {
                 continue;
             };
             match control {
-                Control::Menu(menu) => {
-                    let rect = menu.position();
-                    let at = egui::pos2(rect.min.x as f32 / pixels_per_point, top + rect.min.y as f32 / pixels_per_point);
-                    let area = egui::Area::new(egui::Id::unique(("mimir-page-menu", index)))
-                        .order(egui::Order::Foreground)
-                        .fixed_pos(at)
-                        .constrain(true)
-                        .show(ctx, |ui| {
-                            egui::Frame::menu(ui.style()).show(ui, |ui| {
-                                ui.set_min_width(220.0);
-                                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| for item in menu.items() {
-                                    match item {
-                                        servo::ContextMenuItem::Separator => {
-                                            ui.separator();
-                                        },
-                                        servo::ContextMenuItem::Item { label, action, enabled } => {
-                                            if ui.add_enabled(*enabled, Button::new(label).frame_when_inactive(false)).clicked() {
-                                                menu_choice = Some(*action);
-                                            }
-                                        },
-                                    }
-                                });
-                            });
-                        });
-                    if menu_choice.is_some() || menu_closed_by_outside_click(ctx, area.response.rect) {
-                        finished = true;
-                    }
-                },
                 Control::Select(select) => {
                     let rect = select.position();
                     let at = egui::pos2(
@@ -470,10 +736,6 @@ fn draw_controls(ctx: &Context, browser: &Browser, top: f32) {
         if finished {
             let control = browser.controls.borrow_mut().remove(index);
             match control {
-                Control::Menu(menu) => match menu_choice {
-                    Some(action) => menu.select(action),
-                    None => menu.dismiss(),
-                },
                 Control::Select(select) => select.submit(),
                 Control::Color(picker) => picker.submit(),
                 Control::Dialog(dialog, _) => {
@@ -591,6 +853,26 @@ fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<Str
         changed |= toolbar_toggles(ui, settings);
         ui.label(RichText::new("With the menu bar hidden, press Alt to show it.").small());
 
+        ui.add_space(18.0);
+        ui.label(RichText::new("Downloads").strong().size(16.0));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Save files to");
+            let shown = if settings.download_dir.trim().is_empty() { downloads::default_dir().display().to_string() } else { settings.download_dir.clone() };
+            ui.label(RichText::new(shown).monospace());
+            if ui.button("Choose...").clicked() {
+                if let Some(dir) = rfd::FileDialog::new().set_title("Save Downloads To").pick_folder() {
+                    settings.download_dir = dir.display().to_string();
+                    changed = true;
+                }
+            }
+            if !settings.download_dir.trim().is_empty() && ui.button("Use Default").clicked() {
+                settings.download_dir.clear();
+                changed = true;
+            }
+        });
+        changed |= ui.checkbox(&mut settings.ask_downloads, "Always ask where to save files").changed();
+
         ui.add_space(24.0);
         if ui.button("Restore All Settings to Default").clicked() {
             *settings = Settings::default();
@@ -610,7 +892,7 @@ fn request_close(browser: &Browser, state: &mut UiState, actions: &mut Vec<Actio
 }
 
 fn request_quit(browser: &Browser, state: &mut UiState, actions: &mut Vec<Action>) {
-    if browser.dirty_editors() > 0 {
+    if browser.dirty_editors() > 0 || downloads::running() > 0 {
         state.confirm = Some(Confirm::Quit);
     } else {
         actions.push(Action::Quit);
@@ -635,6 +917,10 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         state.applied = Some(wanted);
     }
     let mut settings_changed = false;
+    downloads::set_preferences(
+        (!state.settings.download_dir.trim().is_empty()).then(|| std::path::PathBuf::from(state.settings.download_dir.trim())),
+        state.settings.ask_downloads,
+    );
     let page = browser.page_state();
     if let Some(url) = page.url.clone() {
         state.last_page = Some(url.to_string());
@@ -742,6 +1028,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         if shortcut(ctx, Modifiers::COMMAND, key) {
             actions.push(Action::Activate(index));
         }
+    }
+    if shortcut(ctx, Modifiers::COMMAND, Key::J) || shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::Y) {
+        actions.push(Action::OpenDownloads);
     }
     if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::T) {
         actions.push(Action::ReopenClosed);
@@ -930,7 +1219,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 }
             });
             ui.menu_button("Tools", |ui| {
-                later(ui, "Downloads", "Ctrl+J");
+                if item(ui, "Downloads", "Ctrl+J") {
+                    actions.push(Action::OpenDownloads);
+                }
                 ui.add_enabled_ui(page.web, |ui| {
                     ui.menu_button("Site Engine", |ui| {
                         let mut chromium = page.chromium;
@@ -965,6 +1256,13 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     }
 
     let infos = browser.infos();
+    let download_items = downloads::items();
+    let mut download_anchor: Option<egui::Rect> = None;
+    let added = downloads::added();
+    if added > state.downloads_seen {
+        state.downloads_seen = added;
+        state.downloads_open = true;
+    }
     let location_id = egui::Id::unique("mimir-location");
     let order: &[u8] = if state.page_fullscreen {
         &[]
@@ -1088,7 +1386,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     let zoom = page.zoom;
                     let zoom_width = if (zoom - 1.0).abs() > 0.001 { 58.0 } else { 0.0 };
                     let field = ui.add_sized(
-                        [ui.available_width() - if state.settings.show_star { 36.0 } else { 0.0 } - zoom_width, 26.0],
+                        [ui.available_width() - if state.settings.show_star { 36.0 } else { 0.0 } - if download_items.is_empty() { 0.0 } else { 36.0 } - zoom_width, 26.0],
                         egui::TextEdit::singleline(&mut state.location)
                             .id(location_id)
                             .hint_text(format!("Search with {} or enter address", if state.settings.engine == "Custom" { "your search engine" } else { state.settings.engine.as_str() })),
@@ -1110,6 +1408,13 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             let hint = if marked { "Remove bookmark (Ctrl+D)" } else { "Bookmark this page (Ctrl+D)" };
                     if state.settings.show_star && icon_button(ui, Icon::Star(marked), current.is_some(), hint) {
                         actions.push(Action::ToggleBookmark(active_index));
+                    }
+                    if !download_items.is_empty() {
+                        let button = download_button(ui, &download_items, state.downloads_open);
+                        if button.clicked() {
+                            state.downloads_open = !state.downloads_open;
+                        }
+                        download_anchor = Some(button.rect);
                     }
                 });
             });
@@ -1206,6 +1511,13 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 editor.show(ui);
             }
         });
+    } else if browser.downloads_active() {
+        state.downloads_open = false;
+        egui::CentralPanel::default().show(root, |ui| {
+            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(32, 8)).show(ui, |ui| {
+                downloads_page(ui);
+            });
+        });
     } else if browser.settings_active() {
         let current = state.last_page.clone();
         egui::CentralPanel::default().show(root, |ui| {
@@ -1236,6 +1548,11 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     }
 
     draw_controls(ctx, browser, top);
+    draw_page_menu(ctx, browser, top, state, &mut actions, active_index);
+    match download_anchor {
+        Some(anchor) if state.downloads_open => draw_downloads_popup(ctx, state, &mut actions, anchor),
+        _ => {},
+    }
 
     if state.drop_hover {
         let screen = ctx.content_rect();
@@ -1281,12 +1598,20 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             },
             Confirm::Quit => {
                 let count = browser.dirty_editors();
-                format!("{count} file{} unsaved. Quit anyway?", if count == 1 { " is" } else { "s are" })
+                let running = downloads::running();
+                let mut parts = Vec::new();
+                if count > 0 {
+                    parts.push(format!("{count} file{} unsaved.", if count == 1 { " is" } else { "s are" }));
+                }
+                if running > 0 {
+                    parts.push(format!("{running} download{} still running and will be stopped.", if running == 1 { " is" } else { "s are" }));
+                }
+                format!("{} Quit anyway?", parts.join(" "))
             },
         };
         let closing_tab = matches!(confirm, Confirm::CloseTab(_));
         let mut choice = None;
-        egui::Window::new("Unsaved changes")
+        egui::Window::new(if matches!(confirm, Confirm::Quit) { "Quit Mimir?" } else { "Unsaved changes" })
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -1333,7 +1658,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                  A browser is your well of knowledge.",
             );
             ui.add_space(8.0);
-            ui.label(RichText::new("Web pages are drawn by Servo.").small());
+            ui.label(RichText::new("Web pages are drawn by Servo, with Chromium for sites that need it.").small());
             ui.label(RichText::new("Open source under the Mozilla Public License 2.0.").small());
         });
 

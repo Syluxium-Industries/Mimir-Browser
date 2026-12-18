@@ -24,6 +24,7 @@ use crate::settings::ChromiumSites;
 pub enum Content {
     Web(WebView),
     Chromium(Box<Page>),
+    Downloads,
     Editor(Box<Editor>),
     Settings,
 }
@@ -33,7 +34,6 @@ pub struct Tab {
 }
 
 pub enum Control {
-    Menu(ContextMenu),
     Select(SelectElement),
     Color(ColorPicker),
     Files(FilePicker),
@@ -43,7 +43,6 @@ pub enum Control {
 impl Control {
     fn id(&self) -> Option<EmbedderControlId> {
         match self {
-            Control::Menu(menu) => Some(menu.id()),
             Control::Select(select) => Some(select.id()),
             Control::Color(picker) => Some(picker.id()),
             Control::Files(picker) => Some(picker.id()),
@@ -56,6 +55,49 @@ pub struct TabInfo {
     pub label: String,
     pub loading: bool,
     pub chromium: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct PageHit {
+    pub x: f32,
+    pub y: f32,
+    pub link: Option<Url>,
+    pub image: Option<Url>,
+    pub media: Option<Url>,
+    pub selection: Option<String>,
+    pub editable: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub can_cut: bool,
+    pub can_copy: bool,
+    pub can_paste: bool,
+    pub chromium: bool,
+}
+
+pub struct PendingMenu {
+    pub hit: PageHit,
+    servo: Option<ContextMenu>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PageCommand {
+    OpenTab(Url),
+    OpenBackground(Url),
+    Save(Url),
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    Back,
+    Forward,
+    Reload,
+    SavePage,
+    Print,
+    ViewSource,
+    OtherEngine,
+    Dismiss,
 }
 
 #[derive(Default)]
@@ -86,6 +128,7 @@ pub struct Browser {
     pump_due: Arc<Mutex<Option<Instant>>>,
     pub notices: RefCell<Vec<String>>,
     handoffs: RefCell<Vec<(WebViewId, Url)>>,
+    pub page_menu: RefCell<Option<PendingMenu>>,
     fullscreen_request: Cell<Option<bool>>,
     pub page_fullscreen: Cell<bool>,
     page_dark: Cell<Option<bool>>,
@@ -121,6 +164,7 @@ impl Browser {
             pump_due,
             notices: RefCell::new(Vec::new()),
             handoffs: RefCell::new(Vec::new()),
+            page_menu: RefCell::new(None),
             fullscreen_request: Cell::new(None),
             page_fullscreen: Cell::new(false),
             page_dark: Cell::new(None),
@@ -171,6 +215,113 @@ impl Browser {
         chromium::set_color_scheme(dark);
     }
 
+    fn unknown_content(&self, id: WebViewId, mime: String) {
+        let found = self.tabs.borrow().iter().enumerate().find_map(|(index, tab)| match &tab.content {
+            Content::Web(webview) if webview.id() == id => Some((index, webview.clone())),
+            _ => None,
+        });
+        let Some((index, webview)) = found else {
+            return;
+        };
+        let Some(url) = webview.url() else {
+            return;
+        };
+        if mime.starts_with("application/pdf") {
+            if let Some(content) = self.new_chromium_page(&url) {
+                if let Some(tab) = self.tabs.borrow_mut().get_mut(index) {
+                    tab.content = content;
+                }
+                self.activate(self.active.get());
+                return;
+            }
+        }
+        let history = webview.can_go_back();
+        crate::downloads::download(url, None);
+        if history {
+            webview.go_back(1);
+        } else if self.count() > 1 {
+            self.close_tab(index);
+        } else {
+            webview.load(blank());
+        }
+        self.window.request_redraw();
+    }
+
+    pub fn open_downloads(&self) {
+        let existing = self.tabs.borrow().iter().position(|tab| matches!(tab.content, Content::Downloads));
+        match existing {
+            Some(index) => self.activate(index),
+            None => self.add(Content::Downloads),
+        }
+    }
+
+    pub fn downloads_active(&self) -> bool {
+        matches!(self.tabs.borrow().get(self.active.get()).map(|tab| &tab.content), Some(Content::Downloads))
+    }
+
+    pub fn download(&self, url: Url) {
+        if let Some(page) = self.active_chromium() {
+            page.download(&url);
+            return;
+        }
+        let referer = self.page_state().url;
+        crate::downloads::download(url, referer);
+    }
+
+    pub fn page_command(&self, command: PageCommand) {
+        let pending = self.page_menu.borrow_mut().take();
+        let servo_menu = pending.and_then(|pending| pending.servo);
+        if let Some(menu) = servo_menu {
+            let wanted = match command {
+                PageCommand::Cut => Some(servo::ContextMenuAction::Cut),
+                PageCommand::Copy => Some(servo::ContextMenuAction::Copy),
+                PageCommand::Paste => Some(servo::ContextMenuAction::Paste),
+                PageCommand::SelectAll => Some(servo::ContextMenuAction::SelectAll),
+                _ => None,
+            };
+            match wanted {
+                Some(action) => {
+                    menu.select(action);
+                    return;
+                },
+                None => menu.dismiss(),
+            }
+        }
+        let edit = |name: &str| {
+            if let Some(page) = self.active_chromium() {
+                page.edit(name);
+            }
+        };
+        match command {
+            PageCommand::OpenTab(url) => self.open_tab(url),
+            PageCommand::OpenBackground(url) => self.open_tab_background(url),
+            PageCommand::Save(url) => self.download(url),
+            PageCommand::Undo => edit("undo"),
+            PageCommand::Redo => edit("redo"),
+            PageCommand::Cut => edit("cut"),
+            PageCommand::Copy => edit("copy"),
+            PageCommand::Paste => edit("paste"),
+            PageCommand::SelectAll => edit("select_all"),
+            PageCommand::Back => self.go_back(),
+            PageCommand::Forward => self.go_forward(),
+            PageCommand::Reload => self.reload_active(),
+            PageCommand::SavePage => {
+                if let Some(url) = self.page_state().url {
+                    self.download(url);
+                }
+            },
+            PageCommand::Print => {
+                if let Some(page) = self.active_chromium() {
+                    page.print();
+                }
+            },
+            PageCommand::ViewSource => self.view_source(),
+            PageCommand::OtherEngine => self.switch_engine(!self.site_uses_chromium()),
+            PageCommand::Dismiss => {},
+        }
+        self.window.request_redraw();
+    }
+
     pub fn take_fullscreen_request(&self) -> Option<bool> {
         let mut request = self.fullscreen_request.take();
         for tab in self.tabs.borrow().iter() {
@@ -193,7 +344,8 @@ impl Browser {
     }
 
     fn chromium_page(&self, url: &Url) -> Option<Content> {
-        if !self.sites.borrow().wants_chromium(url) && !matches!(url.scheme(), "view-source" | "devtools" | "chrome") {
+        let pdf = url.path().to_lowercase().ends_with(".pdf");
+        if !pdf && !self.sites.borrow().wants_chromium(url) && !matches!(url.scheme(), "view-source" | "devtools" | "chrome") {
             return None;
         }
         self.new_chromium_page(url)
@@ -235,6 +387,10 @@ impl Browser {
     }
 
     pub fn load_active(&self, url: Url) {
+        if self.active_chromium().is_none() && crate::downloads::looks_like_download(&url) {
+            crate::downloads::download(url, self.page_state().url);
+            return;
+        }
         let wants_chromium = self.sites.borrow().wants_chromium(&url);
         let page = self.active_chromium().is_some();
         if page {
@@ -358,6 +514,10 @@ impl Browser {
                     sources.push((text, label));
                 }
             }
+        }
+        let hit = self.active_chromium().and_then(|page| page.shared.hit.borrow_mut().take());
+        if let Some(hit) = hit {
+            *self.page_menu.borrow_mut() = Some(PendingMenu { hit, servo: None });
         }
         for (url, background) in opened {
             if background {
@@ -706,6 +866,7 @@ impl Browser {
                 },
                 Content::Editor(editor) => TabInfo { label: editor.title(), loading: false, chromium: false },
                 Content::Settings => TabInfo { label: "Settings".into(), loading: false, chromium: false },
+                Content::Downloads => TabInfo { label: "Downloads".into(), loading: false, chromium: false },
             })
             .collect()
     }
@@ -767,10 +928,19 @@ impl Browser {
     pub fn open_path(&self, path: &Path) -> Result<(), String> {
         let extension = path.extension().map(|extension| extension.to_string_lossy().to_lowercase()).unwrap_or_default();
         if extension == "pdf" {
-            return Err(format!(
-                "{} is a PDF. Mimir cannot show PDFs yet; a PDF viewer is planned.",
-                path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
-            ));
+            let url = Url::from_file_path(path).map_err(|_| format!("{} is not a usable path", path.display()))?;
+            match self.new_chromium_page(&url) {
+                Some(content) => {
+                    self.add(content);
+                    return Ok(());
+                },
+                None => {
+                    return Err(format!(
+                        "{} is a PDF. PDFs open in Chromium, which is not available here.",
+                        path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+                    ));
+                },
+            }
         }
         if matches!(extension.as_str(), "html" | "htm" | "xhtml" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "avif") {
             let url = Url::from_file_path(path).map_err(|_| format!("{} is not a usable path", path.display()))?;
@@ -796,8 +966,21 @@ impl WebViewDelegate for Browser {
         self.window.request_redraw();
     }
 
-    fn notify_load_status_changed(&self, _: WebView, _: LoadStatus) {
+    fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
         self.window.request_redraw();
+        if status != LoadStatus::Complete {
+            return;
+        }
+        let me = self.me.borrow().clone();
+        let id = webview.id();
+        webview.evaluate_javascript(UNKNOWN_CONTENT_SCRIPT, move |result| {
+            let (Ok(JSValue::String(mime)), Some(browser)) = (result, me.upgrade()) else {
+                return;
+            };
+            if !mime.is_empty() {
+                browser.unknown_content(id, mime);
+            }
+        });
     }
 
     fn notify_history_changed(&self, _: WebView, _: Vec<Url>, _: usize) {
@@ -842,7 +1025,50 @@ impl WebViewDelegate for Browser {
 
     fn show_embedder_control(&self, _webview: WebView, control: EmbedderControl) {
         let control = match control {
-            EmbedderControl::ContextMenu(menu) => Control::Menu(menu),
+            EmbedderControl::ContextMenu(menu) => {
+                let position = menu.position();
+                let info = menu.element_info();
+                let flags = info.flags;
+                let enabled = |wanted: servo::ContextMenuAction| {
+                    menu.items().iter().any(|item| matches!(item, servo::ContextMenuItem::Item { action, enabled: true, .. } if *action == wanted))
+                };
+                let hit = PageHit {
+                    x: position.min.x as f32,
+                    y: position.min.y as f32,
+                    link: info.link_url.clone(),
+                    image: info.image_url.clone(),
+                    media: None,
+                    selection: None,
+                    editable: flags.contains(servo::ContextMenuElementInformationFlags::EditableText),
+                    can_undo: false,
+                    can_redo: false,
+                    can_cut: enabled(servo::ContextMenuAction::Cut),
+                    can_copy: enabled(servo::ContextMenuAction::Copy),
+                    can_paste: enabled(servo::ContextMenuAction::Paste),
+                    chromium: false,
+                };
+                let wants_selection = flags.contains(servo::ContextMenuElementInformationFlags::Selection);
+                if let Some(old) = self.page_menu.borrow_mut().replace(PendingMenu { hit, servo: Some(menu) }) {
+                    if let Some(menu) = old.servo {
+                        menu.dismiss();
+                    }
+                }
+                if wants_selection {
+                    let me = self.me.borrow().clone();
+                    _webview.evaluate_javascript("String(window.getSelection())", move |result| {
+                        if let (Ok(JSValue::String(text)), Some(browser)) = (result, me.upgrade()) {
+                            if let Some(pending) = browser.page_menu.borrow_mut().as_mut() {
+                                if !text.trim().is_empty() {
+                                    pending.hit.selection = Some(text);
+                                }
+                            }
+                            browser.window.request_redraw();
+                        }
+                    });
+                }
+                self.window.request_redraw();
+                return;
+            },
             EmbedderControl::SelectElement(select) => Control::Select(select),
             EmbedderControl::ColorPicker(picker) => Control::Color(picker),
             EmbedderControl::FilePicker(picker) => Control::Files(picker),
@@ -860,12 +1086,23 @@ impl WebViewDelegate for Browser {
     }
 
     fn hide_embedder_control(&self, _webview: WebView, id: EmbedderControlId) {
+        let matches = self.page_menu.borrow().as_ref().and_then(|pending| pending.servo.as_ref()).is_some_and(|menu| menu.id() == id);
+        if matches {
+            self.page_menu.borrow_mut().take();
+        }
         self.controls.borrow_mut().retain(|control| control.id() != Some(id));
         self.window.request_redraw();
     }
 
     fn request_navigation(&self, webview: WebView, request: NavigationRequest) {
-        if self.sites.borrow().wants_chromium(&request.url) && chromium::runtime_dir().is_some() {
+        if crate::downloads::looks_like_download(&request.url) {
+            crate::downloads::download(request.url.clone(), webview.url());
+            request.deny();
+            self.window.request_redraw();
+            return;
+        }
+        let pdf = request.url.path().to_lowercase().ends_with(".pdf");
+        if (pdf || self.sites.borrow().wants_chromium(&request.url)) && chromium::runtime_dir().is_some() {
             self.handoffs.borrow_mut().push((webview.id(), request.url.clone()));
             request.deny();
             self.window.request_redraw();
@@ -1005,3 +1242,5 @@ pub fn address_to_url(text: &str, search: &str) -> Option<Url> {
     let query: String = url::form_urlencoded::byte_serialize(text.as_bytes()).collect();
     Url::parse(&search.replace("%s", &query)).ok()
 }
+
+const UNKNOWN_CONTENT_SCRIPT: &str = "(() => { const b = document.body; if (!b || document.title || b.children.length !== 1) return ''; const m = /^Unknown content type \\((.+)\\)\\.$/.exec(b.innerText.trim()); return m ? m[1] : ''; })()";

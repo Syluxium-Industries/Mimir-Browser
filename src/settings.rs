@@ -51,6 +51,8 @@ pub struct Settings {
     pub show_reload: bool,
     pub show_home: bool,
     pub show_star: bool,
+    pub download_dir: String,
+    pub ask_downloads: bool,
 }
 
 impl Default for Settings {
@@ -70,6 +72,8 @@ impl Default for Settings {
             show_reload: true,
             show_home: true,
             show_star: true,
+            download_dir: String::new(),
+            ask_downloads: false,
         }
     }
 }
@@ -136,6 +140,8 @@ impl Settings {
                 "show_reload" => settings.show_reload = flag,
                 "show_home" => settings.show_home = flag,
                 "show_star" => settings.show_star = flag,
+                "download_dir" => settings.download_dir = value.to_string(),
+                "ask_downloads" => settings.ask_downloads = flag,
                 _ => {},
             }
         }
@@ -156,7 +162,7 @@ impl Settings {
         };
         let text = format!(
             "home = {}\nstartup = {}\nnew_tab = {}\nsearch_engine = {}\ncustom_search = {}\ntheme = {}\nscale = {:.2}\n\
-             menu_bar = {}\nbookmarks_bar = {}\ntabs_below = {}\nshow_back_forward = {}\nshow_reload = {}\nshow_home = {}\nshow_star = {}\n",
+             menu_bar = {}\nbookmarks_bar = {}\ntabs_below = {}\nshow_back_forward = {}\nshow_reload = {}\nshow_home = {}\nshow_star = {}\ndownload_dir = {}\nask_downloads = {}\n",
             self.home.trim(),
             startup,
             if self.new_tab == NewTab::Home { "home" } else { "blank" },
@@ -171,6 +177,8 @@ impl Settings {
             self.show_reload,
             self.show_home,
             self.show_star,
+            self.download_dir.trim(),
+            self.ask_downloads,
         );
         write_atomic(&dir.join("settings.conf"), &text)
     }
