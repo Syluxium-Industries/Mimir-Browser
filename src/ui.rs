@@ -5,6 +5,7 @@ use egui::{Button, Context, Key, KeyboardShortcut, Modifiers, Panel, RichText};
 
 use crate::bookmarks::Bookmarks;
 use crate::browser::{self, Browser, Control};
+use crate::settings::{self, NewTab, Settings, Startup, Theme};
 
 pub enum Action {
     NewTab,
@@ -33,6 +34,7 @@ pub enum Action {
     ReloadTab(usize),
     CloseOthers(usize),
     CloseRight(usize),
+    OpenSettings,
 }
 
 pub enum Confirm {
@@ -50,6 +52,10 @@ pub struct UiState {
     pub notice: Option<String>,
     pub bookmarks: Bookmarks,
     pub drop_hover: bool,
+    pub settings: Settings,
+    pub menu_peek: bool,
+    last_page: Option<String>,
+    applied: Option<(Theme, f32)>,
 }
 
 pub struct Frame {
@@ -384,6 +390,118 @@ fn draw_controls(ctx: &Context, browser: &Browser, top: f32) {
     }
 }
 
+fn toolbar_toggles(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
+    let mut changed = false;
+    changed |= ui.checkbox(&mut settings.menu_bar, "Menu Bar").changed();
+    changed |= ui.checkbox(&mut settings.bookmarks_bar, "Bookmarks Toolbar").changed();
+    changed |= ui.checkbox(&mut settings.tabs_below, "Tabs Below the Address Bar").changed();
+    ui.separator();
+    changed |= ui.checkbox(&mut settings.show_back_forward, "Back and Forward Buttons").changed();
+    changed |= ui.checkbox(&mut settings.show_reload, "Reload Button").changed();
+    changed |= ui.checkbox(&mut settings.show_home, "Home Button").changed();
+    changed |= ui.checkbox(&mut settings.show_star, "Bookmark Star").changed();
+    changed
+}
+
+fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<String>) -> bool {
+    let mut changed = false;
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_max_width(720.0);
+        ui.add_space(12.0);
+        ui.heading("Settings");
+        ui.label(RichText::new("Changes are saved as you make them.").small());
+        ui.add_space(16.0);
+
+        ui.label(RichText::new("Start-up").strong().size(16.0));
+        ui.add_space(4.0);
+        ui.label("When Mimir starts, open");
+        changed |= ui.radio_value(&mut settings.startup, Startup::Home, "My home page").changed();
+        changed |= ui.radio_value(&mut settings.startup, Startup::Blank, "A blank page").changed();
+        changed |= ui.radio_value(&mut settings.startup, Startup::Restore, "The tabs from last time").changed();
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label("Home page");
+            changed |= ui.add(egui::TextEdit::singleline(&mut settings.home).desired_width(380.0)).changed();
+            if let Some(current) = &current {
+                if ui.button("Use Current Page").clicked() {
+                    settings.home = current.clone();
+                    changed = true;
+                }
+            }
+            if ui.button("Restore Default").clicked() {
+                settings.home = Settings::default().home;
+                changed = true;
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("New tabs show");
+            changed |= ui.radio_value(&mut settings.new_tab, NewTab::Blank, "A blank page").changed();
+            changed |= ui.radio_value(&mut settings.new_tab, NewTab::Home, "My home page").changed();
+        });
+
+        ui.add_space(18.0);
+        ui.label(RichText::new("Search").strong().size(16.0));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Search engine for the address bar");
+            egui::ComboBox::from_id_salt("mimir-engine").selected_text(settings.engine.clone()).show_ui(ui, |ui| {
+                for (name, _) in settings::ENGINES {
+                    changed |= ui.selectable_value(&mut settings.engine, name.to_string(), name).changed();
+                }
+            });
+        });
+        if settings.engine == "Custom" {
+            ui.horizontal(|ui| {
+                ui.label("Search address");
+                changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut settings.custom_search)
+                            .desired_width(420.0)
+                            .hint_text("https://example.com/search?q=%s"),
+                    )
+                    .changed();
+            });
+            if !settings.custom_search.contains("%s") {
+                ui.label(RichText::new("Put %s where the search words go. Until then, DuckDuckGo is used.").small());
+            }
+        }
+
+        ui.add_space(18.0);
+        ui.label(RichText::new("Appearance").strong().size(16.0));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Theme");
+            changed |= ui.radio_value(&mut settings.theme, Theme::System, "Follow the system").changed();
+            changed |= ui.radio_value(&mut settings.theme, Theme::Light, "Light").changed();
+            changed |= ui.radio_value(&mut settings.theme, Theme::Dark, "Dark").changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Interface size");
+            let mut percent = (settings.scale * 100.0).round();
+            if ui.add(egui::Slider::new(&mut percent, 75.0..=200.0).step_by(5.0).suffix("%")).changed() {
+                settings.scale = percent / 100.0;
+                changed = true;
+            }
+        });
+        ui.label(RichText::new("Interface size changes the menus, tabs and toolbars, not the web pages.").small());
+
+        ui.add_space(18.0);
+        ui.label(RichText::new("Toolbars").strong().size(16.0));
+        ui.add_space(4.0);
+        changed |= toolbar_toggles(ui, settings);
+        ui.label(RichText::new("With the menu bar hidden, press Alt to show it.").small());
+
+        ui.add_space(24.0);
+        if ui.button("Restore All Settings to Default").clicked() {
+            *settings = Settings::default();
+            changed = true;
+        }
+        ui.add_space(24.0);
+    });
+    changed
+}
+
 fn request_close(browser: &Browser, state: &mut UiState, actions: &mut Vec<Action>, index: usize) {
     if browser.editor_at(index).is_some_and(|editor| editor.dirty) {
         state.confirm = Some(Confirm::CloseTab(index));
@@ -403,6 +521,20 @@ fn request_quit(browser: &Browser, state: &mut UiState, actions: &mut Vec<Action
 pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Frame {
     let ctx = &root.ctx().clone();
     let mut actions = Vec::new();
+    let wanted = (state.settings.theme, state.settings.scale);
+    if state.applied != Some(wanted) {
+        ctx.set_theme(match wanted.0 {
+            Theme::System => egui::ThemePreference::System,
+            Theme::Light => egui::ThemePreference::Light,
+            Theme::Dark => egui::ThemePreference::Dark,
+        });
+        ctx.set_zoom_factor(wanted.1);
+        state.applied = Some(wanted);
+    }
+    let mut settings_changed = false;
+    if let Some(url) = browser.active().and_then(|webview| webview.url()).filter(|url| url.as_str() != "about:blank") {
+        state.last_page = Some(url.to_string());
+    }
     let active = browser.active();
     let active_index = browser.active_index();
     let editor_active = browser.active_editor().is_some();
@@ -479,7 +611,8 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
 
     let mut top: f32 = 0.0;
 
-    let menu = Panel::top("menu").show(root, |ui| {
+    let show_menu = state.settings.menu_bar || state.menu_peek;
+    let menu = show_menu.then(|| Panel::top("menu").show(root, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
                 if item(ui, "New Tab", "Ctrl+T") {
@@ -557,7 +690,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 } else {
                     later(ui, "Find in Page...", "Ctrl+F");
                 }
-                later(ui, "Settings", "");
+                if item(ui, "Settings", "") {
+                    actions.push(Action::OpenSettings);
+                }
             });
             ui.menu_button("View", |ui| {
                 if editor_active {
@@ -581,6 +716,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 later(ui, "Zoom Out", "Ctrl+-");
                 later(ui, "Actual Size", "Ctrl+0");
                 ui.separator();
+                ui.menu_button("Toolbars", |ui| {
+                    settings_changed |= toolbar_toggles(ui, &mut state.settings);
+                });
                 if item(ui, "Full Screen", "F11") {
                     actions.push(Action::FullScreen);
                 }
@@ -639,114 +777,155 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 }
             });
         });
-    });
-    top = top.max(menu.response.rect.max.y);
+    }));
+    if let Some(menu) = menu {
+        top = top.max(menu.response.rect.max.y);
+        if state.menu_peek && !state.settings.menu_bar && !actions.is_empty() {
+            state.menu_peek = false;
+        }
+    }
 
     let infos = browser.infos();
-    let tabs = Panel::top("tabs").show(root, |ui| {
-        ui.add_space(4.0);
-        egui::ScrollArea::horizontal().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let count = infos.len();
-                for (index, info) in infos.iter().enumerate() {
-                    let (click, response) = tab_widget(ui, &info.label, info.loading, index == active_index);
-                    match click {
-                        TabClick::Select => actions.push(Action::Activate(index)),
-                        TabClick::Close => request_close(browser, state, &mut actions, index),
-                        TabClick::None => {},
-                    }
-                    let web = browser.is_web(index);
-                    let bookmarked = browser.url_at(index).is_some_and(|url| state.bookmarks.contains(&url));
-                    response.context_menu(|ui| {
-                        if web {
-                            if ui.button("Reload Tab").clicked() {
-                                actions.push(Action::ReloadTab(index));
-                                ui.close();
+    let location_id = egui::Id::unique("mimir-location");
+    let order: [u8; 3] = if state.settings.tabs_below { [1, 2, 0] } else { [0, 1, 2] };
+    for bar in order {
+        match bar {
+            0 => {
+            let tabs = Panel::top("tabs").show(root, |ui| {
+                ui.add_space(4.0);
+                egui::ScrollArea::horizontal().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let count = infos.len();
+                        for (index, info) in infos.iter().enumerate() {
+                            let (click, response) = tab_widget(ui, &info.label, info.loading, index == active_index);
+                            match click {
+                                TabClick::Select => actions.push(Action::Activate(index)),
+                                TabClick::Close => request_close(browser, state, &mut actions, index),
+                                TabClick::None => {},
                             }
-                            if ui.add_enabled(browser.url_at(index).is_some(), Button::new("Duplicate Tab")).clicked() {
-                                actions.push(Action::Duplicate(index));
-                                ui.close();
-                            }
-                            let label = if bookmarked { "Remove Bookmark" } else { "Bookmark Tab" };
-                            if ui.add_enabled(browser.url_at(index).is_some(), Button::new(label)).clicked() {
-                                actions.push(Action::ToggleBookmark(index));
-                                ui.close();
-                            }
-                        } else if ui.button("Save").clicked() {
-                            actions.push(Action::Save(index));
-                            ui.close();
+                            let web = browser.is_web(index);
+                            let bookmarked = browser.url_at(index).is_some_and(|url| state.bookmarks.contains(&url));
+                            response.context_menu(|ui| {
+                                if web {
+                                    if ui.button("Reload Tab").clicked() {
+                                        actions.push(Action::ReloadTab(index));
+                                        ui.close();
+                                    }
+                                    if ui.add_enabled(browser.url_at(index).is_some(), Button::new("Duplicate Tab")).clicked() {
+                                        actions.push(Action::Duplicate(index));
+                                        ui.close();
+                                    }
+                                    let label = if bookmarked { "Remove Bookmark" } else { "Bookmark Tab" };
+                                    if ui.add_enabled(browser.url_at(index).is_some(), Button::new(label)).clicked() {
+                                        actions.push(Action::ToggleBookmark(index));
+                                        ui.close();
+                                    }
+                                } else if ui.button("Save").clicked() {
+                                    actions.push(Action::Save(index));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Close Tab").clicked() {
+                                    request_close(browser, state, &mut actions, index);
+                                    ui.close();
+                                }
+                                if ui.add_enabled(count > 1, Button::new("Close Other Tabs")).clicked() {
+                                    actions.push(Action::CloseOthers(index));
+                                    ui.close();
+                                }
+                                if ui.add_enabled(index + 1 < count, Button::new("Close Tabs to the Right")).clicked() {
+                                    actions.push(Action::CloseRight(index));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.add_enabled(browser.has_closed(), Button::new("Reopen Closed Tab")).clicked() {
+                                    actions.push(Action::ReopenClosed);
+                                    ui.close();
+                                }
+                            });
                         }
-                        ui.separator();
-                        if ui.button("Close Tab").clicked() {
-                            request_close(browser, state, &mut actions, index);
-                            ui.close();
-                        }
-                        if ui.add_enabled(count > 1, Button::new("Close Other Tabs")).clicked() {
-                            actions.push(Action::CloseOthers(index));
-                            ui.close();
-                        }
-                        if ui.add_enabled(index + 1 < count, Button::new("Close Tabs to the Right")).clicked() {
-                            actions.push(Action::CloseRight(index));
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.add_enabled(browser.has_closed(), Button::new("Reopen Closed Tab")).clicked() {
-                            actions.push(Action::ReopenClosed);
-                            ui.close();
+                        ui.add_space(4.0);
+                        if ui.add(Button::new("+").min_size(egui::vec2(28.0, 26.0))).on_hover_text("New tab (Ctrl+T)").clicked() {
+                            actions.push(Action::NewTab);
                         }
                     });
-                }
-                ui.add_space(4.0);
-                if ui.add(Button::new("+").min_size(egui::vec2(28.0, 26.0))).on_hover_text("New tab (Ctrl+T)").clicked() {
-                    actions.push(Action::NewTab);
-                }
+                });
             });
-        });
-    });
-    top = top.max(tabs.response.rect.max.y);
-
-    let location_id = egui::Id::unique("mimir-location");
-    let toolbar = Panel::top("toolbar").show(root, |ui| {
-        ui.horizontal(|ui| {
-            if icon_button(ui, Icon::Back, can_back, "Back (Alt+Left)") {
-                actions.push(Action::Back);
-            }
-            if icon_button(ui, Icon::Forward, can_forward, "Forward (Alt+Right)") {
-                actions.push(Action::Forward);
-            }
-            let loading = active.as_ref().is_some_and(browser::is_loading);
-            if loading {
-                icon_button(ui, Icon::Stop, false, "Stop (not built yet)");
-            } else if icon_button(ui, Icon::Reload, active.is_some(), "Reload (Ctrl+R)") {
-                actions.push(Action::Reload);
-            }
-            if icon_button(ui, Icon::Home, true, "Home (Alt+Home)") {
-                actions.push(Action::Home);
-            }
-            let current = active.as_ref().and_then(|webview| webview.url()).filter(|url| url.as_str() != "about:blank");
-            let marked = current.as_ref().is_some_and(|url| state.bookmarks.contains(url));
-            let field = ui.add_sized(
-                [ui.available_width() - 36.0, 26.0],
-                egui::TextEdit::singleline(&mut state.location)
-                    .id(location_id)
-                    .hint_text("Search with DuckDuckGo or enter address"),
-            );
-            if state.focus_location {
-                field.request_focus();
-                state.focus_location = false;
-            }
-            state.editing = field.has_focus();
-            if field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
-                actions.push(Action::Go(state.location.clone()));
-            }
-            let hint = if marked { "Remove bookmark (Ctrl+D)" } else { "Bookmark this page (Ctrl+D)" };
-            if icon_button(ui, Icon::Star(marked), current.is_some(), hint) {
-                actions.push(Action::ToggleBookmark(active_index));
-            }
-        });
-    });
-    top = top.max(toolbar.response.rect.max.y);
+                        top = top.max(tabs.response.rect.max.y);
+            },
+            1 => {
+            let toolbar = Panel::top("toolbar").show(root, |ui| {
+                ui.horizontal(|ui| {
+                    if state.settings.show_back_forward {
+                        if icon_button(ui, Icon::Back, can_back, "Back (Alt+Left)") {
+                            actions.push(Action::Back);
+                        }
+                        if icon_button(ui, Icon::Forward, can_forward, "Forward (Alt+Right)") {
+                            actions.push(Action::Forward);
+                        }
+                    }
+                    if state.settings.show_reload {
+                        let loading = active.as_ref().is_some_and(browser::is_loading);
+                        if loading {
+                            icon_button(ui, Icon::Stop, false, "Stop (not built yet)");
+                        } else if icon_button(ui, Icon::Reload, active.is_some(), "Reload (Ctrl+R)") {
+                            actions.push(Action::Reload);
+                        }
+                    }
+                    if state.settings.show_home && icon_button(ui, Icon::Home, true, "Home (Alt+Home)") {
+                        actions.push(Action::Home);
+                    }
+                    let current = active.as_ref().and_then(|webview| webview.url()).filter(|url| url.as_str() != "about:blank");
+                    let marked = current.as_ref().is_some_and(|url| state.bookmarks.contains(url));
+                    let field = ui.add_sized(
+                        [ui.available_width() - if state.settings.show_star { 36.0 } else { 0.0 }, 26.0],
+                        egui::TextEdit::singleline(&mut state.location)
+                            .id(location_id)
+                            .hint_text(format!("Search with {} or enter address", if state.settings.engine == "Custom" { "your search engine" } else { state.settings.engine.as_str() })),
+                    );
+                    if state.focus_location {
+                        field.request_focus();
+                        state.focus_location = false;
+                    }
+                    state.editing = field.has_focus();
+                    if field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
+                        actions.push(Action::Go(state.location.clone()));
+                    }
+                    let hint = if marked { "Remove bookmark (Ctrl+D)" } else { "Bookmark this page (Ctrl+D)" };
+                    if state.settings.show_star && icon_button(ui, Icon::Star(marked), current.is_some(), hint) {
+                        actions.push(Action::ToggleBookmark(active_index));
+                    }
+                });
+            });
+                        toolbar.response.context_menu(|ui| {
+                            settings_changed |= toolbar_toggles(ui, &mut state.settings);
+                        });
+                        top = top.max(toolbar.response.rect.max.y);
+            },
+            _ => {
+                if !state.settings.bookmarks_bar {
+                    continue;
+                }
+                let bar = Panel::top("bookmarks").show(root, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if state.bookmarks.items.is_empty() {
+                            ui.label(RichText::new("Bookmarks you add with the star appear here.").small());
+                        }
+                        for (title, url) in &state.bookmarks.items {
+                            if ui.small_button(truncate(title, 22)).on_hover_text(url.as_str()).clicked() {
+                                actions.push(Action::OpenBookmark(url.clone()));
+                            }
+                        }
+                    });
+                });
+                bar.response.context_menu(|ui| {
+                    settings_changed |= toolbar_toggles(ui, &mut state.settings);
+                });
+                top = top.max(bar.response.rect.max.y);
+            },
+        }
+    }
 
     if !state.editing {
         state.location = if let Some(webview) = active.as_ref() {
@@ -765,6 +944,13 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 editor.show(ui);
             }
         });
+    } else if browser.settings_active() {
+        let current = state.last_page.clone();
+        egui::CentralPanel::default().show(root, |ui| {
+            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(32, 8)).show(ui, |ui| {
+                settings_changed |= settings_page(ui, &mut state.settings, current);
+            });
+        });
     } else if browser.active_crashed() {
         egui::CentralPanel::default().show(root, |ui| {
             ui.vertical_centered(|ui| {
@@ -779,6 +965,12 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         });
     } else {
         page_visible = true;
+    }
+
+    if settings_changed {
+        if let Err(error) = state.settings.save() {
+            state.notice = Some(format!("Could not save settings: {error}"));
+        }
     }
 
     draw_controls(ctx, browser, top);

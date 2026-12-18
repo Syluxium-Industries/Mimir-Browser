@@ -6,6 +6,7 @@ mod bookmarks;
 mod browser;
 mod editor;
 mod keys;
+mod settings;
 mod ui;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -9,7 +9,7 @@ use std::rc::{Rc, Weak};
 use euclid::Scale;
 use servo::{
     ColorPicker, ConsoleLogLevel, CreateNewWebViewRequest, Cursor, EmbedderControl, EmbedderControlId, FilePicker,
-    SelectElement, SimpleDialog, LoadStatus, NamedCursor, OffscreenRenderingContext,
+    SelectElement, SimpleDialog, UserContentManager, UserScript, LoadStatus, NamedCursor, OffscreenRenderingContext,
     RenderingContext, Servo, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
 };
 use url::Url;
@@ -20,6 +20,7 @@ use crate::editor::Editor;
 pub enum Content {
     Web(WebView),
     Editor(Box<Editor>),
+    Settings,
 }
 
 pub struct Tab {
@@ -50,6 +51,7 @@ pub struct TabInfo {
 }
 
 pub struct Browser {
+    user_content: Rc<UserContentManager>,
     pub servo: Servo,
     pub offscreen: Rc<OffscreenRenderingContext>,
     tabs: RefCell<Vec<Tab>>,
@@ -65,7 +67,10 @@ pub struct Browser {
 
 impl Browser {
     pub fn new(window: Window, servo: Servo, offscreen: Rc<OffscreenRenderingContext>) -> Rc<Self> {
+        let user_content = Rc::new(UserContentManager::new(&servo));
+        user_content.add_script(Rc::new(UserScript::new(include_str!("compat.js").to_string(), None)));
         let browser = Rc::new(Self {
+            user_content,
             window,
             servo,
             offscreen,
@@ -103,6 +108,7 @@ impl Browser {
     fn build_webview(&self, url: Url) -> WebView {
         WebViewBuilder::new(&self.servo, self.rendering_context())
             .url(url)
+            .user_content_manager(self.user_content.clone())
             .hidpi_scale_factor(self.scale())
             .delegate(self.me())
             .build()
@@ -111,6 +117,29 @@ impl Browser {
     pub fn open_tab(&self, url: Url) {
         let webview = self.build_webview(url);
         self.add(Content::Web(webview));
+    }
+
+    pub fn open_settings(&self) {
+        let existing = self.tabs.borrow().iter().position(|tab| matches!(tab.content, Content::Settings));
+        match existing {
+            Some(index) => self.activate(index),
+            None => self.add(Content::Settings),
+        }
+    }
+
+    pub fn settings_active(&self) -> bool {
+        matches!(self.tabs.borrow().get(self.active.get()).map(|tab| &tab.content), Some(Content::Settings))
+    }
+
+    pub fn session(&self) -> Vec<Url> {
+        self.tabs
+            .borrow()
+            .iter()
+            .filter_map(|tab| match &tab.content {
+                Content::Web(webview) => webview.url().filter(|url| url.as_str() != "about:blank"),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn open_editor(&self, editor: Editor) {
@@ -258,6 +287,7 @@ impl Browser {
             .map(|tab| match &tab.content {
                 Content::Web(webview) => TabInfo { label: web_label(webview), loading: is_loading(webview) },
                 Content::Editor(editor) => TabInfo { label: editor.title(), loading: false },
+                Content::Settings => TabInfo { label: "Settings".into(), loading: false },
             })
             .collect()
     }
@@ -413,6 +443,7 @@ impl WebViewDelegate for Browser {
     fn request_create_new(&self, _parent: WebView, request: CreateNewWebViewRequest) {
         let webview = request
             .builder(self.rendering_context())
+            .user_content_manager(self.user_content.clone())
             .hidpi_scale_factor(self.scale())
             .delegate(self.me())
             .build();
@@ -489,7 +520,7 @@ pub fn blank() -> Url {
     Url::parse("about:blank").expect("about:blank is a valid URL")
 }
 
-pub fn address_to_url(text: &str) -> Option<Url> {
+pub fn address_to_url(text: &str, search: &str) -> Option<Url> {
     let text = text.trim();
     if text.is_empty() {
         return None;
@@ -504,5 +535,6 @@ pub fn address_to_url(text: &str) -> Option<Url> {
             return Some(url);
         }
     }
-    Url::parse_with_params("https://duckduckgo.com/", &[("q", text)]).ok()
+    let query: String = url::form_urlencoded::byte_serialize(text.as_bytes()).collect();
+    Url::parse(&search.replace("%s", &query)).ok()
 }

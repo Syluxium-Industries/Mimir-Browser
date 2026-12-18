@@ -26,9 +26,8 @@ use crate::bookmarks::Bookmarks;
 use crate::browser::{self, Browser, Control};
 use crate::editor::Editor;
 use crate::keys;
+use crate::settings::{self, NewTab, Settings, Startup};
 use crate::ui::{self, Action, UiState};
-
-const HOME: &str = "https://duckduckgo.com/";
 
 pub struct Wake;
 
@@ -60,11 +59,13 @@ pub struct Running {
     title: String,
     started: std::time::Instant,
     snapshot: Option<String>,
+    alt_alone: bool,
     repaint_at: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
+        settings::save_session(&self.browser.session());
         let _ = self.browser.offscreen.make_current();
         self.egui.destroy();
         self.browser.shut_down();
@@ -138,16 +139,33 @@ impl ApplicationHandler<Wake> for App {
         let browser = Browser::new(window, servo, offscreen);
         let mut ui = UiState::default();
         ui.bookmarks = Bookmarks::load();
+        ui.settings = Settings::load();
+        let search = ui.settings.search_template();
         let start_path = start.as_deref().map(PathBuf::from).filter(|path| path.is_file());
         if let Some(path) = start_path {
             if let Err(error) = browser.open_path(&path) {
                 ui.notice = Some(error);
                 browser.open_tab(browser::blank());
             }
-        } else {
-            let first = start.as_deref().and_then(browser::address_to_url).unwrap_or_else(browser::blank);
-            ui.focus_location = first.as_str() == "about:blank";
+        } else if matches!(start.as_deref(), Some("about:settings" | "about:preferences" | "mimir:settings")) {
+            browser.open_settings();
+        } else if let Some(first) = start.as_deref().and_then(|text| browser::address_to_url(text, &search)) {
             browser.open_tab(first);
+        } else {
+            let restored = if ui.settings.startup == Startup::Restore { settings::load_session() } else { Vec::new() };
+            if restored.is_empty() {
+                if ui.settings.startup == Startup::Blank {
+                    ui.focus_location = true;
+                    browser.open_tab(browser::blank());
+                } else {
+                    browser.open_tab(ui.settings.home_url());
+                }
+            } else {
+                for url in restored {
+                    browser.open_tab(url);
+                }
+                browser.activate(0);
+            }
         }
 
         *self = App::Running(Box::new(Running {
@@ -163,6 +181,7 @@ impl ApplicationHandler<Wake> for App {
             title: String::new(),
             started: std::time::Instant::now(),
             snapshot: std::env::var("MIMIR_SNAPSHOT").ok(),
+            alt_alone: false,
             repaint_at,
         }));
     }
@@ -312,6 +331,16 @@ impl ApplicationHandler<Wake> for App {
                 )));
             },
             WindowEvent::KeyboardInput { event, .. } => {
+                let is_alt = matches!(event.logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::Alt));
+                if event.state.is_pressed() {
+                    running.alt_alone = is_alt && !event.repeat;
+                } else if is_alt && running.alt_alone {
+                    running.alt_alone = false;
+                    if !running.ui.settings.menu_bar {
+                        running.ui.menu_peek = !running.ui.menu_peek;
+                        running.browser.window.request_redraw();
+                    }
+                }
                 if !running.page_visible
                     || running.egui.egui_ctx.egui_wants_keyboard_input()
                     || is_browser_shortcut(&event, running.modifiers)
@@ -425,14 +454,29 @@ impl Running {
         if std::env::var_os("MIMIR_QUIT_AFTER").is_some() {
             browser.window.request_redraw();
         }
+        if std::env::var_os("MIMIR_SCROLL_TEST").is_some() && (6..12).contains(&started.elapsed().as_secs()) {
+            if let Some(webview) = browser.active() {
+                webview.notify_input_event(InputEvent::Wheel(WheelEvent::new(
+                    WheelDelta { x: 0.0, y: -76.0, z: 0.0, mode: WheelMode::DeltaPixel },
+                    DevicePoint::new(600.0, 400.0).into(),
+                    keys::modifiers(ModifiersState::empty()),
+                )));
+            }
+            browser.window.request_redraw();
+        }
         let actions = frame.unwrap_or_default();
         let changed = !actions.is_empty();
         for action in actions {
             match action {
                 Action::NewTab => {
-                    browser.open_tab(browser::blank());
-                    state.focus_location = true;
+                    if state.settings.new_tab == NewTab::Home {
+                        browser.open_tab(state.settings.home_url());
+                    } else {
+                        browser.open_tab(browser::blank());
+                        state.focus_location = true;
+                    }
                 },
+                Action::OpenSettings => browser.open_settings(),
                 Action::NewEditor => browser.open_editor(Editor::empty(browser.next_id())),
                 Action::OpenFile => {
                     if let Some(path) = rfd::FileDialog::new().set_title("Open File").pick_file() {
@@ -476,11 +520,13 @@ impl Running {
                 Action::Recover => browser.recover_active(),
                 Action::Go(text) => {
                     let path = PathBuf::from(text.trim());
-                    if path.is_absolute() && path.is_file() {
+                    if matches!(text.trim(), "about:settings" | "about:preferences" | "mimir:settings") {
+                        browser.open_settings();
+                    } else if path.is_absolute() && path.is_file() {
                         if let Err(error) = browser.open_path(&path) {
                             state.notice = Some(error);
                         }
-                    } else if let Some(url) = browser::address_to_url(&text) {
+                    } else if let Some(url) = browser::address_to_url(&text, &state.settings.search_template()) {
                         match browser.active() {
                             Some(webview) => {
                                 webview.load(url);
@@ -503,7 +549,7 @@ impl Running {
                 },
                 Action::Quit => quit = true,
                 Action::Home => {
-                    let home = url::Url::parse(HOME).expect("home page address is valid");
+                    let home = state.settings.home_url();
                     match browser.active() {
                         Some(webview) => webview.load(home),
                         None => browser.open_tab(home),
