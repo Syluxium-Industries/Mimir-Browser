@@ -35,6 +35,12 @@ pub enum Action {
     CloseOthers(usize),
     CloseRight(usize),
     OpenSettings,
+    Zoom(i32),
+    Find(i32),
+    EndFind,
+    ViewSource,
+    GoWith(String, &'static str),
+    GoNewTab(String),
 }
 
 pub enum Confirm {
@@ -55,6 +61,10 @@ pub struct UiState {
     pub settings: Settings,
     pub menu_peek: bool,
     last_page: Option<String>,
+    pub find_open: bool,
+    pub find_text: String,
+    pub find_case: bool,
+    find_focus: bool,
     applied: Option<(Theme, f32)>,
 }
 
@@ -560,11 +570,60 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     if shortcut(ctx, Modifiers::COMMAND, Key::Q) {
         request_quit(browser, state, &mut actions);
     }
-    if shortcut(ctx, Modifiers::COMMAND, Key::L) || shortcut(ctx, Modifiers::ALT, Key::D) {
+    if shortcut(ctx, Modifiers::COMMAND, Key::L)
+        || shortcut(ctx, Modifiers::ALT, Key::D)
+        || shortcut(ctx, Modifiers::NONE, Key::F6)
+        || shortcut(ctx, Modifiers::COMMAND, Key::K)
+        || shortcut(ctx, Modifiers::COMMAND, Key::E)
+    {
         state.focus_location = true;
     }
-    if !editor_active && (shortcut(ctx, Modifiers::COMMAND, Key::R) || shortcut(ctx, Modifiers::NONE, Key::F5)) {
+    if !editor_active
+        && (shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::R)
+            || shortcut(ctx, Modifiers::COMMAND, Key::F5)
+            || shortcut(ctx, Modifiers::COMMAND, Key::R)
+            || shortcut(ctx, Modifiers::NONE, Key::F5))
+    {
         actions.push(Action::Reload);
+    }
+    if shortcut(ctx, Modifiers::COMMAND, Key::F4) {
+        request_close(browser, state, &mut actions, active_index);
+    }
+    if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::W) {
+        request_quit(browser, state, &mut actions);
+    }
+    if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::B) {
+        state.settings.bookmarks_bar = !state.settings.bookmarks_bar;
+        settings_changed = true;
+    }
+    if shortcut(ctx, Modifiers::COMMAND, Key::Plus)
+        || shortcut(ctx, Modifiers::COMMAND, Key::Equals)
+        || shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::Equals)
+    {
+        actions.push(Action::Zoom(1));
+    }
+    if shortcut(ctx, Modifiers::COMMAND, Key::Minus) {
+        actions.push(Action::Zoom(-1));
+    }
+    if shortcut(ctx, Modifiers::COMMAND, Key::Num0) {
+        actions.push(Action::Zoom(0));
+    }
+    if !editor_active && active.is_some() {
+        if shortcut(ctx, Modifiers::COMMAND, Key::F) {
+            state.find_open = true;
+            state.find_focus = true;
+        }
+        if shortcut(ctx, Modifiers::COMMAND, Key::U) {
+            actions.push(Action::ViewSource);
+        }
+        if state.find_open {
+            if shortcut(ctx, Modifiers::SHIFT, Key::F3) || shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::G) {
+                actions.push(Action::Find(-1));
+            }
+            if shortcut(ctx, Modifiers::NONE, Key::F3) || shortcut(ctx, Modifiers::COMMAND, Key::G) {
+                actions.push(Action::Find(1));
+            }
+        }
     }
     if shortcut(ctx, Modifiers::ALT, Key::ArrowLeft) {
         actions.push(Action::Back);
@@ -688,7 +747,10 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         ctx.input_mut(|input| input.events.push(key_event(Key::G, Modifiers::COMMAND)));
                     }
                 } else {
-                    later(ui, "Find in Page...", "Ctrl+F");
+                    if item_if(ui, active.is_some(), "Find in Page...", "Ctrl+F") {
+                        state.find_open = true;
+                        state.find_focus = true;
+                    }
                 }
                 if item(ui, "Settings", "") {
                     actions.push(Action::OpenSettings);
@@ -712,9 +774,15 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     later(ui, "Stop", "Esc");
                 }
                 ui.separator();
-                later(ui, "Zoom In", "Ctrl++");
-                later(ui, "Zoom Out", "Ctrl+-");
-                later(ui, "Actual Size", "Ctrl+0");
+                if item(ui, "Zoom In", "Ctrl++") {
+                    actions.push(Action::Zoom(1));
+                }
+                if item(ui, "Zoom Out", "Ctrl+-") {
+                    actions.push(Action::Zoom(-1));
+                }
+                if item(ui, "Actual Size", "Ctrl+0") {
+                    actions.push(Action::Zoom(0));
+                }
                 ui.separator();
                 ui.menu_button("Toolbars", |ui| {
                     settings_changed |= toolbar_toggles(ui, &mut state.settings);
@@ -722,7 +790,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 if item(ui, "Full Screen", "F11") {
                     actions.push(Action::FullScreen);
                 }
-                later(ui, "Page Source", "Ctrl+U");
+                if item_if(ui, active.is_some(), "Page Source", "Ctrl+U") {
+                    actions.push(Action::ViewSource);
+                }
             });
             ui.menu_button("History", |ui| {
                 if item_if(ui, can_back, "Back", "Alt+Left") {
@@ -878,8 +948,31 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     }
                     let current = active.as_ref().and_then(|webview| webview.url()).filter(|url| url.as_str() != "about:blank");
                     let marked = current.as_ref().is_some_and(|url| state.bookmarks.contains(url));
+                    if ctx.memory(|memory| memory.has_focus(location_id)) {
+                        let completions: [(Modifiers, &'static str); 3] = [
+                            (Modifiers::COMMAND | Modifiers::SHIFT, ".org"),
+                            (Modifiers::COMMAND, ".com"),
+                            (Modifiers::SHIFT, ".net"),
+                        ];
+                        let mut handled = false;
+                        for (modifiers, suffix) in completions {
+                            if !handled && ui.input_mut(|input| input.consume_key(modifiers, Key::Enter)) {
+                                actions.push(Action::GoWith(state.location.clone(), suffix));
+                                handled = true;
+                            }
+                        }
+                        if !handled && ui.input_mut(|input| input.consume_key(Modifiers::ALT, Key::Enter)) {
+                            actions.push(Action::GoNewTab(state.location.clone()));
+                            handled = true;
+                        }
+                        if handled {
+                            ctx.memory_mut(|memory| memory.surrender_focus(location_id));
+                        }
+                    }
+                    let zoom = active.as_ref().map(|webview| webview.page_zoom()).unwrap_or(1.0);
+                    let zoom_width = if (zoom - 1.0).abs() > 0.001 { 58.0 } else { 0.0 };
                     let field = ui.add_sized(
-                        [ui.available_width() - if state.settings.show_star { 36.0 } else { 0.0 }, 26.0],
+                        [ui.available_width() - if state.settings.show_star { 36.0 } else { 0.0 } - zoom_width, 26.0],
                         egui::TextEdit::singleline(&mut state.location)
                             .id(location_id)
                             .hint_text(format!("Search with {} or enter address", if state.settings.engine == "Custom" { "your search engine" } else { state.settings.engine.as_str() })),
@@ -892,7 +985,13 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     if field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
                         actions.push(Action::Go(state.location.clone()));
                     }
-                    let hint = if marked { "Remove bookmark (Ctrl+D)" } else { "Bookmark this page (Ctrl+D)" };
+                    if zoom_width > 0.0 {
+                let label = format!("{:.0}%", zoom * 100.0);
+                if ui.add(Button::new(label).min_size(egui::vec2(50.0, 24.0))).on_hover_text("Reset zoom (Ctrl+0)").clicked() {
+                    actions.push(Action::Zoom(0));
+                }
+            }
+            let hint = if marked { "Remove bookmark (Ctrl+D)" } else { "Bookmark this page (Ctrl+D)" };
                     if state.settings.show_star && icon_button(ui, Icon::Star(marked), current.is_some(), hint) {
                         actions.push(Action::ToggleBookmark(active_index));
                     }
@@ -935,6 +1034,53 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         } else {
             String::new()
         };
+    }
+
+    if state.find_open && active.is_some() && !editor_active {
+        let mut close = false;
+        Panel::bottom("find-in-page").show(root, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Find in page");
+                let field = ui.add(egui::TextEdit::singleline(&mut state.find_text).desired_width(240.0));
+                if state.find_focus {
+                    field.request_focus();
+                    state.find_focus = false;
+                }
+                if field.changed() {
+                    actions.push(Action::Find(1));
+                }
+                if field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
+                    let backwards = ui.input(|input| input.modifiers.shift);
+                    actions.push(Action::Find(if backwards { -1 } else { 1 }));
+                    field.request_focus();
+                }
+                if ui.button("Next").clicked() {
+                    actions.push(Action::Find(1));
+                }
+                if ui.button("Previous").clicked() {
+                    actions.push(Action::Find(-1));
+                }
+                if ui.checkbox(&mut state.find_case, "Match case").changed() {
+                    actions.push(Action::Find(1));
+                }
+                match browser.find_status.get() {
+                    Some((0, _)) if !state.find_text.is_empty() => {
+                        ui.label(RichText::new("Not found").color(ui.style().visuals.error_fg_color));
+                    },
+                    Some((current, total)) if total > 0 => {
+                        ui.label(format!("{current} of {total}"));
+                    },
+                    _ => {},
+                }
+                if ui.button("Close").clicked() || ui.input(|input| input.key_pressed(Key::Escape)) {
+                    close = true;
+                }
+            });
+        });
+        if close {
+            state.find_open = false;
+            actions.push(Action::EndFind);
+        }
     }
 
     let mut page_visible = false;

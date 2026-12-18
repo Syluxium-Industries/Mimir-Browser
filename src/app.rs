@@ -60,6 +60,8 @@ pub struct Running {
     started: std::time::Instant,
     snapshot: Option<String>,
     alt_alone: bool,
+    held_link_click: Option<MouseButton>,
+    test_steps: Vec<String>,
     repaint_at: Arc<Mutex<Option<Instant>>>,
 }
 
@@ -182,6 +184,8 @@ impl ApplicationHandler<Wake> for App {
             started: std::time::Instant::now(),
             snapshot: std::env::var("MIMIR_SNAPSHOT").ok(),
             alt_alone: false,
+            held_link_click: None,
+            test_steps: std::env::var("MIMIR_TEST").map(|steps| steps.split(';').map(str::to_string).collect()).unwrap_or_default(),
             repaint_at,
         }));
     }
@@ -306,6 +310,29 @@ impl ApplicationHandler<Wake> for App {
                     ElementState::Pressed => MouseButtonAction::Down,
                     ElementState::Released => MouseButtonAction::Up,
                 };
+                let link_click = button == MouseButton::Auxiliary || (button == MouseButton::Primary && running.modifiers.control_key());
+                if link_click {
+                    match state {
+                        ElementState::Pressed => {
+                            running.held_link_click = Some(button);
+                            return;
+                        },
+                        ElementState::Released if running.held_link_click == Some(button) => {
+                            running.held_link_click = None;
+                            let replay = webview.clone();
+                            running.browser.link_at(point.x, point.y, move |browser, url| match url {
+                                Some(url) => browser.open_tab_background(url),
+                                None => {
+                                    for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+                                        replay.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(action, button, point.into())));
+                                    }
+                                },
+                            });
+                            return;
+                        },
+                        ElementState::Released => {},
+                    }
+                }
                 if state == ElementState::Pressed {
                     running.egui.egui_ctx.memory_mut(|memory| {
                         if let Some(id) = memory.focused() {
@@ -324,6 +351,12 @@ impl ApplicationHandler<Wake> for App {
                     MouseScrollDelta::LineDelta(dx, dy) => ((dx * 76.0) as f64, (dy * 76.0) as f64),
                     MouseScrollDelta::PixelDelta(delta) => (delta.x, delta.y),
                 };
+                if running.modifiers.control_key() {
+                    if y.abs() > 0.5 {
+                        running.browser.zoom(if y > 0.0 { 1 } else { -1 });
+                    }
+                    return;
+                }
                 webview.notify_input_event(InputEvent::Wheel(WheelEvent::new(
                     WheelDelta { x, y, z: 0.0, mode: WheelMode::DeltaPixel },
                     point.into(),
@@ -366,7 +399,7 @@ impl Running {
     }
 
     fn redraw(&mut self) -> bool {
-        let Running { browser, window_context, egui, ui: state, top_px, page_visible, title, started, snapshot, mouse, .. } = self;
+        let Running { browser, window_context, egui, ui: state, top_px, page_visible, title, started, snapshot, mouse, test_steps, .. } = self;
         let _ = browser.offscreen.make_current();
         let mut frame = None;
         egui.run(&browser.window, |root| {
@@ -464,7 +497,30 @@ impl Running {
             }
             browser.window.request_redraw();
         }
-        let actions = frame.unwrap_or_default();
+        let mut actions = frame.unwrap_or_default();
+        if !test_steps.is_empty() {
+            let due = started.elapsed().as_secs() >= 6;
+            if due {
+                let step = test_steps.remove(0);
+                match step.split_once(':') {
+                    Some(("find", text)) => {
+                        state.find_open = true;
+                        state.find_text = text.to_string();
+                        actions.push(Action::Find(1));
+                    },
+                    Some(("go", text)) => actions.push(Action::Go(text.to_string())),
+                    Some(("gocom", text)) => actions.push(Action::GoWith(text.to_string(), ".com")),
+                    _ => match step.as_str() {
+                        "zoomin" => actions.push(Action::Zoom(1)),
+                        "zoomout" => actions.push(Action::Zoom(-1)),
+                        "next" => actions.push(Action::Find(1)),
+                        "source" => actions.push(Action::ViewSource),
+                        _ => {},
+                    },
+                }
+            }
+            browser.window.request_redraw();
+        }
         let changed = !actions.is_empty();
         for action in actions {
             match action {
@@ -477,6 +533,35 @@ impl Running {
                     }
                 },
                 Action::OpenSettings => browser.open_settings(),
+                Action::Zoom(step) => match browser.active_editor() {
+                    Some(mut editor) => editor.zoom(step),
+                    None => browser.zoom(step),
+                },
+                Action::Find(direction) => browser.find(&state.find_text, direction, state.find_case),
+                Action::EndFind => browser.end_find(),
+                Action::ViewSource => browser.view_source(),
+                Action::GoWith(text, suffix) => {
+                    let word = text.trim().trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
+                    let completed = if word.is_empty() || word.contains(char::is_whitespace) || word.contains('.') || word.contains('/') {
+                        browser::address_to_url(&text, &state.settings.search_template())
+                    } else {
+                        url::Url::parse(&format!("https://www.{word}{suffix}/")).ok()
+                    };
+                    if let Some(url) = completed {
+                        match browser.active() {
+                            Some(webview) => {
+                                webview.load(url);
+                                webview.set_focused(true);
+                            },
+                            None => browser.open_tab(url),
+                        }
+                    }
+                },
+                Action::GoNewTab(text) => {
+                    if let Some(url) = browser::address_to_url(&text, &state.settings.search_template()) {
+                        browser.open_tab(url);
+                    }
+                },
                 Action::NewEditor => browser.open_editor(Editor::empty(browser.next_id())),
                 Action::OpenFile => {
                     if let Some(path) = rfd::FileDialog::new().set_title("Open File").pick_file() {
@@ -660,14 +745,15 @@ fn save(browser: &Browser, state: &mut UiState, index: usize, choose: bool) {
 fn is_browser_shortcut(event: &winit::event::KeyEvent, modifiers: ModifiersState) -> bool {
     use winit::keyboard::{Key, NamedKey};
     match &event.logical_key {
-        Key::Named(NamedKey::F5 | NamedKey::F11) => true,
+        Key::Named(NamedKey::F5 | NamedKey::F6 | NamedKey::F11) => true,
+        Key::Named(NamedKey::F3 | NamedKey::F4) => modifiers.control_key() || modifiers.shift_key(),
         Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => modifiers.alt_key(),
         Key::Named(NamedKey::Tab | NamedKey::PageUp | NamedKey::PageDown) => modifiers.control_key(),
         Key::Named(NamedKey::Home) => modifiers.alt_key(),
         Key::Character(text) => {
             let text = text.to_lowercase();
             (modifiers.control_key()
-                && (matches!(text.as_str(), "t" | "w" | "q" | "l" | "r" | "o" | "d")
+                && (matches!(text.as_str(), "t" | "w" | "q" | "l" | "r" | "o" | "d" | "k" | "e" | "u" | "f" | "g" | "=" | "+" | "-" | "0" | "b")
                     || text.chars().all(|character| character.is_ascii_digit())
                     || (modifiers.shift_key() && text == "n")))
                 || (modifiers.alt_key() && text == "d")

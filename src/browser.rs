@@ -9,7 +9,7 @@ use std::rc::{Rc, Weak};
 use euclid::Scale;
 use servo::{
     ColorPicker, ConsoleLogLevel, CreateNewWebViewRequest, Cursor, EmbedderControl, EmbedderControlId, FilePicker,
-    SelectElement, SimpleDialog, UserContentManager, UserScript, LoadStatus, NamedCursor, OffscreenRenderingContext,
+    JSValue, SelectElement, SimpleDialog, UserContentManager, UserScript, LoadStatus, NamedCursor, OffscreenRenderingContext,
     RenderingContext, Servo, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
 };
 use url::Url;
@@ -60,6 +60,7 @@ pub struct Browser {
     crashed: RefCell<HashSet<WebViewId>>,
     closed: RefCell<Vec<Url>>,
     pub controls: RefCell<Vec<Control>>,
+    pub find_status: Cell<Option<(usize, usize)>>,
     pub page_cursor: Cell<Option<CursorIcon>>,
     me: RefCell<Weak<Browser>>,
     pub window: Window,
@@ -80,6 +81,7 @@ impl Browser {
             crashed: RefCell::new(HashSet::new()),
             closed: RefCell::new(Vec::new()),
             controls: RefCell::new(Vec::new()),
+            find_status: Cell::new(None),
             page_cursor: Cell::new(Some(CursorIcon::Default)),
             me: RefCell::new(Weak::new()),
         });
@@ -140,6 +142,104 @@ impl Browser {
                 _ => None,
             })
             .collect()
+    }
+
+    pub fn open_tab_background(&self, url: Url) {
+        let webview = self.build_webview(url);
+        webview.hide();
+        let active = self.active.get();
+        self.tabs.borrow_mut().push(Tab { content: Content::Web(webview) });
+        self.activate(active);
+    }
+
+    pub fn zoom(&self, step: i32) {
+        let Some(webview) = self.active() else {
+            return;
+        };
+        let current = webview.page_zoom();
+        let next = if step == 0 {
+            1.0
+        } else if step > 0 {
+            ZOOM_STEPS.iter().copied().find(|level| *level > current + 0.001).unwrap_or(current)
+        } else {
+            ZOOM_STEPS.iter().rev().copied().find(|level| *level < current - 0.001).unwrap_or(current)
+        };
+        webview.set_page_zoom(next);
+        self.window.request_redraw();
+    }
+
+    pub fn find(&self, query: &str, direction: i32, match_case: bool) {
+        let Some(webview) = self.active() else {
+            return;
+        };
+        let script = format!(
+            "{}({},{},{})",
+            FIND_SCRIPT,
+            js_string(query),
+            direction,
+            if match_case { "true" } else { "false" }
+        );
+        let me = self.me();
+        webview.evaluate_javascript(script, move |result| {
+            let status = match result {
+                Ok(JSValue::Array(values)) => match values.as_slice() {
+                    [JSValue::Number(current), JSValue::Number(total)] => Some((*current as usize, *total as usize)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            me.find_status.set(status);
+            me.window.request_redraw();
+        });
+    }
+
+    pub fn end_find(&self) {
+        self.find_status.set(None);
+        if let Some(webview) = self.active() {
+            webview.evaluate_javascript(
+                "(function(){var s=window.getSelection();if(s){s.removeAllRanges();}window.__mimirFind=undefined;return null;})()",
+                |_| {},
+            );
+        }
+    }
+
+    pub fn link_at(&self, x: f32, y: f32, then: impl FnOnce(&Browser, Option<Url>) + 'static) {
+        let Some(webview) = self.active() else {
+            return;
+        };
+        let scale = self.window.scale_factor() as f32 * webview.page_zoom();
+        let script = format!(
+            "(function(x,y){{var e=document.elementFromPoint(x,y);var a=e&&e.closest?e.closest('a[href]'):null;return a?a.href:null;}})({},{})",
+            x / scale,
+            y / scale
+        );
+        let me = self.me();
+        webview.evaluate_javascript(script, move |result| {
+            let url = match result {
+                Ok(JSValue::String(href)) => Url::parse(&href).ok(),
+                _ => None,
+            };
+            then(&me, url);
+        });
+    }
+
+    pub fn view_source(&self) {
+        let Some(webview) = self.active() else {
+            return;
+        };
+        let label = webview.url().map(|url| format!("Source of {}", display_url(&url))).unwrap_or_else(|| "Page source".into());
+        let me = self.me();
+        webview.evaluate_javascript(
+            "(function(){try{var x=new XMLHttpRequest();x.open('GET',location.href,false);x.send();return x.responseText;}catch(e){return document.documentElement.outerHTML;}})()",
+            move |result| {
+                let text = match result {
+                    Ok(JSValue::String(text)) => text,
+                    _ => "The page source could not be read.".into(),
+                };
+                let editor = Editor::from_text(me.next_id(), text, "html", label);
+                me.open_editor(editor);
+            },
+        );
     }
 
     pub fn open_editor(&self, editor: Editor) {
@@ -514,6 +614,39 @@ fn cursor_icon(cursor: Cursor) -> Option<CursorIcon> {
         NamedCursor::ZoomIn => CursorIcon::ZoomIn,
         NamedCursor::ZoomOut => CursorIcon::ZoomOut,
     })
+}
+
+const ZOOM_STEPS: [f32; 16] = [0.3, 0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.2, 1.33, 1.5, 1.7, 2.0, 2.4, 3.0, 4.0, 5.0];
+
+const FIND_SCRIPT: &str = "(function(q,dir,cs){var st=window.__mimirFind||(window.__mimirFind={q:'',cs:false,i:-1});\
+if(st.q!==q||st.cs!==cs){st.q=q;st.cs=cs;st.i=-1;}var root=document.body||document.documentElement;\
+var sel=window.getSelection();if(!q||!root){if(sel){sel.removeAllRanges();}return [0,0];}\
+var needle=cs?q:q.toLowerCase();var found=[];var walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT,null);var node;\
+while((node=walker.nextNode())){var parent=node.parentElement;if(parent&&/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(parent.tagName)){continue;}\
+var text=cs?node.data:node.data.toLowerCase();var at=text.indexOf(needle);while(at!==-1){found.push([node,at]);at=text.indexOf(needle,at+needle.length);}}\
+if(!found.length){st.i=-1;if(sel){sel.removeAllRanges();}return [0,0];}\
+st.i=dir<0?(st.i-1+found.length)%found.length:(st.i+1)%found.length;\
+var range=document.createRange();range.setStart(found[st.i][0],found[st.i][1]);range.setEnd(found[st.i][0],found[st.i][1]+q.length);\
+if(sel){sel.removeAllRanges();sel.addRange(range);}var element=found[st.i][0].parentElement;\
+if(element&&element.scrollIntoView){element.scrollIntoView({block:'center'});}return [st.i+1,found.length];})";
+
+fn js_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 pub fn blank() -> Url {

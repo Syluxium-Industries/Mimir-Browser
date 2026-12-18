@@ -32,6 +32,9 @@ pub struct Editor {
     focus_text: bool,
     pending: Option<(usize, usize)>,
     scroll_to: Option<usize>,
+    language_override: Option<String>,
+    label: Option<String>,
+    font_scale: f32,
 }
 
 impl Editor {
@@ -58,6 +61,9 @@ impl Editor {
             focus_text: true,
             pending: Some((0, 0)),
             scroll_to: None,
+            language_override: None,
+            label: None,
+            font_scale: 1.0,
         }
     }
 
@@ -84,7 +90,26 @@ impl Editor {
         Ok(editor)
     }
 
+    pub fn from_text(id: u64, text: String, language: &str, label: String) -> Self {
+        let mut editor = Self::empty(id);
+        editor.text = text.replace("\r\n", "\n");
+        editor.language_override = Some(language.to_string());
+        editor.label = Some(label);
+        editor
+    }
+
+    pub fn zoom(&mut self, step: i32) {
+        self.font_scale = match step {
+            0 => 1.0,
+            s if s > 0 => (self.font_scale + 0.1).min(4.0),
+            _ => (self.font_scale - 0.1).max(0.5),
+        };
+    }
+
     pub fn title(&self) -> String {
+        if let (Some(label), None) = (&self.label, &self.path) {
+            return if self.dirty { format!("● {label}") } else { label.clone() };
+        }
         let name = self
             .path
             .as_ref()
@@ -124,6 +149,9 @@ impl Editor {
     }
 
     fn language(&self) -> String {
+        if let (Some(language), None) = (&self.language_override, &self.path) {
+            return language.clone();
+        }
         self.path
             .as_ref()
             .and_then(|path| path.extension())
@@ -424,6 +452,12 @@ impl Editor {
             }
         }
 
+        if (self.font_scale - 1.0).abs() > 0.01 {
+            let scale = self.font_scale;
+            if let Some(font) = ui.style_mut().text_styles.get_mut(&egui::TextStyle::Monospace) {
+                font.size *= scale;
+            }
+        }
         let theme = CodeTheme::from_memory(ui.ctx(), ui.style());
         let language = self.language();
         let wrap = self.wrap;
