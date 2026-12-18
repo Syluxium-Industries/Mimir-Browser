@@ -1,0 +1,25 @@
+# Mimir
+
+A plain, fast web browser for Linux and Windows. Tabs, a full menu bar, and nothing bolted on: no accounts, no telemetry, no built-in assistants, no sponsored content.
+
+In Norse myth, Odin gave up an eye to drink from Mimir's well of wisdom. A browser is your well of knowledge.
+
+Web pages are drawn by [Servo](https://servo.org).
+
+## Status
+
+Early development. Working today: one window with tabs, a menu bar, an address bar that takes addresses or search terms, back, forward, reload and full screen. Menu entries that are not built yet are shown greyed out.
+
+## Building on Linux
+
+Mimir builds against a local checkout of Servo:
+
+    git clone --depth 1 https://github.com/servo/servo.git vendor/servo
+    cargo build --release
+    ./target-servo/release/mimir https://example.com
+
+Servo's build needs Clang, CMake, Python 3, pkg-config and the GStreamer, fontconfig, freetype, harfbuzz, xkbcommon, Wayland and X11 development packages. The Rust version is set in `rust-toolchain.toml`.
+
+## Licence
+
+Mozilla Public License 2.0, the same licence as Servo. See `LICENSE`.

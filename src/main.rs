@@ -1,0 +1,18 @@
+// Copyright (c) 2026 Syluxium Industries
+// SPDX-License-Identifier: MPL-2.0
+
+mod app;
+mod browser;
+mod keys;
+mod ui;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| "could not set up the TLS provider")?;
+    let start = std::env::args().nth(1);
+    let event_loop = winit::event_loop::EventLoop::with_user_event().build()?;
+    let mut app = app::App::new(&event_loop, start);
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
