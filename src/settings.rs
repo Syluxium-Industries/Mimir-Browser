@@ -223,7 +223,7 @@ impl ChromiumSites {
         let saved = config_dir().and_then(|dir| std::fs::read_to_string(dir.join("chromium-sites.txt")).ok());
         let hosts = match saved {
             Some(text) => text.lines().map(|line| line.trim().to_lowercase()).filter(|line| !line.is_empty()).collect(),
-            None => vec!["youtube.com".into(), "youtu.be".into(), "youtube-nocookie.com".into()],
+            None => vec!["youtube.com".into(), "youtu.be".into(), "youtube-nocookie.com".into(), "google.com".into()],
         };
         Self { hosts }
     }
