@@ -80,6 +80,7 @@ pub struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
+        crate::downloads::save_all();
         if !crate::instance::private() {
             let (urls, active) = self.browser.session_state();
             if crate::instance::primary() {
@@ -1009,6 +1010,8 @@ impl Running {
                             }
                         }
                     },
+                    Some(("dl", "pauseall")) => crate::downloads::pause_all(true),
+                    Some(("dl", "resumeall")) => crate::downloads::pause_all(false),
                     Some(("towindow", index)) => {
                         if let Ok(index) = index.parse::<usize>() {
                             actions.push(Action::TabToWindow(index));

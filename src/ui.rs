@@ -1397,44 +1397,101 @@ fn draw_results(root: &mut egui::Ui, browser: &Browser, state: &mut UiState, act
     }
 }
 
+fn download_more(ui: &mut egui::Ui, entry: &downloads::Item) {
+    let id = entry.id;
+    ui.menu_button("More", |ui| {
+        ui.set_min_width(240.0);
+        if !entry.finished() {
+            if ui.button("Start Now").on_hover_text("Start this one next, ahead of the queue").clicked() {
+                downloads::start_now(id);
+                ui.close();
+            }
+            if ui.button("Earlier in Queue").clicked() {
+                downloads::move_in_queue(id, true);
+            }
+            if ui.button("Later in Queue").clicked() {
+                downloads::move_in_queue(id, false);
+            }
+            ui.separator();
+            ui.label(RichText::new("Speed limit for this file").small().strong());
+            let limit_id = egui::Id::unique(("mimir-limit", id));
+            let mut kilobytes = ui.data_mut(|data| data.get_temp::<u64>(limit_id)).unwrap_or(entry.limit.map(|limit| limit / 1024).unwrap_or(0));
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut kilobytes).range(0..=1_000_000).suffix(" KB/s").speed(16.0));
+                if ui.button("Set").clicked() {
+                    downloads::set_limit(id, (kilobytes > 0).then_some(kilobytes * 1024));
+                    ui.close();
+                }
+            });
+            ui.label(RichText::new("0 means no limit").small().weak());
+            ui.data_mut(|data| data.insert_temp(limit_id, kilobytes));
+            ui.separator();
+        }
+        if !entry.finished() || entry.expired {
+            ui.label(RichText::new("Use a new link").small().strong());
+            let link_id = egui::Id::unique(("mimir-new-link", id));
+            let mut link = ui.data_mut(|data| data.get_temp::<String>(link_id)).unwrap_or_default();
+            ui.add(egui::TextEdit::singleline(&mut link).hint_text("Paste the new download link").desired_width(230.0));
+            let parsed = url::Url::parse(link.trim()).ok().filter(|url| matches!(url.scheme(), "http" | "https"));
+            if ui.add_enabled(parsed.is_some(), Button::new("Continue With This Link")).clicked() {
+                if let Some(url) = parsed {
+                    downloads::refresh_link(id, url);
+                    link.clear();
+                    ui.close();
+                }
+            }
+            ui.label(RichText::new("For when the old link expired. The download continues where it stopped.").small().weak());
+            ui.data_mut(|data| data.insert_temp(link_id, link));
+            ui.separator();
+        }
+        if ui.button("Copy Link").clicked() {
+            ui.ctx().copy_text(entry.url.to_string());
+            ui.close();
+        }
+        if ui.button("Show in Folder").clicked() {
+            downloads::show_in_folder(&entry.path);
+            ui.close();
+        }
+    });
+}
+
 fn download_row(ui: &mut egui::Ui, entry: &downloads::Item, wide: bool) {
     ui.horizontal(|ui| {
-        let buttons = if wide { 230.0 } else { 150.0 };
+        let buttons = if wide { 300.0 } else { 170.0 };
         ui.vertical(|ui| {
             ui.set_width((ui.available_width() - buttons).max(120.0));
-            let name = if entry.finished() && entry.state == downloads::State::Done && !entry.path.exists() {
+            let name = if entry.state == downloads::State::Done && !entry.path.exists() {
                 format!("{} (moved or deleted)", entry.name)
             } else {
                 entry.name.clone()
             };
             ui.label(RichText::new(truncate(&name, if wide { 70 } else { 34 })).strong()).on_hover_text(entry.path.display().to_string());
-            if entry.state == downloads::State::Running || entry.state == downloads::State::Paused {
-                ui.add(egui::ProgressBar::new(entry.fraction().unwrap_or(0.0)).desired_height(5.0).animate(entry.fraction().is_none()));
+            if !entry.finished() {
+                let fraction = entry.fraction().unwrap_or(0.0);
+                ui.add(egui::ProgressBar::new(fraction).desired_height(5.0).animate(entry.active() && entry.fraction().is_none()));
             }
             let mut status = entry.status();
+            if entry.state == downloads::State::Queued {
+                if let Some(position) = downloads::queue_position(entry.id) {
+                    status = format!("Queued, number {position} · {}", entry.status().trim_start_matches("Queued · "));
+                }
+            }
             if wide {
                 if let Some(host) = entry.url.host_str() {
                     status.push_str(&format!(" · {host}"));
                 }
             }
             ui.label(RichText::new(status).small());
+            if let Some(note) = &entry.note {
+                ui.label(RichText::new(note).small().color(ui.visuals().selection.bg_fill));
+            }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let id = entry.id;
             match &entry.state {
-                downloads::State::Running | downloads::State::Paused => {
-                    if ui.small_button("Cancel").clicked() {
-                        downloads::cancel(entry.id);
-                    }
-                    if entry.chromium.is_some() {
-                        let paused = entry.state == downloads::State::Paused;
-                        if ui.small_button(if paused { "Resume" } else { "Pause" }).clicked() {
-                            downloads::pause(entry.id, !paused);
-                        }
-                    }
-                },
                 downloads::State::Done => {
                     if ui.small_button("Remove").on_hover_text("Remove from the list").clicked() {
-                        downloads::remove(entry.id);
+                        downloads::remove(id);
                     }
                     if ui.small_button("Folder").on_hover_text("Show in folder").clicked() {
                         downloads::show_in_folder(&entry.path);
@@ -1443,12 +1500,28 @@ fn download_row(ui: &mut egui::Ui, entry: &downloads::Item, wide: bool) {
                         downloads::open(&entry.path);
                     }
                 },
-                _ => {
+                downloads::State::Failed(_) | downloads::State::Cancelled => {
                     if ui.small_button("Remove").on_hover_text("Remove from the list").clicked() {
-                        downloads::remove(entry.id);
+                        downloads::remove(id);
                     }
-                    if ui.small_button("Retry").clicked() {
-                        downloads::retry(entry.id, &downloads::folder());
+                    if entry.chromium.is_none() {
+                        download_more(ui, entry);
+                    }
+                    let label = if entry.expired || entry.received > 0 && entry.resumable { "Resume" } else { "Retry" };
+                    if ui.small_button(label).clicked() {
+                        downloads::pause(id, false);
+                    }
+                },
+                state => {
+                    if entry.chromium.is_none() {
+                        download_more(ui, entry);
+                    }
+                    if ui.small_button("Cancel").clicked() {
+                        downloads::cancel(id);
+                    }
+                    let paused = *state == downloads::State::Paused;
+                    if ui.small_button(if paused { "Resume" } else { "Pause" }).clicked() {
+                        downloads::pause(id, !paused);
                     }
                 },
             }
@@ -1468,18 +1541,33 @@ fn downloads_page(ui: &mut egui::Ui) {
             if ui.button("Open Downloads Folder").clicked() {
                 downloads::open(&downloads::folder());
             }
+            if ui.add_enabled(items.iter().any(|entry| entry.state == downloads::State::Paused), Button::new("Resume All")).clicked() {
+                downloads::pause_all(false);
+            }
+            if ui.add_enabled(items.iter().any(|entry| entry.active() || entry.state == downloads::State::Queued), Button::new("Pause All")).clicked() {
+                downloads::pause_all(true);
+            }
         });
     });
-    ui.label(RichText::new(format!("Files are saved to {}", downloads::folder().display())).small());
+    let active = items.iter().filter(|entry| entry.active()).count();
+    let queued = items.iter().filter(|entry| entry.state == downloads::State::Queued).count();
+    let speed: u64 = items.iter().filter(|entry| entry.active()).map(|entry| entry.speed).sum();
+    let mut summary = format!("Files are saved to {}", downloads::folder().display());
+    if active + queued > 0 {
+        summary = format!("{active} downloading, {queued} waiting, {}/s in total · {summary}", downloads::size(speed));
+    }
+    ui.label(RichText::new(summary).small());
     ui.add_space(10.0);
     if items.is_empty() {
         ui.add_space(40.0);
         ui.vertical_centered(|ui| ui.label("Nothing downloaded yet."));
         return;
     }
+    let mut ordered = items.clone();
+    ordered.sort_by_key(|entry| (entry.finished(), if entry.finished() { u64::MAX - entry.finished_at } else { entry.order }));
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_max_width(900.0);
-        for entry in &items {
+        ui.set_max_width(980.0);
+        for entry in &ordered {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 download_row(ui, entry, true);
@@ -1867,6 +1955,64 @@ fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<Str
             }
         });
         changed |= ui.checkbox(&mut settings.ask_downloads, "Always ask where to save files").changed();
+        ui.horizontal(|ui| {
+            ui.label("Downloads at the same time");
+            changed |= ui.add(egui::DragValue::new(&mut settings.max_downloads).range(1..=10)).changed();
+            ui.label(RichText::new("more wait in the queue").small().weak());
+        });
+        ui.horizontal(|ui| {
+            ui.label("Connections per file");
+            changed |= ui.add(egui::DragValue::new(&mut settings.download_segments).range(1..=16)).changed();
+            ui.label(RichText::new("large files download in parallel pieces when the server allows it").small().weak());
+        });
+        ui.horizontal(|ui| {
+            ui.label("Speed limit for all downloads");
+            changed |= ui.add(egui::DragValue::new(&mut settings.download_limit_kb).range(0..=10_000_000).suffix(" KB/s").speed(32.0)).changed();
+            ui.label(RichText::new("0 means no limit").small().weak());
+        });
+        changed |= ui.checkbox(&mut settings.sort_downloads, "Sort finished downloads into folders by type").changed();
+        if settings.sort_downloads {
+            ui.label(RichText::new("A folder without a full path goes inside the download folder.").small().weak());
+            let mut remove = None;
+            egui::Grid::new("mimir-download-categories").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label(RichText::new("Type").small().strong());
+                ui.label(RichText::new("Folder").small().strong());
+                ui.label(RichText::new("File endings").small().strong());
+                ui.label("");
+                ui.end_row();
+                for (index, category) in settings.download_categories.iter_mut().enumerate() {
+                    changed |= ui.add(egui::TextEdit::singleline(&mut category.name).desired_width(90.0)).changed();
+                    ui.horizontal(|ui| {
+                        changed |= ui.add(egui::TextEdit::singleline(&mut category.folder).desired_width(170.0)).changed();
+                        if ui.small_button("Browse").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().set_title("Folder for this type").pick_folder() {
+                                category.folder = dir.display().to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+                    changed |= ui.add(egui::TextEdit::singleline(&mut category.extensions).desired_width(260.0)).changed();
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(index);
+                    }
+                    ui.end_row();
+                }
+            });
+            if let Some(index) = remove {
+                settings.download_categories.remove(index);
+                changed = true;
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Add Type").clicked() {
+                    settings.download_categories.push(downloads::Category { name: "New".into(), folder: "New".into(), extensions: String::new() });
+                    changed = true;
+                }
+                if ui.button("Restore Default Types").clicked() {
+                    settings.download_categories = downloads::default_categories();
+                    changed = true;
+                }
+            });
+        }
 
         ui.add_space(18.0);
         ui.label(RichText::new("Text Editor").strong().size(16.0));
@@ -1965,6 +2111,13 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         (!state.settings.download_dir.trim().is_empty()).then(|| std::path::PathBuf::from(state.settings.download_dir.trim())),
         state.settings.ask_downloads,
     );
+    downloads::configure(downloads::Options {
+        max_active: state.settings.max_downloads.max(1),
+        segments: state.settings.download_segments.clamp(1, 16),
+        global_limit: (state.settings.download_limit_kb > 0).then_some(state.settings.download_limit_kb * 1024),
+        sort: state.settings.sort_downloads,
+        categories: state.settings.download_categories.clone(),
+    });
     if let Some(side) = browser.dock_shown.take() {
         state.dock_focus = Some(side);
     }

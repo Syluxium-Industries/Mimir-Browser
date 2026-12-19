@@ -65,6 +65,11 @@ pub struct Settings {
     pub auto_close: bool,
     pub minimap: bool,
     pub auto_update: bool,
+    pub max_downloads: usize,
+    pub download_segments: usize,
+    pub download_limit_kb: u64,
+    pub sort_downloads: bool,
+    pub download_categories: Vec<crate::downloads::Category>,
     pub skip_version: String,
     pub servo_devtools: bool,
 }
@@ -100,6 +105,11 @@ impl Default for Settings {
             auto_close: true,
             minimap: false,
             auto_update: true,
+            max_downloads: 3,
+            download_segments: 8,
+            download_limit_kb: 0,
+            sort_downloads: false,
+            download_categories: crate::downloads::default_categories(),
             skip_version: String::new(),
             servo_devtools: false,
         }
@@ -128,6 +138,7 @@ pub fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
 impl Settings {
     pub fn load() -> Self {
         let mut settings = Settings::default();
+        let mut categories_read = false;
         let Some(text) = config_dir().and_then(|dir| std::fs::read_to_string(dir.join("settings.conf")).ok()) else {
             return settings;
         };
@@ -186,6 +197,20 @@ impl Settings {
                 "auto_close" => settings.auto_close = flag,
                 "minimap" => settings.minimap = flag,
                 "auto_update" => settings.auto_update = flag,
+                "max_downloads" => settings.max_downloads = value.parse::<usize>().unwrap_or(3).clamp(1, 10),
+                "download_segments" => settings.download_segments = value.parse::<usize>().unwrap_or(8).clamp(1, 16),
+                "download_limit_kb" => settings.download_limit_kb = value.parse().unwrap_or(0),
+                "sort_downloads" => settings.sort_downloads = flag,
+                "download_category" => {
+                    let mut parts = value.splitn(3, '|');
+                    if let (Some(name), Some(folder), Some(extensions)) = (parts.next(), parts.next(), parts.next()) {
+                        if !categories_read {
+                            settings.download_categories.clear();
+                            categories_read = true;
+                        }
+                        settings.download_categories.push(crate::downloads::Category { name: name.trim().into(), folder: folder.trim().into(), extensions: extensions.trim().into() });
+                    }
+                },
                 "skip_version" => settings.skip_version = value.to_string(),
                 "servo_devtools" => settings.servo_devtools = flag,
                 _ => {},
@@ -240,6 +265,19 @@ impl Settings {
             self.skip_version.trim(),
             self.servo_devtools,
         );
+        let mut text = text;
+        text.push_str(&format!(
+            "max_downloads = {}\ndownload_segments = {}\ndownload_limit_kb = {}\nsort_downloads = {}\n",
+            self.max_downloads, self.download_segments, self.download_limit_kb, self.sort_downloads
+        ));
+        for category in &self.download_categories {
+            text.push_str(&format!(
+                "download_category = {}|{}|{}\n",
+                category.name.replace(['|', '\n'], " "),
+                category.folder.replace(['|', '\n'], " "),
+                category.extensions.replace(['|', '\n'], " ")
+            ));
+        }
         write_atomic(&dir.join("settings.conf"), &text)
     }
 
