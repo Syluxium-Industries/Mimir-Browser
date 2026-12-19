@@ -615,6 +615,7 @@ pub struct Form {
     custom_baud: bool,
     options: crate::sitecfg::OptionsState,
     keys: Option<crate::sshkeys::Manager>,
+    collapsed: std::collections::HashSet<String>,
 }
 
 pub enum FormAction {
@@ -638,6 +639,7 @@ impl Form {
             custom_baud,
             options: crate::sitecfg::OptionsState::new(),
             keys: None,
+            collapsed: std::collections::HashSet::new(),
         };
         form.refresh_ports();
         form
@@ -741,59 +743,88 @@ impl Form {
                         let mut connect = false;
                         let mut delete = None;
                         let mut duplicate = None;
-                        let mut tree: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
-                        for (index, session) in self.sessions.iter().enumerate() {
-                            let folder = session.extra.folder.trim().trim_matches('/').to_string();
-                            tree.entry(folder).or_default().push(index);
+                        let mut folders: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+                        for session in &self.sessions {
+                            let folder = session.extra.folder.trim().trim_matches('/');
+                            let mut path = String::new();
+                            for part in folder.split('/').map(str::trim).filter(|part| !part.is_empty()) {
+                                if !path.is_empty() {
+                                    path.push('/');
+                                }
+                                path.push_str(part);
+                                folders.insert(path.clone());
+                            }
                         }
+                        let mut rows: Vec<(usize, Option<String>, Option<usize>)> = Vec::new();
+                        fn walk(prefix: &str, depth: usize, folders: &std::collections::BTreeSet<String>, sessions: &[Profile], collapsed: &std::collections::HashSet<String>, rows: &mut Vec<(usize, Option<String>, Option<usize>)>) {
+                            for folder in folders.iter().filter(|folder| folder.rsplit_once('/').map(|(head, _)| head).unwrap_or("") == prefix && !folder.is_empty()) {
+                                rows.push((depth, Some(folder.clone()), None));
+                                if !collapsed.contains(folder) {
+                                    walk(folder, depth + 1, folders, sessions, collapsed, rows);
+                                }
+                            }
+                            for (index, session) in sessions.iter().enumerate() {
+                                let folder: Vec<&str> = session.extra.folder.trim().trim_matches('/').split('/').map(str::trim).filter(|part| !part.is_empty()).collect();
+                                if folder.join("/") == prefix {
+                                    rows.push((depth, None, Some(index)));
+                                }
+                            }
+                        }
+                        walk("", 0, &folders, &self.sessions, &self.collapsed, &mut rows);
                         let selected = self.selected;
-                        let mut row = |ui: &mut egui::Ui, index: usize, session: &Profile| {
-                            let response = ui.selectable_label(selected == Some(index), &session.name).on_hover_text(session.address());
-                            if response.clicked() {
-                                chosen = Some(index);
-                            }
-                            if response.double_clicked() {
-                                chosen = Some(index);
-                                connect = true;
-                            }
-                            response.context_menu(|ui| {
-                                if ui.button("Connect").clicked() {
+                        let mut toggle = None;
+                        for (depth, folder, index) in rows {
+                            ui.horizontal(|ui| {
+                                ui.add_space(depth as f32 * 14.0);
+                                if let Some(folder) = folder {
+                                    let open = !self.collapsed.contains(&folder);
+                                    let name = folder.rsplit('/').next().unwrap_or(&folder).to_string();
+                                    let response = ui.add(egui::Button::new(RichText::new(format!("      {name}")).strong()).frame(false));
+                                    let center = egui::pos2(response.rect.min.x + 8.0, response.rect.center().y);
+                                    let color = ui.visuals().text_color();
+                                    let points = if open {
+                                        vec![center + egui::vec2(-4.0, -2.5), center + egui::vec2(4.0, -2.5), center + egui::vec2(0.0, 3.0)]
+                                    } else {
+                                        vec![center + egui::vec2(-2.5, -4.0), center + egui::vec2(3.0, 0.0), center + egui::vec2(-2.5, 4.0)]
+                                    };
+                                    ui.painter().add(egui::Shape::convex_polygon(points, color, egui::Stroke::NONE));
+                                    if response.clicked() {
+                                        toggle = Some(folder);
+                                    }
+                                    return;
+                                }
+                                let Some(index) = index else {
+                                    return;
+                                };
+                                let session = &self.sessions[index];
+                                let response = ui.selectable_label(selected == Some(index), &session.name).on_hover_text(session.address());
+                                if response.clicked() {
+                                    chosen = Some(index);
+                                }
+                                if response.double_clicked() {
                                     chosen = Some(index);
                                     connect = true;
-                                    ui.close();
                                 }
-                                if ui.button("Duplicate").clicked() {
-                                    duplicate = Some(index);
-                                    ui.close();
-                                }
-                                if ui.button("Delete").clicked() {
-                                    delete = Some(session.name.clone());
-                                    ui.close();
-                                }
-                            });
-                        };
-                        for (folder, indices) in &tree {
-                            if folder.is_empty() {
-                                continue;
-                            }
-                            let depth = folder.matches('/').count();
-                            ui.horizontal(|ui| {
-                                ui.add_space(depth as f32 * 10.0);
-                                ui.vertical(|ui| {
-                                    egui::CollapsingHeader::new(folder.rsplit('/').next().unwrap_or(folder))
-                                        .id_salt(egui::Id::unique(("mimir-site-folder", self.files, folder.as_str())))
-                                        .default_open(true)
-                                        .show(ui, |ui| {
-                                            for &index in indices {
-                                                row(ui, index, &self.sessions[index]);
-                                            }
-                                        });
+                                response.context_menu(|ui| {
+                                    if ui.button("Connect").clicked() {
+                                        chosen = Some(index);
+                                        connect = true;
+                                        ui.close();
+                                    }
+                                    if ui.button("Duplicate").clicked() {
+                                        duplicate = Some(index);
+                                        ui.close();
+                                    }
+                                    if ui.button("Delete").clicked() {
+                                        delete = Some(session.name.clone());
+                                        ui.close();
+                                    }
                                 });
                             });
                         }
-                        if let Some(indices) = tree.get("") {
-                            for &index in indices {
-                                row(ui, index, &self.sessions[index]);
+                        if let Some(folder) = toggle {
+                            if !self.collapsed.remove(&folder) {
+                                self.collapsed.insert(folder);
                             }
                         }
                         if let Some(index) = duplicate {

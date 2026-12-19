@@ -1020,7 +1020,7 @@ impl Running {
                     },
                     Some(("term", page)) => {
                         if let Some(mut terminal) = browser.active_terminal() {
-                            terminal.ssh_page(page);
+                            terminal.test(page);
                         }
                     },
                     Some(("dl", "pauseall")) => crate::downloads::pause_all(true),
@@ -1042,6 +1042,8 @@ impl Running {
                     Some(("ui", "about")) => state.about_open = true,
                     Some(("ui", "compare")) => state.compare_with_first_other(browser),
                     Some(("ui", "newtext")) => browser.open_editor(Editor::empty(browser.next_id())),
+                    Some(("ui", "files")) => browser.open_files(None, None),
+                    Some(("ui", "terminal")) => browser.open_terminal(None, None),
                     Some(("sleep", millis)) => {
                         *test_pause = millis.parse().ok().map(|millis| Instant::now() + Duration::from_millis(millis));
                     },

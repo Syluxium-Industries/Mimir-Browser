@@ -370,10 +370,26 @@ impl Files {
     pub fn test(&mut self, command: &str) {
         let (name, argument) = command.split_once('=').unwrap_or((command, ""));
         match name {
+            "session" => {
+                if let Some(profile) = remote::load_sessions().into_iter().find(|profile| profile.name == argument) {
+                    self.form.profile = profile;
+                    self.connect();
+                }
+            },
             "compare" => self.compare = true,
             "keys" => self.form.open_keys(),
             "sync" => self.synced = true,
             "queue" => self.queue_open = true,
+            "pause" | "resume" => {
+                let id = self.queue.lock().items.iter().find(|item| item.name() == argument).map(|item| item.id);
+                if let Some(id) = id {
+                    if name == "pause" {
+                        self.queue.pause(id);
+                    } else {
+                        self.queue.resume(id);
+                    }
+                }
+            },
             "pauseall" => self.queue.pause_all(true),
             "resumeall" => self.queue.pause_all(false),
             "filter" => {
@@ -415,6 +431,19 @@ impl Files {
             "chmod" => {
                 let items: Vec<Entry> = self.remote.entries.iter().filter(|entry| entry.name == argument).cloned().collect();
                 self.handle(Side::Remote, PaneEvent::Permissions(items));
+            },
+            "edit" => {
+                if let Some(entry) = self.remote.entries.iter().find(|entry| entry.name == argument).cloned() {
+                    self.handle(Side::Remote, PaneEvent::Edit(entry));
+                }
+            },
+            "chmodset" => {
+                if let Some((name, mode)) = argument.split_once(':') {
+                    if let Ok(mode) = u32::from_str_radix(mode, 8) {
+                        let paths = vec![self.remote.child(name)];
+                        self.job(Job::Chmod { paths, mode, recursive: false });
+                    }
+                }
             },
             "export" => {
                 let site = self.profile.as_ref().map(|profile| profile.address()).unwrap_or_default();
@@ -1031,7 +1060,13 @@ impl Files {
                         };
                         ui.label(direction);
                         let path = if item.upload { item.remote.clone() } else { item.local.display().to_string() };
-                        let name = ui.add(egui::Label::new(item.name()).truncate()).on_hover_text(format!("{}\n{}", item.local.display(), item.remote));
+                        let name = ui
+                            .allocate_ui_with_layout(Vec2::new(220.0, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.set_width(220.0);
+                                ui.add(egui::Label::new(item.name()).truncate())
+                            })
+                            .inner
+                            .on_hover_text(format!("{}\n{}", item.local.display(), item.remote));
                         name.context_menu(|ui| {
                             if ui.button("Move to Top").clicked() {
                                 commands.push((item.id, "top", 0));

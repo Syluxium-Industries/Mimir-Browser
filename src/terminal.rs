@@ -107,8 +107,29 @@ impl Terminal {
         self.open_files.take()
     }
 
-    pub fn ssh_page(&mut self, name: &str) {
-        self.ssh_panel.show_page(name);
+    pub fn test(&mut self, command: &str) {
+        match command.split_once('=') {
+            Some(("session", name)) => {
+                if let Some(profile) = crate::remote::load_sessions().into_iter().find(|profile| profile.name == name) {
+                    self.form.profile = profile;
+                    self.connect();
+                }
+            },
+            Some(("send", text)) => {
+                if let Some(link) = self.link.as_ref() {
+                    link.send(text.replace("\\n", "\r").into_bytes());
+                }
+            },
+            _ if command == "openfiles" => {
+                if let Some(profile) = self.profile.as_ref() {
+                    let mut files = profile.clone();
+                    files.protocol = Protocol::Sftp;
+                    files.path.clear();
+                    self.open_files = Some(files);
+                }
+            },
+            _ => self.ssh_panel.show_page(command),
+        }
     }
 
     pub fn zoom(&mut self, step: i32) {
