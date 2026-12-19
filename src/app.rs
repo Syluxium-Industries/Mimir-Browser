@@ -1009,6 +1009,11 @@ impl Running {
                             }
                         }
                     },
+                    Some(("towindow", index)) => {
+                        if let Ok(index) = index.parse::<usize>() {
+                            actions.push(Action::TabToWindow(index));
+                        }
+                    },
                     Some(("dock", side)) => {
                         let side = match side {
                             "right" => browser::Side::Right,
@@ -1357,6 +1362,21 @@ impl Running {
                 },
                 Action::DockNav(side, step) => browser.dock_navigate(side, step),
                 Action::MoveTab(from, to) => browser.move_tab(from, to),
+                Action::TabToWindow(index) => {
+                    let dirty = browser.editor_at(index).is_some_and(|editor| editor.dirty);
+                    let target = browser
+                        .url_at(index)
+                        .map(|url| url.to_string())
+                        .or_else(|| browser.editor_at(index).and_then(|editor| editor.path.as_ref().map(|path| path.display().to_string())));
+                    match target {
+                        Some(_) if dirty => state.notice = Some("Save the file first, then move it to a new window.".into()),
+                        Some(target) => match crate::instance::spawn_with(crate::instance::private(), Some(target)) {
+                            Ok(()) => browser.close_tab(index),
+                            Err(error) => state.notice = Some(format!("Could not open a new window: {error}")),
+                        },
+                        None => {},
+                    }
+                },
                 Action::CheckUpdates => {
                     let wake = egui.egui_ctx.clone();
                     crate::update::check(true, Arc::new(move || wake.request_repaint()));

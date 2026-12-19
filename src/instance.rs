@@ -112,9 +112,16 @@ fn alive(pid: u32) -> bool {
 }
 
 pub fn spawn(private: bool) -> Result<(), String> {
+    spawn_with(private, None)
+}
+
+pub fn spawn_with(private: bool, start: Option<String>) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut command = std::process::Command::new(exe);
     command.arg(if private { "--private" } else { "--new-window" });
+    if let Some(start) = start {
+        command.arg(start);
+    }
     for name in ["MIMIR_TEST", "MIMIR_QUIT_AFTER", "MIMIR_SNAPSHOT", "MIMIR_SNAPSHOT_AFTER"] {
         command.env_remove(name);
     }

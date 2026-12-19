@@ -26,6 +26,7 @@ pub enum Action {
     SaveDock(browser::Side),
     DockNav(browser::Side, i8),
     MoveTab(usize, usize),
+    TabToWindow(usize),
     CheckUpdates,
     SaveAndClose(usize),
     OpenInBrowser,
@@ -2742,6 +2743,11 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                                     }
                                 } else if browser.editor_at(index).is_some() && ui.button("Save").clicked() {
                                     actions.push(Action::Save(index));
+                                    ui.close();
+                                }
+                                let movable = browser.url_at(index).is_some() || browser.editor_at(index).is_some_and(|editor| editor.path.is_some());
+                                if ui.add_enabled(movable, Button::new("Move to New Window")).on_disabled_hover_text("Only web pages and saved files can move to another window").clicked() {
+                                    actions.push(Action::TabToWindow(index));
                                     ui.close();
                                 }
                                 if browser.dockable(index) {
