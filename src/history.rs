@@ -368,7 +368,7 @@ pub fn suggest(query: &str, bookmarks: &[(String, Url)], limit: usize) -> Vec<Su
 }
 
 fn local_offset(time: u64) -> i64 {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let stamp = time as libc::time_t;
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
