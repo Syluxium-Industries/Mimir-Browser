@@ -56,6 +56,9 @@ pub enum Action {
     ViewSource,
     GoWith(String, &'static str),
     GoNewTab(String),
+    NewTerminal,
+    NewShell,
+    NewFileTransfer,
     OpenInternal(browser::Internal),
     NewWindow(bool),
     SavePage,
@@ -1744,9 +1747,15 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         .unwrap_or((false, false));
     let can_back = page.can_back;
     let can_forward = page.can_forward;
+    if let Some(mut terminal) = browser.active_terminal() {
+        terminal.claim_keys(ctx);
+    }
 
     if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::T) {
         actions.push(Action::ReopenClosed);
+    }
+    if shortcut(ctx, Modifiers::COMMAND | Modifiers::ALT, Key::T) {
+        actions.push(Action::NewTerminal);
     }
     if shortcut(ctx, Modifiers::COMMAND, Key::T) {
         actions.push(Action::NewTab);
@@ -1762,6 +1771,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     }
     if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::O) {
         actions.push(Action::OpenInternal(browser::Internal::Bookmarks));
+    }
+    if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::X) {
+        actions.push(Action::NewFileTransfer);
     }
     if shortcut(ctx, Modifiers::COMMAND, Key::O) {
         actions.push(Action::OpenFile);
@@ -1941,6 +1953,12 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 if item(ui, "New Private Window", "Ctrl+Shift+P") {
                     actions.push(Action::NewWindow(true));
                 }
+                if item(ui, "New Terminal...", "Ctrl+Alt+T") {
+                    actions.push(Action::NewTerminal);
+                }
+                if item(ui, "New File Transfer...", "Ctrl+Shift+X") {
+                    actions.push(Action::NewFileTransfer);
+                }
                 ui.separator();
                 if item(ui, "Open File...", "Ctrl+O") {
                     actions.push(Action::OpenFile);
@@ -2002,6 +2020,13 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                                     Key::Y => editor.command("redo"),
                                     _ => editor.command("select_all"),
                                 }
+                            }
+                        } else if let Some(mut terminal) = browser.active_terminal() {
+                            match key {
+                                Key::X | Key::C => terminal.edit(ctx, "copy"),
+                                Key::V => terminal.edit(ctx, "paste"),
+                                Key::A => terminal.edit(ctx, "select_all"),
+                                _ => {},
                             }
                         } else {
                             actions.push(Action::PageShortcut(letter));
@@ -2332,6 +2357,16 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 if item(ui, "Downloads", "Ctrl+J") {
                     actions.push(Action::OpenDownloads);
                 }
+                if item(ui, "Terminal...", "Ctrl+Alt+T") {
+                    actions.push(Action::NewTerminal);
+                }
+                if item(ui, "Local Shell", "") {
+                    actions.push(Action::NewShell);
+                }
+                if item(ui, "File Transfer...", "Ctrl+Shift+X") {
+                    actions.push(Action::NewFileTransfer);
+                }
+                ui.separator();
                 ui.add_enabled_ui(page.web, |ui| {
                     ui.menu_button("Site Engine", |ui| {
                         let reason = browser.engine_reason();
@@ -2627,6 +2662,8 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             editor.path.as_ref().map(|path| path.display().to_string()).unwrap_or_default()
         } else if let Some(internal) = browser.internal_active() {
             internal.address().to_string()
+        } else if let Some(address) = browser.tool_address() {
+            address
         } else {
             String::new()
         };
@@ -2863,6 +2900,18 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             }
             if state.settings.autosave > 0 && browser.dirty_editors() > 0 {
                 ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            }
+        });
+    } else if browser.active_terminal().is_some() {
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.global_style()).inner_margin(0)).show(root, |ui| {
+            if let Some(mut terminal) = browser.active_terminal() {
+                terminal.show(ui, dark);
+            }
+        });
+    } else if browser.active_files().is_some() {
+        egui::CentralPanel::default().show(root, |ui| {
+            if let Some(mut files) = browser.active_files() {
+                files.show(ui);
             }
         });
     } else if browser.downloads_active() {

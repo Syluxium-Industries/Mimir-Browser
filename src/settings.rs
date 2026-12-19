@@ -102,7 +102,7 @@ impl Default for Settings {
     }
 }
 
-fn config_dir() -> Option<PathBuf> {
+pub fn config_dir() -> Option<PathBuf> {
     if cfg!(windows) {
         return std::env::var_os("APPDATA").map(|base| PathBuf::from(base).join("Mimir"));
     }
@@ -112,7 +112,7 @@ fn config_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/mimir"))
 }
 
-fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
+pub fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     }

@@ -21,6 +21,9 @@ use winit::window::{CursorIcon, Window};
 use crate::chromium::{self, Page};
 use crate::editor::Editor;
 use crate::engine::{self, SiteEngines};
+use crate::files::Files;
+use crate::remote::Profile;
+use crate::terminal::Terminal;
 
 pub enum Content {
     Web(WebView),
@@ -28,6 +31,8 @@ pub enum Content {
     Downloads,
     Editor(Box<Editor>),
     Settings,
+    Terminal(Box<Terminal>),
+    Files(Box<Files>),
     Internal(Internal),
 }
 
@@ -1150,6 +1155,92 @@ impl Browser {
         );
     }
 
+    fn add_tool(&self, content: Content) {
+        let blank = match self.tabs.borrow().get(self.active.get()).map(|tab| &tab.content) {
+            Some(Content::Web(webview)) => webview.url().is_none_or(|url| url.as_str() == "about:blank") && !webview.can_go_back(),
+            _ => false,
+        };
+        if blank {
+            self.replace_active(content);
+        } else {
+            self.add(content);
+        }
+    }
+
+    pub fn open_terminal(&self, profile: Option<Profile>, password: Option<String>) {
+        let terminal = Terminal::new(self.next_id(), profile, password);
+        self.add_tool(Content::Terminal(Box::new(terminal)));
+    }
+
+    pub fn open_local_terminal(&self) {
+        let terminal = Terminal::local(self.next_id());
+        self.add_tool(Content::Terminal(Box::new(terminal)));
+    }
+
+    pub fn open_files(&self, profile: Option<Profile>, password: Option<String>) {
+        let files = Files::new(self.next_id(), profile, password);
+        self.add_tool(Content::Files(Box::new(files)));
+    }
+
+    pub fn active_terminal(&self) -> Option<RefMut<'_, Terminal>> {
+        let index = self.active.get();
+        RefMut::filter_map(self.tabs.borrow_mut(), |tabs| match tabs.get_mut(index).map(|tab| &mut tab.content) {
+            Some(Content::Terminal(terminal)) => Some(terminal.as_mut()),
+            _ => None,
+        })
+        .ok()
+    }
+
+    pub fn active_files(&self) -> Option<RefMut<'_, Files>> {
+        let index = self.active.get();
+        RefMut::filter_map(self.tabs.borrow_mut(), |tabs| match tabs.get_mut(index).map(|tab| &mut tab.content) {
+            Some(Content::Files(files)) => Some(files.as_mut()),
+            _ => None,
+        })
+        .ok()
+    }
+
+    pub fn tool_address(&self) -> Option<String> {
+        match self.tabs.borrow().get(self.active.get()).map(|tab| &tab.content) {
+            Some(Content::Terminal(terminal)) => Some(terminal.address()),
+            Some(Content::Files(files)) => Some(files.address()),
+            _ => None,
+        }
+    }
+
+    pub fn zoom_tool(&self, step: i32) -> bool {
+        match self.active_terminal() {
+            Some(mut terminal) => {
+                terminal.zoom(step);
+                true
+            },
+            None => false,
+        }
+    }
+
+    pub fn poll_tools(&self, ctx: &egui::Context) {
+        let mut opens = Vec::new();
+        for tab in self.tabs.borrow_mut().iter_mut() {
+            match &mut tab.content {
+                Content::Terminal(terminal) => {
+                    terminal.poll(ctx);
+                },
+                Content::Files(files) => {
+                    files.poll();
+                    opens.extend(files.take_opens());
+                },
+                _ => {},
+            }
+        }
+        for path in opens {
+            if !self.activate_path(&path) {
+                if let Err(error) = self.open_path(&path) {
+                    self.notices.borrow_mut().push(error);
+                }
+            }
+        }
+    }
+
     pub fn open_editor(&self, editor: Editor) {
         self.add(Content::Editor(Box::new(editor)));
     }
@@ -1365,6 +1456,8 @@ impl Browser {
                 Content::Settings => TabInfo { label: "Settings".into(), loading: false, chromium: false },
                 Content::Internal(page) => TabInfo { label: page.label().into(), loading: false, chromium: false },
                 Content::Downloads => TabInfo { label: "Downloads".into(), loading: false, chromium: false },
+                Content::Terminal(terminal) => TabInfo { label: terminal.label(), loading: false, chromium: false },
+                Content::Files(files) => TabInfo { label: files.label(), loading: false, chromium: false },
             })
             .collect()
     }
