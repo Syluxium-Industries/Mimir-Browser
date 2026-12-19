@@ -1571,6 +1571,35 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         }
                         ui.label(RichText::new("Ctrl+click adds a cursor. Alt+drag selects a column. Esc goes back to one cursor.").small().weak());
                     });
+                    ui.menu_button("Text Tools", |ui| {
+                        ui.label(RichText::new("Works on the selection, or the whole file").small().weak());
+                        let tools: [(&str, &str); 14] = [
+                            ("Format JSON", "tool:json_format"),
+                            ("Minify JSON", "tool:json_minify"),
+                            ("Check JSON", "tool:json_check"),
+                            ("Format XML or HTML", "tool:markup_format"),
+                            ("Base64 Encode", "tool:base64_encode"),
+                            ("Base64 Decode", "tool:base64_decode"),
+                            ("URL Encode", "tool:url_encode"),
+                            ("URL Decode", "tool:url_decode"),
+                            ("Escape HTML", "tool:html_escape"),
+                            ("Unescape HTML", "tool:html_unescape"),
+                            ("Hashes (MD5, SHA)...", "tool:hashes"),
+                            ("Word and Character Count", "tool:statistics"),
+                            ("Insert Date and Time", "tool:date"),
+                            ("Go to Matching Bracket", "bracket"),
+                        ];
+                        for (index, (label, command)) in tools.into_iter().enumerate() {
+                            if matches!(index, 4 | 10) {
+                                ui.separator();
+                            }
+                            if item(ui, label, if command == "bracket" { "Ctrl+B" } else { "" }) {
+                                if let Some(mut editor) = browser.active_editor() {
+                                    editor.command(command);
+                                }
+                            }
+                        }
+                    });
                     ui.menu_button("Macro", |ui| {
                         let recording = browser.active_editor().is_some_and(|editor| editor.view.recording.is_some());
                         let has_macro = browser.active_editor().is_some_and(|editor| !editor.view.last_macro.is_empty());

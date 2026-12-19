@@ -15,6 +15,7 @@ mod keys;
 mod languages;
 mod search;
 mod settings;
+mod texttools;
 mod theme;
 mod ui;
 mod workspace;

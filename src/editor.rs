@@ -43,6 +43,7 @@ pub struct Editor {
     disk_checked: Option<Instant>,
     pub changed_on_disk: bool,
     tab: usize,
+    hashes: Option<(String, Vec<(&'static str, String)>)>,
 }
 
 pub const ENCODINGS: [(&str, &str); 16] = [
@@ -169,6 +170,7 @@ impl Editor {
             disk_checked: None,
             changed_on_disk: false,
             tab: 4,
+            hashes: None,
         }
     }
 
@@ -318,6 +320,62 @@ impl Editor {
             self.saved_version = 0;
             self.message = Some(format!("Saves as {shown} from now on"));
         }
+    }
+
+    fn text_tool(&mut self, name: &str) {
+        let selected = self.view.has_selection();
+        let target = if selected { self.view.selected_text() } else { self.view.text() };
+        let unit = if self.view.indent_unit(&Prefs { tab_width: self.tab, spaces: None, autocomplete: false, guides: false, dark: false, auto_close: false, minimap: false }) == "\t" { "\t".to_string() } else { " ".repeat(self.tab.clamp(2, 4)) };
+        let result: Result<String, String> = match name {
+            "json_format" => crate::texttools::json(&target, Some(&unit)),
+            "json_minify" => crate::texttools::json(&target, None),
+            "json_check" => {
+                self.message = Some(match crate::texttools::check_json(&target) {
+                    Ok(()) => "Valid JSON".into(),
+                    Err(error) => error,
+                });
+                return;
+            },
+            "markup_format" => crate::texttools::markup(&target, &unit),
+            "base64_encode" => Ok(crate::texttools::base64_encode(&target)),
+            "base64_decode" => crate::texttools::base64_decode(&target),
+            "url_encode" => Ok(crate::texttools::url_encode(&target)),
+            "url_decode" => Ok(crate::texttools::url_decode(&target)),
+            "html_escape" => Ok(crate::texttools::html_escape(&target)),
+            "html_unescape" => Ok(crate::texttools::html_unescape(&target)),
+            "hashes" => {
+                let what = if selected { "the selection".to_string() } else { self.title().trim_start_matches("● ").to_string() };
+                self.hashes = Some((what, crate::texttools::hashes(target.as_bytes())));
+                return;
+            },
+            "statistics" => {
+                self.message = Some(format!("{}: {}", if selected { "Selection" } else { "File" }, crate::texttools::statistics(&target)));
+                return;
+            },
+            "date" => {
+                self.view.insert(&crate::texttools::now_text());
+                self.view.focus = true;
+                return;
+            },
+            _ => return,
+        };
+        match result {
+            Ok(text) => {
+                if text == target {
+                    self.message = Some("Nothing to change".into());
+                    return;
+                }
+                if selected {
+                    let (start, end) = self.view.selection();
+                    self.view.replace_range(start, end, &text);
+                } else {
+                    self.view.replace_all_text(&text);
+                }
+                self.message = Some("Done. Ctrl+Z undoes it.".into());
+            },
+            Err(error) => self.message = Some(error),
+        }
+        self.view.focus = true;
     }
 
     pub fn is_label_only(&self) -> bool {
@@ -564,6 +622,7 @@ impl Editor {
                     self.message = Some(error);
                 }
             },
+            tool if tool.starts_with("tool:") => self.text_tool(&tool[5..]),
             "bracket" => {
                 if !self.view.go_to_bracket() {
                     self.message = Some("The cursor is not next to a bracket".into());
@@ -928,6 +987,24 @@ impl Editor {
             }
         }
 
+        if let Some((what, list)) = self.hashes.clone() {
+            let mut open = true;
+            egui::Window::new(format!("Hashes of {what}")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 120.0)).show(ui.ctx(), |ui| {
+                egui::Grid::new(("mimir-hashes", self.id)).num_columns(3).spacing([12.0, 6.0]).show(ui, |ui| {
+                    for (name, value) in &list {
+                        ui.label(RichText::new(*name).strong());
+                        ui.label(RichText::new(value).monospace().size(12.0));
+                        if ui.small_button("Copy").clicked() {
+                            ui.ctx().copy_text(value.clone());
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+            if !open {
+                self.hashes = None;
+            }
+        }
         self.view.wrap = self.wrap;
         let version = self.view.version;
         let response = self.view.show(ui, prefs);
