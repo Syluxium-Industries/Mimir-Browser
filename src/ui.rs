@@ -1822,11 +1822,20 @@ fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<Str
         });
         ui.horizontal(|ui| {
             ui.label("Interface size");
-            let mut percent = (settings.scale * 100.0).round();
-            if ui.add(egui::Slider::new(&mut percent, 75.0..=200.0).step_by(5.0).suffix("%")).changed() {
+            let current = (settings.scale * 100.0).round();
+            let pending_id = egui::Id::unique("mimir-scale-pending");
+            let mut percent = ui.data_mut(|data| data.get_temp::<f32>(pending_id)).unwrap_or(current);
+            ui.add(egui::Slider::new(&mut percent, 75.0..=200.0).step_by(5.0).suffix("%"));
+            if ui.add_enabled((percent - current).abs() > 0.5, Button::new("Apply")).clicked() {
                 settings.scale = percent / 100.0;
                 changed = true;
             }
+            if ui.add_enabled((current - 100.0).abs() > 0.5 || (percent - 100.0).abs() > 0.5, Button::new("Reset")).clicked() {
+                percent = 100.0;
+                settings.scale = 1.0;
+                changed = true;
+            }
+            ui.data_mut(|data| data.insert_temp(pending_id, percent));
         });
         ui.label(RichText::new("Interface size changes the menus, tabs and toolbars, not the web pages.").small());
 
