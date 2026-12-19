@@ -1125,6 +1125,13 @@ impl Running {
                 Action::Reload => browser.reload_active(),
                 Action::Stop => browser.stop_active(),
                 Action::OpenDownloads => browser.open_downloads(),
+                Action::SaveAll => {
+                    for index in 0..browser.count() {
+                        if browser.editor_at(index).is_some_and(|editor| editor.dirty) {
+                            save(browser, state, index, false);
+                        }
+                    }
+                },
                 Action::OpenPath(path) => {
                     if !browser.activate_path(&path) {
                         if let Err(error) = browser.open_path(&path) {

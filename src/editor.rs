@@ -628,6 +628,8 @@ impl Editor {
                     self.message = Some("The cursor is not next to a bracket".into());
                 }
             },
+            "indent" => self.view.indent_selection(false, self.tab),
+            "outdent" => self.view.indent_selection(true, self.tab),
             "mark" => self.view.toggle_mark(),
             "next_mark" => {
                 if !self.view.next_mark(true) {

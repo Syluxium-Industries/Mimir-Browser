@@ -357,6 +357,12 @@ impl CodeView {
         }
     }
 
+    pub fn indent_selection(&mut self, outdent: bool, tab: usize) {
+        let prefs = Prefs { tab_width: tab, spaces: None, autocomplete: false, guides: false, dark: false, auto_close: false, minimap: false };
+        self.indent_lines(outdent, &prefs);
+        self.focus = true;
+    }
+
     pub fn undo_clear(&mut self) {
         self.undo.clear();
         self.redo.clear();

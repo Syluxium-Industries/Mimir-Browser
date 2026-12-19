@@ -18,6 +18,7 @@ pub enum Action {
     CloseTab(usize),
     Save(usize),
     SaveAs(usize),
+    SaveAll,
     SaveAndClose(usize),
     OpenInBrowser,
     Activate(usize),
@@ -639,6 +640,390 @@ fn draw_page_menu(ctx: &Context, browser: &Browser, top: f32, state: &UiState, a
     }
     if let Some(command) = command {
         actions.push(Action::Page(command));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CodeIcon {
+    New,
+    OpenFile,
+    OpenFolder,
+    Save,
+    SaveAll,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    Find,
+    Replace,
+    FindFiles,
+    Comment,
+    Indent,
+    Outdent,
+    FoldAll,
+    UnfoldAll,
+    Bookmark,
+    Wrap,
+    Whitespace,
+    Guides,
+    Map,
+    Sidebar,
+    Record(bool),
+    Play,
+    Compare,
+}
+
+fn code_icon(ui: &mut egui::Ui, icon: CodeIcon, enabled: bool, active: bool, hint: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 24.0), egui::Sense::click());
+    let response = response.on_hover_text(hint);
+    let visuals = ui.visuals().clone();
+    if active {
+        ui.painter().rect_filled(rect.shrink(1.0), 4.0, visuals.selection.bg_fill.gamma_multiply(0.35));
+    } else if enabled && (response.hovered() || response.is_pointer_button_down_on()) {
+        ui.painter().rect_filled(rect.shrink(1.0), 4.0, visuals.widgets.hovered.weak_bg_fill);
+    }
+    let color = if enabled { visuals.text_color() } else { visuals.weak_text_color().gamma_multiply(0.6) };
+    let accent = if enabled { visuals.selection.bg_fill } else { color };
+    let stroke = egui::Stroke::new(1.4, color);
+    let thin = egui::Stroke::new(1.1, color);
+    let c = rect.center();
+    let p = ui.painter();
+    let v = |x: f32, y: f32| c + egui::vec2(x, y);
+    let line = |a: egui::Pos2, b: egui::Pos2, s: egui::Stroke| p.line_segment([a, b], s);
+    let page = |dx: f32, dy: f32| {
+        let points = vec![v(-5.0 + dx, -7.0 + dy), v(2.0 + dx, -7.0 + dy), v(5.0 + dx, -4.0 + dy), v(5.0 + dx, 7.0 + dy), v(-5.0 + dx, 7.0 + dy)];
+        p.add(egui::Shape::closed_line(points, stroke));
+        line(v(2.0 + dx, -7.0 + dy), v(2.0 + dx, -4.0 + dy), thin);
+        line(v(2.0 + dx, -4.0 + dy), v(5.0 + dx, -4.0 + dy), thin);
+    };
+    let folder = |dx: f32, dy: f32| {
+        let points = vec![v(-7.0 + dx, -5.0 + dy), v(-2.0 + dx, -5.0 + dy), v(0.0 + dx, -3.0 + dy), v(7.0 + dx, -3.0 + dy), v(7.0 + dx, 6.0 + dy), v(-7.0 + dx, 6.0 + dy)];
+        p.add(egui::Shape::closed_line(points, stroke));
+    };
+    let floppy = |dx: f32, dy: f32| {
+        let points = vec![v(-6.0 + dx, -6.0 + dy), v(4.0 + dx, -6.0 + dy), v(6.0 + dx, -4.0 + dy), v(6.0 + dx, 6.0 + dy), v(-6.0 + dx, 6.0 + dy)];
+        p.add(egui::Shape::closed_line(points, stroke));
+        p.rect_stroke(egui::Rect::from_min_max(v(-3.0 + dx, -6.0 + dy), v(3.0 + dx, -2.0 + dy)), 0.0, thin, egui::StrokeKind::Middle);
+        p.rect_stroke(egui::Rect::from_min_max(v(-4.0 + dx, 1.0 + dy), v(4.0 + dx, 6.0 + dy)), 0.0, thin, egui::StrokeKind::Middle);
+    };
+    let magnifier = |dx: f32, dy: f32, r: f32| {
+        p.circle_stroke(v(-1.5 + dx, -1.5 + dy), r, stroke);
+        line(v(-1.5 + dx + r * 0.7, -1.5 + dy + r * 0.7), v(dx + r + 2.5, dy + r + 2.5), egui::Stroke::new(2.0, color));
+    };
+    let arc = |flip: f32| {
+        let points: Vec<egui::Pos2> = (0..=16).map(|i| {
+            let angle = std::f32::consts::PI * (1.1 - i as f32 / 16.0 * 1.2);
+            v(flip * angle.cos() * 5.0, 2.0 - angle.sin() * 5.0)
+        }).collect();
+        let tip = points[0];
+        p.add(egui::Shape::line(points, stroke));
+        line(tip, tip + egui::vec2(flip * -0.5, -4.0), stroke);
+        line(tip, tip + egui::vec2(flip * 4.0, -0.5), stroke);
+    };
+    let text_lines = |x0: f32, widths: &[f32]| {
+        for (i, w) in widths.iter().enumerate() {
+            let y = -5.0 + i as f32 * 3.4;
+            line(v(x0, y), v(x0 + w, y), thin);
+        }
+    };
+    match icon {
+        CodeIcon::New => {
+            page(-1.0, 0.0);
+            line(v(4.0, 4.0), v(9.0, 4.0), egui::Stroke::new(1.6, accent));
+            line(v(6.5, 1.5), v(6.5, 6.5), egui::Stroke::new(1.6, accent));
+        },
+        CodeIcon::OpenFile => {
+            page(-2.0, 0.0);
+            line(v(1.0, 2.0), v(8.0, 2.0), egui::Stroke::new(1.6, accent));
+            line(v(5.0, -1.0), v(8.0, 2.0), egui::Stroke::new(1.6, accent));
+            line(v(5.0, 5.0), v(8.0, 2.0), egui::Stroke::new(1.6, accent));
+        },
+        CodeIcon::OpenFolder => folder(0.0, 0.0),
+        CodeIcon::Save => floppy(0.0, 0.0),
+        CodeIcon::SaveAll => {
+            floppy(2.0, 2.0);
+            line(v(-8.0, -4.0), v(-8.0, -8.0), thin);
+            line(v(-8.0, -8.0), v(2.0, -8.0), thin);
+        },
+        CodeIcon::Undo => arc(1.0),
+        CodeIcon::Redo => arc(-1.0),
+        CodeIcon::Cut => {
+            p.circle_stroke(v(-4.0, 5.0), 2.3, stroke);
+            p.circle_stroke(v(4.0, 5.0), 2.3, stroke);
+            line(v(-2.6, 3.4), v(4.0, -7.0), stroke);
+            line(v(2.6, 3.4), v(-4.0, -7.0), stroke);
+        },
+        CodeIcon::Copy => {
+            p.rect_stroke(egui::Rect::from_min_max(v(-6.0, -6.0), v(2.0, 3.0)), 1.5, stroke, egui::StrokeKind::Middle);
+            p.rect_stroke(egui::Rect::from_min_max(v(-2.0, -2.0), v(6.0, 7.0)), 1.5, stroke, egui::StrokeKind::Middle);
+        },
+        CodeIcon::Paste => {
+            p.rect_stroke(egui::Rect::from_min_max(v(-6.0, -5.0), v(6.0, 7.0)), 1.5, stroke, egui::StrokeKind::Middle);
+            p.rect_filled(egui::Rect::from_min_max(v(-3.0, -7.5), v(3.0, -4.0)), 1.0, color);
+            text_lines(-3.0, &[6.0, 4.0]);
+        },
+        CodeIcon::Find => magnifier(0.0, 0.0, 4.5),
+        CodeIcon::Replace => {
+            magnifier(-2.0, -2.0, 3.5);
+            line(v(1.0, 7.0), v(8.0, 7.0), egui::Stroke::new(1.5, accent));
+            line(v(5.5, 4.5), v(8.0, 7.0), egui::Stroke::new(1.5, accent));
+        },
+        CodeIcon::FindFiles => {
+            folder(-1.0, 1.0);
+            p.circle_filled(v(3.5, -0.5), 3.4, visuals.panel_fill);
+            p.circle_stroke(v(3.5, -0.5), 2.8, egui::Stroke::new(1.3, accent));
+            line(v(5.5, 1.5), v(8.5, 4.5), egui::Stroke::new(1.8, accent));
+        },
+        CodeIcon::Comment => {
+            p.text(c, egui::Align2::CENTER_CENTER, "//", egui::FontId::monospace(13.0), color);
+        },
+        CodeIcon::Indent | CodeIcon::Outdent => {
+            text_lines(-1.0, &[8.0, 6.0, 8.0, 6.0]);
+            let (from, to) = if matches!(icon, CodeIcon::Indent) { (-8.0, -3.0) } else { (-3.0, -8.0) };
+            let s = egui::Stroke::new(1.5, accent);
+            line(v(from, 0.0), v(to, 0.0), s);
+            line(v(to, 0.0), v(to + (from - to) * 0.5, -2.5), s);
+            line(v(to, 0.0), v(to + (from - to) * 0.5, 2.5), s);
+        },
+        CodeIcon::FoldAll | CodeIcon::UnfoldAll => {
+            for dy in [-4.0, 4.0] {
+                let r = egui::Rect::from_center_size(v(-3.0, dy), egui::vec2(7.0, 7.0));
+                p.rect_stroke(r, 1.0, thin, egui::StrokeKind::Middle);
+                line(r.center() - egui::vec2(2.0, 0.0), r.center() + egui::vec2(2.0, 0.0), thin);
+                if matches!(icon, CodeIcon::UnfoldAll) {
+                    line(r.center() - egui::vec2(0.0, 2.0), r.center() + egui::vec2(0.0, 2.0), thin);
+                }
+                line(v(2.0, dy), v(8.0, dy), thin);
+            }
+        },
+        CodeIcon::Bookmark => {
+            text_lines(-2.0, &[9.0, 7.0, 9.0, 7.0]);
+            p.circle_filled(v(-6.0, -1.6), 2.8, accent);
+        },
+        CodeIcon::Wrap => {
+            line(v(-7.0, -5.0), v(7.0, -5.0), thin);
+            let points = vec![v(-7.0, 0.0), v(5.0, 0.0), v(7.0, 2.0), v(5.0, 4.0), v(-1.0, 4.0)];
+            p.add(egui::Shape::line(points, thin));
+            line(v(-1.0, 4.0), v(1.5, 1.5), thin);
+            line(v(-1.0, 4.0), v(1.5, 6.5), thin);
+        },
+        CodeIcon::Whitespace => {
+            for x in [-6.0, -2.5, 1.0] {
+                p.circle_filled(v(x, -3.0), 1.2, color);
+            }
+            line(v(-6.0, 4.0), v(6.0, 4.0), thin);
+            line(v(6.0, 4.0), v(3.5, 1.5), thin);
+            line(v(6.0, 4.0), v(3.5, 6.5), thin);
+        },
+        CodeIcon::Guides => {
+            for x in [-5.0, -1.0, 3.0] {
+                let mut y = -7.0;
+                while y < 7.0 {
+                    line(v(x, y), v(x, y + 1.6), thin);
+                    y += 3.2;
+                }
+            }
+            line(v(5.0, -2.0), v(8.0, -2.0), thin);
+        },
+        CodeIcon::Map => {
+            p.rect_stroke(egui::Rect::from_min_max(v(-7.0, -7.0), v(7.0, 7.0)), 1.5, thin, egui::StrokeKind::Middle);
+            p.rect_filled(egui::Rect::from_min_max(v(2.0, -6.0), v(6.0, 6.0)), 0.0, color.gamma_multiply(0.35));
+            text_lines(-5.0, &[5.0, 3.0, 5.0, 4.0]);
+        },
+        CodeIcon::Sidebar => {
+            p.rect_stroke(egui::Rect::from_min_max(v(-7.0, -6.0), v(7.0, 6.0)), 1.5, thin, egui::StrokeKind::Middle);
+            p.rect_filled(egui::Rect::from_min_max(v(-7.0, -6.0), v(-2.0, 6.0)), 1.0, color.gamma_multiply(0.45));
+        },
+        CodeIcon::Record(recording) => {
+            if recording {
+                p.rect_filled(egui::Rect::from_center_size(c, egui::vec2(9.0, 9.0)), 1.5, egui::Color32::from_rgb(0xDC, 0x26, 0x26));
+            } else {
+                p.circle_filled(c, 5.0, if enabled { egui::Color32::from_rgb(0xDC, 0x26, 0x26) } else { color });
+            }
+        },
+        CodeIcon::Play => {
+            p.add(egui::Shape::convex_polygon(vec![v(-4.0, -6.0), v(6.0, 0.0), v(-4.0, 6.0)], color, egui::Stroke::NONE));
+        },
+        CodeIcon::Compare => {
+            p.rect_stroke(egui::Rect::from_min_max(v(-8.0, -6.0), v(-1.0, 6.0)), 1.0, thin, egui::StrokeKind::Middle);
+            p.rect_stroke(egui::Rect::from_min_max(v(1.0, -6.0), v(8.0, 6.0)), 1.0, thin, egui::StrokeKind::Middle);
+            p.rect_filled(egui::Rect::from_min_max(v(-7.0, -1.5), v(-2.0, 1.0)), 0.0, egui::Color32::from_rgb(0xE0, 0x9A, 0x20));
+            p.rect_filled(egui::Rect::from_min_max(v(2.0, -1.5), v(7.0, 1.0)), 0.0, egui::Color32::from_rgb(0xE0, 0x9A, 0x20));
+        },
+    }
+    enabled && response.clicked()
+}
+
+fn code_toolbar(root: &mut egui::Ui, browser: &Browser, state: &mut UiState, actions: &mut Vec<Action>, active_index: usize, settings_changed: &mut bool) {
+    let (has_path, dirty, has_selection, wrap, whitespace, recording, has_macro, language) = match browser.active_editor() {
+        Some(editor) => (
+            editor.path.is_some(),
+            editor.dirty,
+            editor.view.has_selection(),
+            editor.wrap,
+            editor.view.show_whitespace,
+            editor.view.recording.is_some(),
+            !editor.view.last_macro.is_empty(),
+            editor.language_name(),
+        ),
+        None => return,
+    };
+    let any_dirty = browser.dirty_editors() > 0;
+    let others = browser.editor_list().len() > 1;
+    let mut command: Option<&str> = None;
+    let separator = |ui: &mut egui::Ui| {
+        ui.add_space(3.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 18.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+        ui.add_space(3.0);
+    };
+    Panel::top("mimir-code-toolbar").show(root, |ui| {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 1.0;
+            if code_icon(ui, CodeIcon::New, true, false, "New text file (Ctrl+Shift+N)") {
+                actions.push(Action::NewEditor);
+            }
+            if code_icon(ui, CodeIcon::OpenFile, true, false, "Open file (Ctrl+O)") {
+                actions.push(Action::OpenFile);
+            }
+            if code_icon(ui, CodeIcon::OpenFolder, true, state.workspace.is_some(), "Open folder (Ctrl+Shift+E)") {
+                if let Some(dir) = rfd::FileDialog::new().set_title("Open Folder").pick_folder() {
+                    actions.push(Action::OpenFolder(dir));
+                }
+            }
+            if code_icon(ui, CodeIcon::Save, dirty || !has_path, false, "Save (Ctrl+S)") {
+                actions.push(Action::Save(active_index));
+            }
+            if code_icon(ui, CodeIcon::SaveAll, any_dirty, false, "Save all") {
+                actions.push(Action::SaveAll);
+            }
+            separator(ui);
+            if code_icon(ui, CodeIcon::Undo, true, false, "Undo (Ctrl+Z)") {
+                command = Some("undo");
+            }
+            if code_icon(ui, CodeIcon::Redo, true, false, "Redo (Ctrl+Y)") {
+                command = Some("redo");
+            }
+            separator(ui);
+            let cut = code_icon(ui, CodeIcon::Cut, has_selection, false, "Cut (Ctrl+X)");
+            let copy = code_icon(ui, CodeIcon::Copy, has_selection, false, "Copy (Ctrl+C)");
+            if cut || copy {
+                if let Some(mut editor) = browser.active_editor() {
+                    ui.ctx().copy_text(editor.view.selected_text());
+                    if cut {
+                        let (start, end) = editor.view.selection();
+                        editor.view.replace_range(start, end, "");
+                    }
+                    editor.view.focus = true;
+                }
+            }
+            if code_icon(ui, CodeIcon::Paste, true, false, "Paste (Ctrl+V)") {
+                if let Some(mut editor) = browser.active_editor() {
+                    editor.view.focus = true;
+                }
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            separator(ui);
+            if code_icon(ui, CodeIcon::Find, true, false, "Find (Ctrl+F)") {
+                if let Some(mut editor) = browser.active_editor() {
+                    editor.open_find(false);
+                }
+            }
+            if code_icon(ui, CodeIcon::Replace, true, false, "Replace (Ctrl+H)") {
+                if let Some(mut editor) = browser.active_editor() {
+                    editor.open_find(true);
+                }
+            }
+            if code_icon(ui, CodeIcon::FindFiles, true, false, "Find in files (Ctrl+Shift+F)") {
+                command = Some("find_files");
+            }
+            separator(ui);
+            if code_icon(ui, CodeIcon::Comment, true, false, "Toggle comment (Ctrl+/)") {
+                command = Some("comment");
+            }
+            if code_icon(ui, CodeIcon::Indent, true, false, "Indent (Tab)") {
+                command = Some("indent");
+            }
+            if code_icon(ui, CodeIcon::Outdent, true, false, "Outdent (Shift+Tab)") {
+                command = Some("outdent");
+            }
+            if code_icon(ui, CodeIcon::FoldAll, true, false, "Fold all (Alt+0)") {
+                command = Some("fold_all");
+            }
+            if code_icon(ui, CodeIcon::UnfoldAll, true, false, "Unfold all (Alt+Shift+0)") {
+                command = Some("unfold_all");
+            }
+            if code_icon(ui, CodeIcon::Bookmark, true, false, "Toggle bookmark on this line (Ctrl+F2)") {
+                command = Some("mark");
+            }
+            separator(ui);
+            if code_icon(ui, CodeIcon::Wrap, true, wrap, "Word wrap") {
+                if let Some(mut editor) = browser.active_editor() {
+                    editor.toggle_wrap();
+                }
+            }
+            if code_icon(ui, CodeIcon::Whitespace, true, whitespace, "Show spaces and tabs") {
+                command = Some("whitespace");
+            }
+            if code_icon(ui, CodeIcon::Guides, true, state.settings.indent_guides, "Indent guides") {
+                state.settings.indent_guides = !state.settings.indent_guides;
+                *settings_changed = true;
+            }
+            if code_icon(ui, CodeIcon::Map, true, state.settings.minimap, "Document map") {
+                state.settings.minimap = !state.settings.minimap;
+                *settings_changed = true;
+            }
+            if code_icon(ui, CodeIcon::Sidebar, state.workspace.is_some(), state.workspace.is_some() && state.settings.folder_panel, "Folder panel (Ctrl+Shift+E)") {
+                state.settings.folder_panel = !state.settings.folder_panel;
+                *settings_changed = true;
+            }
+            separator(ui);
+            if code_icon(ui, CodeIcon::Record(recording), true, recording, if recording { "Stop recording the macro (Ctrl+Shift+R)" } else { "Record a macro (Ctrl+Shift+R)" }) {
+                command = Some("record");
+            }
+            if code_icon(ui, CodeIcon::Play, has_macro && !recording, false, "Play the macro (Ctrl+Alt+R)") {
+                command = Some("play");
+            }
+            separator(ui);
+            let compare = code_icon(ui, CodeIcon::Compare, others, state.split.as_ref().is_some_and(|split| split.compare), "Compare with another open file");
+            if compare {
+                if state.split.as_ref().is_some_and(|split| split.compare) {
+                    state.split = None;
+                } else {
+                    state.compare_with_first_other(browser);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(6.0);
+                let mut chosen = None;
+                egui::ComboBox::from_id_salt("mimir-code-language").selected_text(language).width(150.0).height(400.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(language == "Normal text", "Normal text").clicked() {
+                        chosen = Some("Normal text");
+                    }
+                    for (_, names) in languages::menu_groups() {
+                        for name in names {
+                            if ui.selectable_label(language == name, name).clicked() {
+                                chosen = Some(name);
+                            }
+                        }
+                    }
+                });
+                if let Some(name) = chosen {
+                    if let Some(mut editor) = browser.active_editor() {
+                        editor.set_language(name);
+                    }
+                }
+                ui.label(RichText::new("Language").small().weak());
+            });
+        });
+        ui.add_space(2.0);
+    });
+    if let Some(name) = command {
+        if let Some(mut editor) = browser.active_editor() {
+            editor.command(name);
+        }
     }
 }
 
@@ -2325,6 +2710,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         }
     }
 
+    if editor_active && !state.page_fullscreen {
+        code_toolbar(root, browser, state, &mut actions, active_index, &mut settings_changed);
+    }
     if editor_active && state.settings.folder_panel {
         let active_path = browser.active_editor().and_then(|editor| editor.path.clone());
         if let Some(workspace) = state.workspace.as_mut() {
