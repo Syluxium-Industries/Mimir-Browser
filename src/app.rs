@@ -157,6 +157,9 @@ impl ApplicationHandler<Wake> for App {
         servo.setup_logging();
 
         let egui = EguiGlow::new(event_loop, offscreen.glow_gl_api(), None, None, false);
+        egui.egui_ctx.all_styles_mut(|style| {
+            style.interaction.resize_grab_radius_side = 9.0;
+        });
         egui.egui_ctx.options_mut(|options| {
             options.zoom_with_keyboard = false;
             options.fallback_theme = egui::Theme::Light;
@@ -1232,6 +1235,18 @@ impl Running {
                             }
                         }
                     },
+                    Some((kind @ ("eguidown" | "eguimove" | "eguiup"), place)) => {
+                        if let Some((x, y)) = place.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))) {
+                            let ppp = egui.egui_ctx.pixels_per_point();
+                            let pos = egui::pos2(x / ppp, y / ppp);
+                            let input = egui.egui_winit.egui_input_mut();
+                            input.events.push(egui::Event::PointerMoved(pos));
+                            if kind != "eguimove" {
+                                input.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: kind == "eguidown", modifiers: egui::Modifiers::NONE });
+                            }
+                            browser.window.request_redraw();
+                        }
+                    },
                     Some(("eguiclick", place)) => {
                         if let Some((x, y)) = place.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))) {
                             let ppp = egui.egui_ctx.pixels_per_point();
@@ -1443,7 +1458,7 @@ impl Running {
                             Ok(()) => browser.close_tab(index),
                             Err(error) => state.notice = Some(format!("Could not open a new window: {error}")),
                         },
-                        None => {},
+                        None => state.notice = Some("Terminals and file transfers stay in this window. Dock them to a side instead.".into()),
                     }
                 },
                 Action::CheckUpdates => {

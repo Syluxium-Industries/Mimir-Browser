@@ -135,6 +135,7 @@ pub struct UiState {
     split: Option<Split>,
     pub dock_focus: Option<browser::Side>,
     dragging: Option<Dragged>,
+    drag_last: Option<egui::Pos2>,
     tab_strip: Option<egui::Rect>,
     tab_rects: Vec<egui::Rect>,
     pub page_origin: Option<egui::Pos2>,
@@ -180,17 +181,36 @@ fn zone_rect(area: egui::Rect, side: browser::Side) -> egui::Rect {
     }
 }
 
-fn handle_drag(ctx: &Context, browser: &Browser, state: &mut UiState, actions: &mut Vec<Action>, labels: &[browser::TabInfo]) {
+fn handle_drag(ctx: &Context, browser: &Browser, state: &mut UiState, actions: &mut Vec<Action>, labels: &[browser::TabInfo], content_top: f32) {
     let Some(dragged) = state.dragging else {
         return;
     };
     let (pointer, down) = ctx.input(|input| (input.pointer.latest_pos(), input.pointer.any_down()));
-    let Some(pointer) = pointer else {
-        state.dragging = None;
-        return;
-    };
     let screen = ctx.content_rect();
-    let top = state.tab_strip.map(|strip| strip.bottom()).unwrap_or(screen.top()).max(state.page_origin.map(|origin| origin.y).unwrap_or(screen.top()));
+    let pointer = match pointer.or(state.drag_last) {
+        Some(pointer) => pointer,
+        None => {
+            state.dragging = None;
+            return;
+        },
+    };
+    state.drag_last = Some(pointer);
+    let outside = !screen.shrink(2.0).contains(pointer);
+    if outside {
+        ctx.request_repaint();
+        if down {
+            return;
+        }
+        state.dragging = None;
+        state.drag_last = None;
+        if let Dragged::Tab(index) = dragged {
+            if labels.len() > 1 {
+                actions.push(Action::TabToWindow(index));
+            }
+        }
+        return;
+    }
+    let top = state.tab_strip.map(|strip| strip.bottom()).unwrap_or(screen.top()).max(content_top).min(screen.bottom() - 120.0);
     let area = egui::Rect::from_min_max(egui::pos2(screen.left(), top), screen.max);
     let dockable = match dragged {
         Dragged::Tab(index) => browser.dockable(index),
@@ -231,6 +251,7 @@ fn handle_drag(ctx: &Context, browser: &Browser, state: &mut UiState, actions: &
         return;
     }
     state.dragging = None;
+    state.drag_last = None;
     match dragged {
         Dragged::Tab(index) => {
             if over_strip {
@@ -3432,7 +3453,8 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         let mut web_rect = None;
         let mut header_drag = false;
         let shown = panel.show(root, |ui| {
-            let header_rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 22.0));
+            ui.set_min_size(ui.available_size());
+            let header_rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 22.0)).shrink2(egui::vec2(12.0, 0.0)).intersect(egui::Rect::everything_below(ui.cursor().min.y + 10.0));
             let handle = ui
                 .interact(header_rect, egui::Id::unique(("mimir-dock-handle", side as u8)), egui::Sense::drag())
                 .on_hover_text("Drag to another side of the window, or onto the tab bar to make it a tab again");
@@ -3706,7 +3728,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     }
 
     draw_controls(ctx, browser, top, state.page_origin.map(|origin| origin.x).unwrap_or(0.0));
-    handle_drag(ctx, browser, state, &mut actions, &infos);
+    handle_drag(ctx, browser, state, &mut actions, &infos, top);
     if let Some((outcome, manual)) = crate::update::take() {
         let show = match &outcome {
             crate::update::Outcome::Available(release) => manual || release.version != state.settings.skip_version,
