@@ -1387,8 +1387,16 @@ impl Browser {
                 _ => {},
             }
         }
+        let finished_tabs: Vec<usize> = tabs.iter().enumerate().filter(|(_, tab)| matches!(&tab.content, Content::Terminal(terminal) if terminal.finished)).map(|(index, _)| index).collect();
+        let finished_docks: Vec<Side> = docks.iter().filter(|dock| matches!(&dock.content, Content::Terminal(terminal) if terminal.finished)).map(|dock| dock.side).collect();
         drop(tabs);
         drop(docks);
+        for index in finished_tabs.into_iter().rev() {
+            self.close_tab(index);
+        }
+        for side in finished_docks {
+            self.close_dock(side);
+        }
         for path in opens {
             if !self.activate_path(&path) {
                 if let Err(error) = self.open_path(&path) {

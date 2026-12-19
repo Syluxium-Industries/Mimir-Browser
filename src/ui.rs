@@ -65,6 +65,7 @@ pub enum Action {
     GoWith(String, &'static str),
     GoNewTab(String),
     NewTerminal,
+    NewConnection,
     NewShell,
     NewFileTransfer,
     OpenInternal(browser::Internal),
@@ -519,10 +520,10 @@ enum TabClick {
     Close,
 }
 
-fn tab_widget(ui: &mut egui::Ui, label: &str, loading: bool, selected: bool, chromium: bool) -> (TabClick, egui::Response) {
+fn tab_widget(ui: &mut egui::Ui, label: &str, loading: bool, selected: bool, chromium: bool, closable: bool) -> (TabClick, egui::Response) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(200.0, 30.0), egui::Sense::click_and_drag());
     let close_rect = egui::Rect::from_center_size(rect.right_center() - egui::vec2(16.0, 0.0), egui::vec2(20.0, 20.0));
-    let over_close = ui.input(|input| input.pointer.hover_pos()).is_some_and(|pos| close_rect.contains(pos));
+    let over_close = closable && ui.input(|input| input.pointer.hover_pos()).is_some_and(|pos| close_rect.contains(pos));
     let visuals = ui.style().visuals.clone();
     let fill = if selected {
         visuals.extreme_bg_color
@@ -567,12 +568,14 @@ fn tab_widget(ui: &mut egui::Ui, label: &str, loading: bool, selected: bool, chr
     if over_close {
         painter.rect_filled(close_rect, 4.0, visuals.widgets.hovered.bg_fill);
     }
-    let cross = egui::Stroke::new(1.4, if over_close { visuals.strong_text_color() } else { visuals.weak_text_color() });
-    let c = close_rect.center();
-    painter.line_segment([c + egui::vec2(-4.0, -4.0), c + egui::vec2(4.0, 4.0)], cross);
-    painter.line_segment([c + egui::vec2(4.0, -4.0), c + egui::vec2(-4.0, 4.0)], cross);
+    if closable {
+        let cross = egui::Stroke::new(1.4, if over_close { visuals.strong_text_color() } else { visuals.weak_text_color() });
+        let c = close_rect.center();
+        painter.line_segment([c + egui::vec2(-4.0, -4.0), c + egui::vec2(4.0, 4.0)], cross);
+        painter.line_segment([c + egui::vec2(4.0, -4.0), c + egui::vec2(-4.0, 4.0)], cross);
+    }
     let response = response.on_hover_text(label);
-    let click = if response.middle_clicked() || (response.clicked() && over_close) {
+    let click = if (closable && response.middle_clicked()) || (response.clicked() && over_close) {
         TabClick::Close
     } else if response.clicked() {
         TabClick::Select
@@ -2201,8 +2204,11 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 if item(ui, "New Private Window", "Ctrl+Shift+P") {
                     actions.push(Action::NewWindow(true));
                 }
-                if item(ui, "New Terminal...", "Ctrl+Alt+T") {
+                if item(ui, "New Terminal", "Ctrl+Alt+T") {
                     actions.push(Action::NewTerminal);
+                }
+                if item(ui, "New Connection (SSH, Telnet, Serial)...", "") {
+                    actions.push(Action::NewConnection);
                 }
                 if item(ui, "New File Transfer...", "Ctrl+Shift+X") {
                     actions.push(Action::NewFileTransfer);
@@ -2605,11 +2611,11 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 if item(ui, "Downloads", "Ctrl+J") {
                     actions.push(Action::OpenDownloads);
                 }
-                if item(ui, "Terminal...", "Ctrl+Alt+T") {
+                if item(ui, "Terminal", "Ctrl+Alt+T") {
                     actions.push(Action::NewTerminal);
                 }
-                if item(ui, "Local Shell", "") {
-                    actions.push(Action::NewShell);
+                if item(ui, "Connect to a Server (SSH, Telnet, Serial)...", "") {
+                    actions.push(Action::NewConnection);
                 }
                 if item(ui, "File Transfer...", "Ctrl+Shift+X") {
                     actions.push(Action::NewFileTransfer);
@@ -2698,7 +2704,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let count = infos.len();
                         for (index, info) in infos.iter().enumerate() {
-                            let (click, response) = tab_widget(ui, &info.label, info.loading, index == active_index, info.chromium);
+                            let (click, response) = tab_widget(ui, &info.label, info.loading, index == active_index, info.chromium, count > 1);
                             if response.drag_started() {
                                 state.dragging = Some(Dragged::Tab(index));
                             }
@@ -2739,7 +2745,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                                     }
                                 }
                                 ui.separator();
-                                if ui.button("Close Tab").clicked() {
+                                if ui.add_enabled(count > 1, Button::new("Close Tab")).clicked() {
                                     request_close(browser, state, &mut actions, index);
                                     ui.close();
                                 }

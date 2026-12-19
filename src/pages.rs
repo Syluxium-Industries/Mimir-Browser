@@ -393,7 +393,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+Shift+F", "Find in files"),
             ("Ctrl+Shift+E", "Open a folder, or show and hide the folder panel"),
             ("Ctrl+Alt+O", "Go to a file in the open folder"),
-            ("Ctrl+Alt+T", "New terminal"),
+            ("Ctrl+Alt+T", "New terminal with your shell"),
             ("Ctrl+Shift+X", "New file transfer"),
         ],
     ),

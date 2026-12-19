@@ -800,7 +800,7 @@ impl Form {
             match profile.protocol {
                 Protocol::Local => {
                     ui.label("");
-                    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+                    let (shell, _) = native_shell();
                     ui.label(RichText::new(format!("Runs {shell} on this computer.")).weak());
                     ui.end_row();
                 },
@@ -981,4 +981,35 @@ mod tests {
         assert!(pattern_matches("web?", "web1"));
         assert!(!pattern_matches("web?", "web12"));
     }
+}
+
+#[cfg(target_os = "linux")]
+fn account_shell() -> Option<String> {
+    let entry = unsafe { libc::getpwuid(libc::getuid()) };
+    if entry.is_null() {
+        return None;
+    }
+    let shell = unsafe { std::ffi::CStr::from_ptr((*entry).pw_shell) }.to_string_lossy().into_owned();
+    (!shell.is_empty() && std::path::Path::new(&shell).exists()).then_some(shell)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn account_shell() -> Option<String> {
+    None
+}
+
+pub fn native_shell() -> (String, Vec<String>) {
+    if cfg!(windows) {
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let powershell = format!("{system}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        if std::path::Path::new(&powershell).exists() {
+            return (powershell, vec!["-NoLogo".into()]);
+        }
+        return (std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()), Vec::new());
+    }
+    let shell = account_shell()
+        .or_else(|| std::env::var("SHELL").ok().filter(|shell| !shell.is_empty() && std::path::Path::new(shell).exists()))
+        .unwrap_or_else(|| "/bin/sh".into());
+    let arguments = if cfg!(target_os = "macos") { vec!["-l".to_string()] } else { Vec::new() };
+    (shell, arguments)
 }

@@ -361,12 +361,14 @@ fn run_local(size: Size, mut input: UnboundedReceiver<Input>, out: Out) -> Optio
             return None;
         },
     };
-    let shell = std::env::var("SHELL").ok().filter(|shell| !shell.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+    let (shell, arguments) = remote::native_shell();
     let mut command = CommandBuilder::new(&shell);
+    command.args(&arguments);
+    command.env("SHELL", &shell);
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
     command.env("TERM_PROGRAM", "Mimir");
-    for name in ["MIMIR_SNAPSHOT", "MIMIR_SNAPSHOT_AFTER", "MIMIR_TEST", "MIMIR_QUIT_AFTER", "MIMIR_POSITION"] {
+    for name in ["MIMIR_SNAPSHOT", "MIMIR_SNAPSHOT_AFTER", "MIMIR_TEST", "MIMIR_QUIT_AFTER", "MIMIR_POSITION", "MIMIR_UPDATE_URL", "DISABLE_LIQUIDFRAMES"] {
         command.env_remove(name);
     }
     command.cwd(remote::home());

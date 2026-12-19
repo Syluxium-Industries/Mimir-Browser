@@ -16,6 +16,7 @@ enum Status {
 
 pub struct Terminal {
     pub id: u64,
+    pub finished: bool,
     form: Form,
     profile: Option<Profile>,
     password: Option<String>,
@@ -34,6 +35,7 @@ impl Terminal {
         let connect_now = profile.is_some();
         let mut terminal = Self {
             id,
+            finished: false,
             form: Form::new(false, profile.clone()),
             profile: None,
             password: None,
@@ -156,6 +158,10 @@ impl Terminal {
                 },
                 Output::Ask(question) => self.question = Some(question),
                 Output::Closed(error) => {
+                    let local = self.profile.as_ref().is_some_and(|profile| matches!(profile.protocol, Protocol::Local));
+                    if local && matches!(self.status, Status::Connected) {
+                        self.finished = true;
+                    }
                     self.status = Status::Closed(error);
                     self.question = None;
                     self.link = None;

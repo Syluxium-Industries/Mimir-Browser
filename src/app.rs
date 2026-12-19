@@ -1220,7 +1220,7 @@ impl Running {
                         "next" => actions.push(Action::Find(1)),
                         "source" => actions.push(Action::ViewSource),
                         "shell" => actions.push(Action::NewShell),
-                        "terminal" => actions.push(Action::NewTerminal),
+                        "terminal" => actions.push(Action::NewConnection),
                         "files" => actions.push(Action::NewFileTransfer),
                         _ => {},
                     },
@@ -1296,7 +1296,8 @@ impl Running {
                         }
                     },
                 },
-                Action::NewTerminal => browser.open_terminal(None, None),
+                Action::NewTerminal => browser.open_local_terminal(),
+                Action::NewConnection => browser.open_terminal(None, None),
                 Action::NewShell => browser.open_local_terminal(),
                 Action::NewFileTransfer => browser.open_files(None, None),
                 Action::Find(direction) => browser.find(&state.find_text, direction, state.find_case),
