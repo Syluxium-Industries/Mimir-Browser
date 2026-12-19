@@ -150,6 +150,22 @@ pub fn create_pair() -> Result<(), String> {
     Ok(())
 }
 
+pub fn describe() -> String {
+    PAIRS
+        .lock()
+        .map(|pairs| {
+            pairs
+                .iter()
+                .map(|pair| {
+                    let name = |side: usize| pair.links[side].as_ref().map(|link| link.display().to_string()).unwrap_or_else(|| pair.devices[side].clone());
+                    format!("{} <-> {}", name(0), name(1))
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(not(unix))]
 pub fn create_pair() -> Result<(), String> {
     Err("Virtual ports need a Unix pseudo-terminal and are not available on this system.".into())

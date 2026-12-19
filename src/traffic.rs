@@ -210,6 +210,13 @@ impl Traffic {
         index.checked_sub(self.dropped).and_then(|position| self.packets.get(position as usize))
     }
 
+    pub fn set_filter(&mut self, text: &str, only_matches: bool) {
+        self.search = text.to_string();
+        self.filter = only_matches;
+        self.found = None;
+        self.lines_dirty = true;
+    }
+
     pub fn find_next(&mut self) -> bool {
         let Some(needle) = self.needle() else {
             self.status = Some(if self.search_hex { "Type hexadecimal bytes to look for.".into() } else { "Type something to look for.".into() });

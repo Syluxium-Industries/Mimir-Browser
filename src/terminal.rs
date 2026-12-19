@@ -350,6 +350,9 @@ impl Terminal {
             self.open_page(page);
             return Ok(String::new());
         }
+        if let Some(page) = self.page.as_mut() {
+            return page.test(command);
+        }
         if command == "status" {
             return Ok(self.comm.as_ref().map(|comm| comm.status_line()).unwrap_or_default());
         }

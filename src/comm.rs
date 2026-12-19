@@ -285,6 +285,28 @@ impl Page {
         }
     }
 
+    pub fn test(&mut self, command: &str) -> Result<String, String> {
+        let (verb, rest) = command.split_once(' ').unwrap_or((command, ""));
+        match (self, verb) {
+            (Page::Hex(editor), "find") => {
+                editor.find_hex = rest.starts_with("hex:");
+                editor.find = rest.trim_start_matches("hex:").to_string();
+                editor.start_search();
+            },
+            (Page::Hex(editor), "goto") => editor.go_to(rest.trim().parse().map_err(|_| "bad offset")?),
+            (Page::Hex(editor), "save") => editor.save()?,
+            (Page::Hex(editor), "status") => return Ok(format!("cursor={} changed={} status={}", editor.cursor, editor.edits.len(), editor.status.clone().unwrap_or_default())),
+            (Page::Ports(_), "create") => crate::vport::create_pair()?,
+            (Page::Ports(_), "status") => return Ok(crate::vport::describe()),
+            (Page::Usb(map), "status") => {
+                map.refresh();
+                return Ok(map.summary());
+            },
+            _ => return Err(format!("unknown page command {verb}")),
+        }
+        Ok(String::new())
+    }
+
     pub fn take_opens(&mut self) -> Vec<String> {
         match self {
             Page::Usb(map) => std::mem::take(&mut map.opens),
@@ -1017,7 +1039,7 @@ impl Comm {
                 egui::Frame::popup(ui.style()).fill(fill).show(ui, |ui| {
                     ui.label(RichText::new("Alarm").strong());
                     for (text, when) in &self.alarms {
-                        ui.label(format!("{} at {}", text, crate::traffic::clock(crate::traffic::wall(*when))));
+                        ui.label(RichText::new(format!("{} at {}", text, crate::traffic::clock(crate::traffic::wall(*when)))).color(ui.visuals().strong_text_color()));
                     }
                 });
             });
@@ -1202,7 +1224,7 @@ impl Comm {
                 self.controls.push(Control::PacketTimeout(self.settings.packet_timeout));
             }
         });
-        ui.label(RichText::new("0 shows bytes as soon as they arrive. The Hex view shows the gap before each received packet.").small().weak());
+        ui.label(RichText::new("0 shows bytes as soon as they arrive. The Hex view shows the time from one received packet to the next.").small().weak());
         if let Some(slot) = self.slot {
             ui.add_space(8.0);
             ui.label(RichText::new(format!("Port {} of {} open ({} at most).", slot + 1, crate::commlink::open_ports(), crate::commlink::MAX_PORTS)).small().weak());
@@ -1488,10 +1510,7 @@ impl Comm {
                 self.traffic.search = rest.to_string();
                 self.traffic.find_next();
             },
-            "filter" => {
-                self.traffic.search = rest.to_string();
-                self.traffic.filter = !rest.is_empty();
-            },
+            "filter" => self.traffic.set_filter(rest, !rest.is_empty()),
             "codepage" => self.settings.codepage = CodePage::from_key(rest.trim()),
             "linemode" => self.settings.line_mode = on(rest),
             "echo" => {
