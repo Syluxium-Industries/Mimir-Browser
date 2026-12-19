@@ -1567,6 +1567,22 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         }
                         ui.label(RichText::new("Ctrl+click adds a cursor. Alt+drag selects a column. Esc goes back to one cursor.").small().weak());
                     });
+                    ui.menu_button("Macro", |ui| {
+                        let recording = browser.active_editor().is_some_and(|editor| editor.view.recording.is_some());
+                        let has_macro = browser.active_editor().is_some_and(|editor| !editor.view.last_macro.is_empty());
+                        let run = |ui: &mut egui::Ui, enabled: bool, label: &str, keys: &str, command: &str| {
+                            if item_if(ui, enabled, label, keys) {
+                                if let Some(mut editor) = browser.active_editor() {
+                                    editor.command(command);
+                                }
+                            }
+                        };
+                        run(ui, true, if recording { "Stop Recording" } else { "Start Recording" }, "Ctrl+Shift+R", "record");
+                        run(ui, has_macro && !recording, "Play Once", "Ctrl+Alt+R", "play");
+                        run(ui, has_macro && !recording, "Play 10 Times", "", "play:10");
+                        run(ui, has_macro && !recording, "Play 100 Times", "", "play:100");
+                        run(ui, has_macro && !recording, "Play to End of File", "", "play_to_end");
+                    });
                     ui.menu_button("Bookmarks in File", |ui| {
                         for (label, keys, command) in [
                             ("Toggle Bookmark", "Ctrl+F2", "mark"),

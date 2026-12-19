@@ -755,7 +755,43 @@ impl Running {
                     Some(("findtabs", pattern)) => actions.push(Action::FindAllTabs(crate::search::Query { text: pattern.into(), ..Default::default() })),
                     Some(("kbd", text)) => {
                         let input = egui.egui_winit.egui_input_mut();
-                        for c in text.replace("\\n", "\n").chars() {
+                        let mut rest = text.replace("\\n", "\n");
+                        let mut expanded: Vec<Result<char, egui::Key>> = Vec::new();
+                        while !rest.is_empty() {
+                            if let Some(after) = rest.strip_prefix('{') {
+                                if let Some(close) = after.find('}') {
+                                    let key = match &after[..close] {
+                                        "down" => Some(egui::Key::ArrowDown),
+                                        "up" => Some(egui::Key::ArrowUp),
+                                        "left" => Some(egui::Key::ArrowLeft),
+                                        "right" => Some(egui::Key::ArrowRight),
+                                        "home" => Some(egui::Key::Home),
+                                        "end" => Some(egui::Key::End),
+                                        "tab" => Some(egui::Key::Tab),
+                                        "backspace" => Some(egui::Key::Backspace),
+                                        _ => None,
+                                    };
+                                    if let Some(key) = key {
+                                        expanded.push(Err(key));
+                                        rest = after[close + 1..].to_string();
+                                        continue;
+                                    }
+                                }
+                            }
+                            let c = rest.chars().next().unwrap_or(' ');
+                            expanded.push(Ok(c));
+                            rest = rest[c.len_utf8()..].to_string();
+                        }
+                        for item in expanded {
+                            let c = match item {
+                                Err(key) => {
+                                    for pressed in [true, false] {
+                                        input.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+                                    }
+                                    continue;
+                                },
+                                Ok(c) => c,
+                            };
                             if c == '\n' {
                                 for pressed in [true, false] {
                                     input.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });

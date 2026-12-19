@@ -412,6 +412,12 @@ impl Editor {
         if pressed(Modifiers::ALT | Modifiers::SHIFT, Key::Num0) {
             self.view.fold_all(false);
         }
+        if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::R) {
+            self.command("record");
+        }
+        if pressed(Modifiers::COMMAND | Modifiers::ALT, Key::R) {
+            self.command("play");
+        }
         if pressed(Modifiers::ALT, Key::F3) {
             self.command("occurrences");
         }
@@ -518,6 +524,38 @@ impl Editor {
             },
             "caret_above" => self.view.add_caret_vertical(false, self.tab),
             "caret_below" => self.view.add_caret_vertical(true, self.tab),
+            "record" => match self.view.recording.take() {
+                Some(steps) => {
+                    let count = steps.len();
+                    if count > 0 {
+                        self.view.last_macro = steps;
+                    }
+                    self.message = Some(format!("Macro recorded ({count} steps). Ctrl+Alt+R plays it."));
+                },
+                None => {
+                    self.view.recording = Some(Vec::new());
+                    self.message = Some("Recording a macro. Ctrl+Shift+R stops.".into());
+                },
+            },
+            "play" => {
+                if self.view.last_macro.is_empty() {
+                    self.message = Some("No macro yet. Ctrl+Shift+R records one.".into());
+                } else {
+                    self.view.playback = 1;
+                }
+            },
+            "play_to_end" => {
+                if !self.view.last_macro.is_empty() {
+                    self.view.playback = usize::MAX;
+                }
+            },
+            command if command.starts_with("play:") => {
+                if let Ok(times) = command[5..].parse::<usize>() {
+                    if !self.view.last_macro.is_empty() {
+                        self.view.playback = times.clamp(1, 100_000);
+                    }
+                }
+            },
             "save" => {
                 if let Err(error) = self.save() {
                     self.message = Some(error);
@@ -705,6 +743,7 @@ impl Editor {
             if self.crlf { "Windows (CRLF)" } else { "Unix (LF)" },
             if self.wrap { "Wrap on" } else { "Wrap off" }
         );
+        let status = if self.view.recording.is_some() { format!("Recording macro    {status}") } else { status };
         let mut chosen_language = None;
         Panel::bottom(egui::Id::unique(("mimir-editor-status", self.id))).show(ui, |ui| {
             ui.horizontal(|ui| {

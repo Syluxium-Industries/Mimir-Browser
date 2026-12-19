@@ -62,6 +62,9 @@ pub struct CodeView {
     pub show_whitespace: bool,
     pub extras: Vec<(Pos, Pos)>,
     pub diff: std::collections::HashMap<usize, u8>,
+    pub recording: Option<Vec<Event>>,
+    pub last_macro: Vec<Event>,
+    pub playback: usize,
     group: u64,
     batch: bool,
     log: Vec<(Pos, Pos, Pos)>,
@@ -124,6 +127,9 @@ impl CodeView {
             show_whitespace: false,
             extras: Vec::new(),
             diff: std::collections::HashMap::new(),
+            recording: None,
+            last_macro: Vec::new(),
+            playback: 0,
             group: 0,
             batch: false,
             log: Vec::new(),
@@ -1732,6 +1738,64 @@ impl CodeView {
         }
     }
 
+    fn dispatch(&mut self, event: Event, prefs: &Prefs, page_rows: usize, cols: usize, clipboard_out: &mut Option<String>, typed: &mut bool) {
+                    match event {
+                        Event::Text(text) => {
+                            if self.complete.is_some() && (!text.chars().all(is_word) || !self.extras.is_empty()) {
+                                self.complete = None;
+                            }
+                            self.type_everywhere(&text, prefs);
+                            *typed = text.chars().all(is_word) && self.extras.is_empty();
+                        },
+                        Event::Ime(egui::ImeEvent::Commit(text)) => {
+                            if !text.is_empty() {
+                                self.each_caret(|view, _| view.type_text(&text, prefs));
+                            }
+                        },
+                        Event::Copy => {
+                            *clipboard_out = Some(self.copy_text());
+                        },
+                        Event::Cut => {
+                            if self.extras.is_empty() {
+                                *clipboard_out = Some(self.cut_text());
+                            } else {
+                                *clipboard_out = Some(self.copy_text());
+                                self.each_caret(|view, _| {
+                                    let (start, end) = view.selection();
+                                    view.edit(start, end, "", Kind::Other);
+                                });
+                            }
+                        },
+                        Event::Paste(text) => {
+                            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                            self.complete = None;
+                            let pieces: Vec<String> = text.trim_end_matches('\n').split('\n').map(str::to_string).collect();
+                            if !self.extras.is_empty() && pieces.len() == self.caret_count() {
+                                self.each_caret(|view, rank| {
+                                    let (start, end) = view.selection();
+                                    view.edit(start, end, &pieces[rank], Kind::Other);
+                                });
+                            } else {
+                                self.each_caret(|view, _| {
+                                    let (start, end) = view.selection();
+                                    view.edit(start, end, &text, Kind::Other);
+                                });
+                            }
+                        },
+                        Event::Key { key, pressed: true, modifiers, .. } => {
+                            let mut clip = None;
+                            self.handle_key(key, modifiers, prefs, page_rows, cols, &mut clip);
+                            if clip.is_some() {
+                                *clipboard_out = clip;
+                            }
+                            if key == Key::Backspace && self.complete.is_none() && prefs.autocomplete && self.word_prefix().is_some_and(|(_, prefix)| prefix.chars().count() >= 2) {
+                                *typed = false;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+
     fn pos_at(&self, point: Pos2, origin: Pos2, gutter: f32, char_width: f32, row_height: f32, cols: usize, tab: usize) -> Pos {
         let y = (point.y - origin.y).max(0.0);
         let row = (y / row_height) as usize;
@@ -1879,68 +1943,44 @@ impl CodeView {
             if focused {
                 let events = ui.input(|input| input.events.clone());
                 let mut typed = false;
+                let command_held = ui.input(|input| input.modifiers.command && !input.modifiers.alt);
                 for event in events {
-                    match event {
-                        Event::Text(text) => {
-                            if ui.input(|input| input.modifiers.command && !input.modifiers.alt) {
-                                continue;
-                            }
-                            if text == "\n" || text == "\r" {
-                                continue;
-                            }
-                            if self.complete.is_some() && (!text.chars().all(is_word) || !self.extras.is_empty()) {
-                                self.complete = None;
-                            }
-                            self.type_everywhere(&text, prefs);
-                            typed = text.chars().all(is_word) && self.extras.is_empty();
-                        },
-                        Event::Ime(egui::ImeEvent::Commit(text)) => {
-                            if !text.is_empty() {
-                                self.each_caret(|view, _| view.type_text(&text, prefs));
-                            }
-                        },
-                        Event::Copy => {
-                            clipboard_out = Some(self.copy_text());
-                        },
-                        Event::Cut => {
-                            if self.extras.is_empty() {
-                                clipboard_out = Some(self.cut_text());
-                            } else {
-                                clipboard_out = Some(self.copy_text());
-                                self.each_caret(|view, _| {
-                                    let (start, end) = view.selection();
-                                    view.edit(start, end, "", Kind::Other);
-                                });
-                            }
-                        },
-                        Event::Paste(text) => {
-                            let text = text.replace("\r\n", "\n").replace('\r', "\n");
-                            self.complete = None;
-                            let pieces: Vec<String> = text.trim_end_matches('\n').split('\n').map(str::to_string).collect();
-                            if !self.extras.is_empty() && pieces.len() == self.caret_count() {
-                                self.each_caret(|view, rank| {
-                                    let (start, end) = view.selection();
-                                    view.edit(start, end, &pieces[rank], Kind::Other);
-                                });
-                            } else {
-                                self.each_caret(|view, _| {
-                                    let (start, end) = view.selection();
-                                    view.edit(start, end, &text, Kind::Other);
-                                });
-                            }
-                        },
-                        Event::Key { key, pressed: true, modifiers, .. } => {
-                            let mut clip = None;
-                            self.handle_key(key, modifiers, prefs, page_rows, cols, &mut clip);
-                            if clip.is_some() {
-                                clipboard_out = clip;
-                            }
-                            if key == Key::Backspace && self.complete.is_none() && prefs.autocomplete && self.word_prefix().is_some_and(|(_, prefix)| prefix.chars().count() >= 2) {
-                                typed = false;
-                            }
-                        },
-                        _ => {},
+                    let wanted = match &event {
+                        Event::Text(text) => !command_held && text != "\n" && text != "\r",
+                        Event::Ime(egui::ImeEvent::Commit(text)) => !text.is_empty(),
+                        Event::Copy | Event::Cut | Event::Paste(_) => true,
+                        Event::Key { pressed: true, .. } => true,
+                        _ => false,
+                    };
+                    if !wanted {
+                        continue;
                     }
+                    if let Some(steps) = self.recording.as_mut() {
+                        let skip = matches!(&event, Event::Copy) || matches!(&event, Event::Key { key: Key::R, modifiers, .. } if modifiers.command);
+                        if !skip {
+                            steps.push(event.clone());
+                        }
+                    }
+                    self.dispatch(event, prefs, page_rows, cols, &mut clipboard_out, &mut typed);
+                }
+                if self.playback > 0 && self.recording.is_none() && !self.last_macro.is_empty() {
+                    let steps = self.last_macro.clone();
+                    let to_end = self.playback == usize::MAX;
+                    let limit = if to_end { 100_000 } else { self.playback };
+                    let mut ignored_clip = None;
+                    let mut ignored_typed = false;
+                    for _ in 0..limit {
+                        let line_before = self.cursor.line;
+                        for step in &steps {
+                            self.dispatch(step.clone(), prefs, page_rows, cols, &mut ignored_clip, &mut ignored_typed);
+                        }
+                        if to_end && (self.cursor.line + 1 >= self.lines.len() || self.cursor.line <= line_before) {
+                            break;
+                        }
+                    }
+                    self.playback = 0;
+                    self.complete = None;
+                    self.reveal = true;
                 }
                 if typed && prefs.autocomplete {
                     self.open_completion(false);
