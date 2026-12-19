@@ -887,9 +887,7 @@ impl Files {
             }
             return;
         }
-        if self.queue_open {
-            self.queue_panel(ui);
-        }
+        let bottom = if self.queue_open { self.queue_panel(ui) } else { f32::INFINITY };
         if self.search.is_some() {
             self.search_panel(ui);
         }
@@ -901,11 +899,11 @@ impl Files {
         let (local_marks, remote_marks) = if self.compare && ready { (Some(compare_map(&self.local, &self.remote, tolerance)), Some(compare_map(&self.remote, &self.local, tolerance))) } else { (None, None) };
         let mut events = Vec::new();
         ui.columns(2, |columns| {
-            for event in pane_ui(&mut columns[0], &mut self.local, ready, self.id, local_marks.as_ref()) {
+            for event in pane_ui(&mut columns[0], &mut self.local, ready, self.id, local_marks.as_ref(), bottom) {
                 events.push((Side::Local, event));
             }
             if ready {
-                for event in pane_ui(&mut columns[1], &mut self.remote, true, self.id, remote_marks.as_ref()) {
+                for event in pane_ui(&mut columns[1], &mut self.remote, true, self.id, remote_marks.as_ref(), bottom) {
                     events.push((Side::Remote, event));
                 }
             } else {
@@ -992,11 +990,11 @@ impl Files {
         }
     }
 
-    fn queue_panel(&mut self, ui: &mut egui::Ui) {
+    fn queue_panel(&mut self, ui: &mut egui::Ui) -> f32 {
         let mut import = false;
         let mut export = false;
         let mut save = false;
-        Panel::bottom(egui::Id::unique(("mimir-files-queue", self.id))).resizable(true).default_size(190.0).show(ui, |ui| {
+        let top = Panel::bottom(egui::Id::unique(("mimir-files-queue", self.id))).resizable(true).default_size(190.0).show(ui, |ui| {
             ui.add_space(4.0);
             let mut inner = self.queue.lock();
             let running = inner.items.iter().filter(|item| item.state == State::Running).count();
@@ -1158,7 +1156,11 @@ impl Files {
                     _ => {},
                 }
             }
-        });
+        })
+        .response
+        .rect
+        .min
+        .y;
         if save {
             self.queue.notify();
             self.queue.save_settings();
@@ -1180,6 +1182,7 @@ impl Files {
                 });
             }
         }
+        top
     }
 
     fn conflict_dialog(&mut self, ctx: &egui::Context) {
@@ -1382,7 +1385,7 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, dir: bool, color: Color
     }
 }
 
-fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64, marks: Option<&HashMap<String, Compare>>) -> Vec<PaneEvent> {
+fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64, marks: Option<&HashMap<String, Compare>>, bottom: f32) -> Vec<PaneEvent> {
     let mut events = Vec::new();
     let side_id = (tab, pane.side == Side::Local);
     ui.vertical(|ui| {
@@ -1476,7 +1479,8 @@ fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64, marks:
         }
         ui.separator();
         let row_height = 22.0;
-        let available = ui.available_rect_before_wrap();
+        let mut available = ui.available_rect_before_wrap();
+        available.max.y = available.max.y.min(bottom - 4.0).max(available.min.y);
         let background = ui.interact(available, egui::Id::unique(("mimir-pane", side_id)), Sense::click());
         if let Some(drag) = background.dnd_release_payload::<DragFiles>() {
             events.push(PaneEvent::Dropped((*drag).clone()));
@@ -1505,7 +1509,7 @@ fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64, marks:
         let font = FontId::proportional(13.5);
         let small = FontId::proportional(12.5);
         let scroll_target = pane.scroll_to.take().and_then(|name| pane.entries.iter().position(|entry| entry.name == name));
-        let mut area = egui::ScrollArea::vertical().id_salt(("mimir-pane-scroll", side_id)).auto_shrink([false, false]);
+        let mut area = egui::ScrollArea::vertical().id_salt(("mimir-pane-scroll", side_id)).auto_shrink([false, false]).max_height(available.height());
         if let Some(index) = scroll_target {
             area = area.vertical_scroll_offset((index as f32 * (row_height + ui.spacing().item_spacing.y) - 60.0).max(0.0));
         }
@@ -1516,7 +1520,7 @@ fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64, marks:
                 };
                 let (rect, response) = ui.allocate_exact_size(Vec2::new(width, row_height), Sense::click_and_drag());
                 let selected = pane.selected.contains(&entry.name);
-                let painter = ui.painter();
+                let painter = ui.painter().with_clip_rect(available);
                 if selected {
                     painter.rect_filled(rect, 3.0, visuals.selection.bg_fill);
                 } else if response.hovered() {
@@ -1527,7 +1531,7 @@ fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64, marks:
                     painter.rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(3.0, row_height)), 1.0, color);
                 }
                 let color = if selected { visuals.selection.stroke.color } else { mark.unwrap_or(text_color) };
-                paint_icon(painter, egui::Rect::from_min_size(rect.min + Vec2::new(4.0, 0.0), Vec2::new(18.0, row_height)), entry.dir, folder_color, weak);
+                paint_icon(&painter, egui::Rect::from_min_size(rect.min + Vec2::new(4.0, 0.0), Vec2::new(18.0, row_height)), entry.dir, folder_color, weak);
                 let name_rect = egui::Rect::from_min_size(rect.min + Vec2::new(26.0, 0.0), Vec2::new(name_width - 30.0, row_height));
                 let name = if entry.link { format!("{}@", entry.name) } else { entry.name.clone() };
                 painter.with_clip_rect(name_rect).text(name_rect.left_center(), Align2::LEFT_CENTER, name, font.clone(), color);

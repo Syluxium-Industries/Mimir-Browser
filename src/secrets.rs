@@ -16,7 +16,7 @@ pub fn proxy_account(profile: &Profile) -> String {
 }
 
 fn entry(name: &str) -> Option<keyring::Entry> {
-    if std::env::var_os("MIMIR_NO_KEYRING").is_some() {
+    if std::env::var_os("MIMIR_NO_KEYRING").is_some_and(|value| !value.is_empty()) {
         return None;
     }
     keyring::Entry::new(SERVICE, name).ok()
