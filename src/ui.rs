@@ -26,6 +26,7 @@ pub enum Action {
     SaveDock(browser::Side),
     DockNav(browser::Side, i8),
     MoveTab(usize, usize),
+    CheckUpdates,
     SaveAndClose(usize),
     OpenInBrowser,
     Activate(usize),
@@ -104,6 +105,7 @@ pub struct UiState {
     pub focus_location: bool,
     pub about_open: bool,
     about_icon: Option<egui::TextureHandle>,
+    pub update_bubble: Option<crate::update::Outcome>,
     pub confirm: Option<Confirm>,
     pub notice: Option<String>,
     pub bookmarks: Bookmarks,
@@ -1155,6 +1157,91 @@ fn code_toolbar(root: &mut egui::Ui, browser: &Browser, state: &mut UiState, act
     }
 }
 
+fn mimir_icon(ctx: &Context, slot: &mut Option<egui::TextureHandle>) -> egui::TextureId {
+    slot.get_or_insert_with(|| {
+        let decoded = image::load_from_memory(include_bytes!("../assets/icons/mimir-256.png")).map(|image| image.to_rgba8()).ok();
+        let image = match decoded {
+            Some(rgba) => egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()),
+            None => egui::ColorImage::filled([1, 1], egui::Color32::TRANSPARENT),
+        };
+        ctx.load_texture("mimir-icon", image, egui::TextureOptions::LINEAR)
+    })
+    .id()
+}
+
+fn update_bubble(ctx: &Context, state: &mut UiState, actions: &mut Vec<Action>, settings_changed: &mut bool) {
+    let Some(outcome) = state.update_bubble.clone() else {
+        return;
+    };
+    let icon = mimir_icon(ctx, &mut state.about_icon);
+    let mut close = false;
+    egui::Area::new(egui::Id::unique("mimir-update-bubble"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -18.0))
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                ui.set_width(330.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Image::new((icon, egui::vec2(40.0, 40.0))));
+                    ui.vertical(|ui| {
+                        match &outcome {
+                            crate::update::Outcome::Available(release) => {
+                                ui.label(RichText::new(format!("Mimir {} is available", release.version)).strong());
+                                ui.label(RichText::new(format!("You have {}{}", env!("CARGO_PKG_VERSION"), if release.date.is_empty() { String::new() } else { format!(". Released {}", release.date) })).small().weak());
+                            },
+                            crate::update::Outcome::Current => {
+                                ui.label(RichText::new("Mimir is up to date").strong());
+                                ui.label(RichText::new(format!("You have the newest version, {}.", env!("CARGO_PKG_VERSION"))).small().weak());
+                            },
+                            crate::update::Outcome::Failed(reason) => {
+                                ui.label(RichText::new("Could not check for updates").strong());
+                                ui.label(RichText::new(reason).small().weak());
+                            },
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if ui.small_button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                if let crate::update::Outcome::Available(release) = &outcome {
+                    if !release.notes.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("What's new").small().strong());
+                        for note in release.notes.iter().take(6) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("-").small());
+                                ui.label(RichText::new(note).small());
+                            });
+                        }
+                        if release.notes.len() > 6 {
+                            ui.label(RichText::new(format!("and {} more on the download page", release.notes.len() - 6)).small().weak());
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(RichText::new("Download").strong()).clicked() {
+                            actions.push(Action::GoNewTab(release.page.clone()));
+                            close = true;
+                        }
+                        if ui.button("Later").clicked() {
+                            close = true;
+                        }
+                        if ui.button("Skip This Version").clicked() {
+                            state.settings.skip_version = release.version.clone();
+                            *settings_changed = true;
+                            close = true;
+                        }
+                    });
+                }
+            });
+        });
+    if close {
+        state.update_bubble = None;
+    }
+}
+
 fn home_dir() -> String {
     std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| "/".into())
 }
@@ -1803,6 +1890,12 @@ fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<Str
         ui.add_space(4.0);
         changed |= ui.checkbox(&mut settings.servo_devtools, "Let Firefox's developer tools connect to Servo tabs").changed();
         ui.label(RichText::new(format!("Takes effect after restarting Mimir. Servo then listens on localhost port {} and asks before a connection is allowed. Chromium tabs always have developer tools (F12).", crate::instance::devtools_port())).small());
+
+        ui.add_space(18.0);
+        ui.label(RichText::new("Updates").strong().size(16.0));
+        ui.add_space(4.0);
+        changed |= ui.checkbox(&mut settings.auto_update, "Check for new versions of Mimir once a day").changed();
+        ui.label(RichText::new("Mimir asks the Mimir website whether a newer version exists. Nothing about you or your browsing is sent. Help > Check for Updates checks now.").small());
 
         ui.add_space(24.0);
         if ui.button("Restore All Settings to Default").clicked() {
@@ -2562,6 +2655,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 if item(ui, "Keyboard Shortcuts", "") {
                     actions.push(Action::OpenInternal(browser::Internal::Shortcuts));
                 }
+                if item(ui, "Check for Updates...", "") {
+                    actions.push(Action::CheckUpdates);
+                }
                 if item(ui, "About Mimir", "") {
                     state.about_open = true;
                 }
@@ -2754,6 +2850,10 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     if state.focus_location {
                         field.request_focus();
                         state.focus_location = false;
+                        let length = state.location.chars().count();
+                        let mut edit = egui::text_edit::TextEditState::load(ui.ctx(), location_id).unwrap_or_default();
+                        edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(length))));
+                        edit.store(ui.ctx(), location_id);
                     }
                     state.editing = field.has_focus();
                     if field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
@@ -3242,6 +3342,19 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
 
     draw_controls(ctx, browser, top, state.page_origin.map(|origin| origin.x).unwrap_or(0.0));
     handle_drag(ctx, browser, state, &mut actions, &infos);
+    if let Some((outcome, manual)) = crate::update::take() {
+        let show = match &outcome {
+            crate::update::Outcome::Available(release) => manual || release.version != state.settings.skip_version,
+            _ => manual,
+        };
+        if show {
+            state.update_bubble = Some(outcome);
+        }
+    }
+    update_bubble(ctx, state, &mut actions, &mut settings_changed);
+    if settings_changed {
+        let _ = state.settings.save();
+    }
     draw_page_menu(ctx, browser, top, state, &mut actions, active_index);
     match download_anchor {
         Some(anchor) if state.downloads_open => draw_downloads_popup(ctx, state, &mut actions, anchor),
@@ -3344,16 +3457,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            let icon = state.about_icon.get_or_insert_with(|| {
-                let decoded = image::load_from_memory(include_bytes!("../assets/icons/mimir-256.png")).map(|image| image.to_rgba8()).ok();
-                let image = match decoded {
-                    Some(rgba) => egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()),
-                    None => egui::ColorImage::filled([1, 1], egui::Color32::TRANSPARENT),
-                };
-                ctx.load_texture("mimir-about-icon", image, egui::TextureOptions::LINEAR)
-            });
+            let icon = mimir_icon(ctx, &mut state.about_icon);
             ui.vertical_centered(|ui| {
-                ui.add(egui::Image::new((icon.id(), egui::vec2(112.0, 112.0))));
+                ui.add(egui::Image::new((icon, egui::vec2(112.0, 112.0))));
             });
             ui.add_space(4.0);
             ui.heading(format!("Mimir {}", env!("CARGO_PKG_VERSION")));

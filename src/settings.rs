@@ -64,6 +64,8 @@ pub struct Settings {
     pub folder_panel: bool,
     pub auto_close: bool,
     pub minimap: bool,
+    pub auto_update: bool,
+    pub skip_version: String,
     pub servo_devtools: bool,
 }
 
@@ -72,7 +74,7 @@ impl Default for Settings {
         Self {
             home: "https://duckduckgo.com/".into(),
             startup: Startup::Home,
-            new_tab: NewTab::Blank,
+            new_tab: NewTab::Home,
             engine: "DuckDuckGo".into(),
             custom_search: String::new(),
             theme: Theme::System,
@@ -97,6 +99,8 @@ impl Default for Settings {
             folder_panel: true,
             auto_close: true,
             minimap: false,
+            auto_update: true,
+            skip_version: String::new(),
             servo_devtools: false,
         }
     }
@@ -181,6 +185,8 @@ impl Settings {
                 "folder_panel" => settings.folder_panel = flag,
                 "auto_close" => settings.auto_close = flag,
                 "minimap" => settings.minimap = flag,
+                "auto_update" => settings.auto_update = flag,
+                "skip_version" => settings.skip_version = value.to_string(),
                 "servo_devtools" => settings.servo_devtools = flag,
                 _ => {},
             }
@@ -202,7 +208,7 @@ impl Settings {
         };
         let text = format!(
             "home = {}\nstartup = {}\nnew_tab = {}\nsearch_engine = {}\ncustom_search = {}\ntheme = {}\nscale = {:.2}\n\
-             menu_bar = {}\nbookmarks_bar = {}\ntabs_below = {}\nshow_back_forward = {}\nshow_reload = {}\nshow_home = {}\nshow_star = {}\ndownload_dir = {}\nask_downloads = {}\ntab_width = {}\nindent = {}\nautocomplete = {}\nindent_guides = {}\nautosave = {}\nautosave_leave = {}\nremember_files = {}\nworkspace = {}\nfolder_panel = {}\nauto_close = {}\nminimap = {}\nservo_devtools = {}\n",
+             menu_bar = {}\nbookmarks_bar = {}\ntabs_below = {}\nshow_back_forward = {}\nshow_reload = {}\nshow_home = {}\nshow_star = {}\ndownload_dir = {}\nask_downloads = {}\ntab_width = {}\nindent = {}\nautocomplete = {}\nindent_guides = {}\nautosave = {}\nautosave_leave = {}\nremember_files = {}\nworkspace = {}\nfolder_panel = {}\nauto_close = {}\nminimap = {}\nauto_update = {}\nskip_version = {}\nservo_devtools = {}\n",
             self.home.trim(),
             startup,
             if self.new_tab == NewTab::Home { "home" } else { "blank" },
@@ -230,6 +236,8 @@ impl Settings {
             self.folder_panel,
             self.auto_close,
             self.minimap,
+            self.auto_update,
+            self.skip_version.trim(),
             self.servo_devtools,
         );
         write_atomic(&dir.join("settings.conf"), &text)

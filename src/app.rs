@@ -731,6 +731,14 @@ impl Running {
         }
         let Running { browser, window_context, egui, ui: state, top_px, page_rect, page_visible, title, started, snapshot, mouse, test_steps, test_pause, test_shot, .. } = self;
         browser.poll_chromium();
+        if state.settings.auto_update
+            && crate::instance::primary()
+            && !crate::instance::private()
+            && crate::update::due(Duration::from_secs(24 * 3600), Duration::from_secs(12), *started)
+        {
+            let wake = egui.egui_ctx.clone();
+            crate::update::check(false, Arc::new(move || wake.request_repaint()));
+        }
         browser.poll_tools(&egui.egui_ctx);
         if state.settings.remember_files && crate::instance::primary() && !crate::instance::private() {
             crate::editor_session::maybe_save(browser);
@@ -1225,7 +1233,10 @@ impl Running {
             match action {
                 Action::NewTab => {
                     if state.settings.new_tab == NewTab::Home {
-                        browser.open_tab(state.settings.home_url());
+                        let home = state.settings.home_url();
+                        state.location = browser::display_url(&home);
+                        browser.open_tab(home);
+                        state.focus_location = true;
                     } else {
                         browser.open_tab(browser::blank());
                         state.focus_location = true;
@@ -1343,6 +1354,10 @@ impl Running {
                 },
                 Action::DockNav(side, step) => browser.dock_navigate(side, step),
                 Action::MoveTab(from, to) => browser.move_tab(from, to),
+                Action::CheckUpdates => {
+                    let wake = egui.egui_ctx.clone();
+                    crate::update::check(true, Arc::new(move || wake.request_repaint()));
+                },
                 Action::Undock(side) => {
                     browser.undock(side);
                     state.dock_focus = None;

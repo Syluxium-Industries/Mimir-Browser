@@ -29,6 +29,7 @@ mod termview;
 mod texttools;
 mod theme;
 mod ui;
+mod update;
 mod workspace;
 mod zoom;
 
