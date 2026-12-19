@@ -1,0 +1,984 @@
+// Copyright (c) 2026 Syluxium Industries
+// SPDX-License-Identifier: MPL-2.0
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use egui::RichText;
+use tokio::sync::oneshot;
+
+static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+pub fn runtime() -> &'static tokio::runtime::Runtime {
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("mimir-net")
+            .enable_all()
+            .build()
+            .expect("could not start the network runtime")
+    })
+}
+
+pub fn init(wake: Arc<dyn Fn() + Send + Sync>) {
+    if let Ok(mut slot) = WAKE.lock() {
+        *slot = Some(wake);
+    }
+}
+
+pub fn wake() {
+    let wake = WAKE.lock().ok().and_then(|slot| slot.clone());
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Protocol {
+    Ssh,
+    Telnet,
+    Raw,
+    Serial,
+    Local,
+    Sftp,
+    Ftp,
+    Ftps,
+}
+
+impl Protocol {
+    pub const TERMINAL: [Protocol; 5] = [Protocol::Ssh, Protocol::Telnet, Protocol::Raw, Protocol::Serial, Protocol::Local];
+    pub const FILES: [Protocol; 3] = [Protocol::Sftp, Protocol::Ftp, Protocol::Ftps];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Protocol::Ssh => "SSH",
+            Protocol::Telnet => "Telnet",
+            Protocol::Raw => "Raw TCP",
+            Protocol::Serial => "Serial",
+            Protocol::Local => "Local shell",
+            Protocol::Sftp => "SFTP",
+            Protocol::Ftp => "FTP",
+            Protocol::Ftps => "FTPS (FTP over TLS)",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Protocol::Ssh => "ssh",
+            Protocol::Telnet => "telnet",
+            Protocol::Raw => "raw",
+            Protocol::Serial => "serial",
+            Protocol::Local => "local",
+            Protocol::Sftp => "sftp",
+            Protocol::Ftp => "ftp",
+            Protocol::Ftps => "ftps",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Protocol> {
+        Protocol::TERMINAL.into_iter().chain(Protocol::FILES).find(|protocol| protocol.key() == key)
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Protocol::Ssh | Protocol::Sftp => 22,
+            Protocol::Telnet | Protocol::Raw => 23,
+            Protocol::Ftp | Protocol::Ftps => 21,
+            Protocol::Serial | Protocol::Local => 0,
+        }
+    }
+
+    pub fn is_files(self) -> bool {
+        Protocol::FILES.contains(&self)
+    }
+
+    fn networked(self) -> bool {
+        !matches!(self, Protocol::Serial | Protocol::Local)
+    }
+
+    fn has_user(self) -> bool {
+        matches!(self, Protocol::Ssh | Protocol::Sftp | Protocol::Ftp | Protocol::Ftps)
+    }
+
+    fn uses_ssh(self) -> bool {
+        matches!(self, Protocol::Ssh | Protocol::Sftp)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Enter {
+    Cr,
+    Lf,
+    CrLf,
+}
+
+impl Enter {
+    pub fn bytes(self) -> &'static [u8] {
+        match self {
+            Enter::Cr => b"\r",
+            Enter::Lf => b"\n",
+            Enter::CrLf => b"\r\n",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Enter::Cr => "cr",
+            Enter::Lf => "lf",
+            Enter::CrLf => "crlf",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Parity {
+    None,
+    Even,
+    Odd,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Flow {
+    None,
+    Software,
+    Hardware,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Profile {
+    pub name: String,
+    pub protocol: Protocol,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub key: String,
+    pub path: String,
+    pub active: bool,
+    pub device: String,
+    pub baud: u32,
+    pub data_bits: u8,
+    pub parity: Parity,
+    pub stop_bits: u8,
+    pub flow: Flow,
+    pub enter: Enter,
+    pub echo: bool,
+    pub hex: bool,
+}
+
+impl Profile {
+    pub fn new(protocol: Protocol) -> Self {
+        Self {
+            name: String::new(),
+            protocol,
+            host: String::new(),
+            port: protocol.default_port(),
+            user: String::new(),
+            key: String::new(),
+            path: String::new(),
+            active: false,
+            device: String::new(),
+            baud: 115_200,
+            data_bits: 8,
+            parity: Parity::None,
+            stop_bits: 1,
+            flow: Flow::None,
+            enter: Enter::Cr,
+            echo: false,
+            hex: false,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        if !self.name.trim().is_empty() {
+            return self.name.trim().to_string();
+        }
+        match self.protocol {
+            Protocol::Local => "Local Shell".into(),
+            Protocol::Serial => {
+                let device = self.device.rsplit('/').next().unwrap_or(&self.device);
+                format!("{device} {}", self.baud)
+            },
+            _ => {
+                let host = self.host.trim();
+                let user = self.user.trim();
+                if user.is_empty() { host.to_string() } else { format!("{user}@{host}") }
+            },
+        }
+    }
+
+    pub fn address(&self) -> String {
+        match self.protocol {
+            Protocol::Local => String::new(),
+            Protocol::Serial => format!("serial:{}?baud={}", self.device, self.baud),
+            _ => {
+                let user = if self.user.trim().is_empty() { String::new() } else { format!("{}@", self.user.trim()) };
+                let host = self.host.trim();
+                let host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
+                let port = if self.port == self.protocol.default_port() || self.port == 0 { String::new() } else { format!(":{}", self.port) };
+                format!("{}://{user}{host}{port}", self.protocol.key())
+            },
+        }
+    }
+
+    pub fn from_url(text: &str) -> Option<(Profile, Option<String>)> {
+        let text = text.trim();
+        let (scheme, _) = text.split_once(':')?;
+        let protocol = match scheme.to_ascii_lowercase().as_str() {
+            "ssh" => Protocol::Ssh,
+            "telnet" => Protocol::Telnet,
+            "raw" => Protocol::Raw,
+            "sftp" => Protocol::Sftp,
+            "ftp" => Protocol::Ftp,
+            "ftps" => Protocol::Ftps,
+            "serial" => Protocol::Serial,
+            _ => return None,
+        };
+        let mut profile = Profile::new(protocol);
+        if protocol == Protocol::Serial {
+            let rest = &text[scheme.len() + 1..];
+            let rest = rest.trim_start_matches("//");
+            let (device, query) = rest.split_once('?').unwrap_or((rest, ""));
+            profile.device = decode(device);
+            for pair in query.split('&') {
+                if let Some(("baud", value)) = pair.split_once('=') {
+                    if let Ok(baud) = value.parse() {
+                        profile.baud = baud;
+                    }
+                }
+            }
+            return (!profile.device.is_empty()).then_some((profile, None));
+        }
+        let url = url::Url::parse(text).ok()?;
+        let host = url.host_str()?.trim_start_matches('[').trim_end_matches(']').to_string();
+        if host.is_empty() {
+            return None;
+        }
+        profile.host = host;
+        profile.port = url.port().unwrap_or(protocol.default_port());
+        profile.user = decode(url.username());
+        if protocol.is_files() {
+            let path = decode(url.path());
+            if path != "/" || protocol != Protocol::Sftp {
+                profile.path = path;
+            }
+            if profile.path == "/" && protocol == Protocol::Sftp {
+                profile.path.clear();
+            }
+        }
+        let password = url.password().map(decode);
+        Some((profile, password))
+    }
+}
+
+fn decode(text: &str) -> String {
+    percent_encoding::percent_decode_str(text).decode_utf8_lossy().into_owned()
+}
+
+fn sessions_path() -> Option<PathBuf> {
+    crate::settings::config_dir().map(|dir| dir.join("sessions"))
+}
+
+pub fn load_sessions() -> Vec<Profile> {
+    let Some(text) = sessions_path().and_then(|path| std::fs::read_to_string(path).ok()) else {
+        return Vec::new();
+    };
+    let mut sessions = Vec::new();
+    for block in text.split("\n\n") {
+        let mut profile = Profile::new(Protocol::Ssh);
+        let mut valid = false;
+        for line in block.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.to_string();
+            match key.trim() {
+                "name" => profile.name = value,
+                "protocol" => {
+                    if let Some(protocol) = Protocol::from_key(&value) {
+                        profile.protocol = protocol;
+                        valid = true;
+                    }
+                },
+                "host" => profile.host = value,
+                "port" => profile.port = value.parse().unwrap_or(profile.port),
+                "user" => profile.user = value,
+                "key" => profile.key = value,
+                "path" => profile.path = value,
+                "active" => profile.active = value == "1",
+                "device" => profile.device = value,
+                "baud" => profile.baud = value.parse().unwrap_or(profile.baud),
+                "data_bits" => profile.data_bits = value.parse().unwrap_or(8),
+                "parity" => {
+                    profile.parity = match value.as_str() {
+                        "even" => Parity::Even,
+                        "odd" => Parity::Odd,
+                        _ => Parity::None,
+                    }
+                },
+                "stop_bits" => profile.stop_bits = value.parse().unwrap_or(1),
+                "flow" => {
+                    profile.flow = match value.as_str() {
+                        "software" => Flow::Software,
+                        "hardware" => Flow::Hardware,
+                        _ => Flow::None,
+                    }
+                },
+                "enter" => {
+                    profile.enter = match value.as_str() {
+                        "lf" => Enter::Lf,
+                        "crlf" => Enter::CrLf,
+                        _ => Enter::Cr,
+                    }
+                },
+                "echo" => profile.echo = value == "1",
+                "hex" => profile.hex = value == "1",
+                _ => {},
+            }
+        }
+        if valid && !profile.name.trim().is_empty() {
+            sessions.push(profile);
+        }
+    }
+    sessions
+}
+
+pub fn save_sessions(sessions: &[Profile]) -> Result<(), String> {
+    let path = sessions_path().ok_or("no configuration folder")?;
+    let clean = |text: &str| text.replace(['\n', '\r'], " ");
+    let mut out = String::new();
+    for profile in sessions {
+        let parity = match profile.parity {
+            Parity::None => "none",
+            Parity::Even => "even",
+            Parity::Odd => "odd",
+        };
+        let flow = match profile.flow {
+            Flow::None => "none",
+            Flow::Software => "software",
+            Flow::Hardware => "hardware",
+        };
+        out.push_str(&format!(
+            "name={}\nprotocol={}\nhost={}\nport={}\nuser={}\nkey={}\npath={}\nactive={}\ndevice={}\nbaud={}\ndata_bits={}\nparity={parity}\nstop_bits={}\nflow={flow}\nenter={}\necho={}\nhex={}\n\n",
+            clean(&profile.name),
+            profile.protocol.key(),
+            clean(&profile.host),
+            profile.port,
+            clean(&profile.user),
+            clean(&profile.key),
+            clean(&profile.path),
+            u8::from(profile.active),
+            clean(&profile.device),
+            profile.baud,
+            profile.data_bits,
+            profile.stop_bits,
+            profile.enter.key(),
+            u8::from(profile.echo),
+            u8::from(profile.hex),
+        ));
+    }
+    crate::settings::write_atomic(&path, &out)
+}
+
+pub fn home() -> PathBuf {
+    std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+}
+
+pub fn expand_home(text: &str) -> PathBuf {
+    if let Some(rest) = text.strip_prefix("~/") {
+        home().join(rest)
+    } else if text == "~" {
+        home()
+    } else {
+        PathBuf::from(text)
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct HostConfig {
+    pub host_name: Option<String>,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+    pub identity_files: Vec<PathBuf>,
+}
+
+fn pattern_matches(pattern: &str, text: &str) -> bool {
+    fn inner(pattern: &[char], text: &[char]) -> bool {
+        match pattern.first() {
+            None => text.is_empty(),
+            Some('*') => (0..=text.len()).any(|skip| inner(&pattern[1..], &text[skip..])),
+            Some('?') => !text.is_empty() && inner(&pattern[1..], &text[1..]),
+            Some(c) => text.first().is_some_and(|t| t.eq_ignore_ascii_case(c)) && inner(&pattern[1..], &text[1..]),
+        }
+    }
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    inner(&pattern, &text)
+}
+
+pub fn ssh_config(alias: &str) -> HostConfig {
+    let mut config = HostConfig::default();
+    let path = home().join(".ssh/config");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return config;
+    };
+    let mut applies = true;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = match line.split_once(|c: char| c.is_whitespace() || c == '=') {
+            Some((key, value)) => (key.to_ascii_lowercase(), value.trim().trim_start_matches('=').trim().trim_matches('"').to_string()),
+            None => continue,
+        };
+        match key.as_str() {
+            "host" => {
+                let mut matched = false;
+                let mut negated = false;
+                for pattern in value.split_whitespace() {
+                    if let Some(pattern) = pattern.strip_prefix('!') {
+                        if pattern_matches(pattern, alias) {
+                            negated = true;
+                        }
+                    } else if pattern_matches(pattern, alias) {
+                        matched = true;
+                    }
+                }
+                applies = matched && !negated;
+            },
+            "match" => applies = false,
+            _ if !applies => {},
+            "hostname" if config.host_name.is_none() => config.host_name = Some(value.replace("%h", alias)),
+            "user" if config.user.is_none() => config.user = Some(value),
+            "port" if config.port.is_none() => config.port = value.parse().ok(),
+            "identityfile" => config.identity_files.push(expand_home(&value)),
+            _ => {},
+        }
+    }
+    config
+}
+
+pub enum Ask {
+    HostKey { host: String, algorithm: String, fingerprint: String, changed: bool },
+    Secret { title: String, prompt: String, echo: bool },
+    Certificate { host: String, fingerprint: String, problem: String },
+}
+
+pub struct Question {
+    pub ask: Ask,
+    pub reply: Option<oneshot::Sender<Option<String>>>,
+    pub text: String,
+    focused: bool,
+}
+
+impl Question {
+    pub fn new(ask: Ask, reply: oneshot::Sender<Option<String>>) -> Self {
+        Self { ask, reply: Some(reply), text: String::new(), focused: false }
+    }
+
+    fn answer(&mut self, value: Option<String>) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(value);
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut reply: Option<Option<String>> = None;
+        let error = ui.visuals().error_fg_color;
+        egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+            ui.set_max_width(560.0);
+            match &self.ask {
+                Ask::HostKey { host, algorithm, fingerprint, changed } => {
+                    let changed = *changed;
+                    if changed {
+                        ui.label(RichText::new("WARNING: the host key has changed!").heading().color(error));
+                        ui.add_space(4.0);
+                        ui.label(format!(
+                            "The key that {host} sent does not match the one saved in your known hosts file. \
+                             Someone could be intercepting the connection, or the server was reinstalled."
+                        ));
+                    } else {
+                        ui.heading("Unknown host");
+                        ui.add_space(4.0);
+                        ui.label(format!("This is the first connection to {host}. Check that the fingerprint is the server's before you trust it."));
+                    }
+                    ui.add_space(8.0);
+                    egui::Grid::new(egui::Id::unique("mimir-host-key")).num_columns(2).show(ui, |ui| {
+                        ui.label("Key type");
+                        ui.monospace(algorithm.as_str());
+                        ui.end_row();
+                        ui.label("Fingerprint");
+                        ui.add(egui::Label::new(RichText::new(fingerprint.as_str()).monospace()).selectable(true));
+                        ui.end_row();
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let save = if changed { "Replace Saved Key and Connect" } else { "Trust and Save" };
+                        if ui.button(save).clicked() {
+                            reply = Some(Some("save".into()));
+                        }
+                        if ui.button("Connect Once").clicked() {
+                            reply = Some(Some("once".into()));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            reply = Some(None);
+                        }
+                    });
+                },
+                Ask::Certificate { host, fingerprint, problem } => {
+                    ui.label(RichText::new("Untrusted certificate").heading().color(error));
+                    ui.add_space(4.0);
+                    ui.label(format!("The TLS certificate of {host} could not be verified: {problem}"));
+                    ui.add_space(8.0);
+                    ui.label("SHA-256 fingerprint");
+                    ui.add(egui::Label::new(RichText::new(fingerprint.as_str()).monospace()).selectable(true));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Trust This Certificate").clicked() {
+                            reply = Some(Some("save".into()));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            reply = Some(None);
+                        }
+                    });
+                },
+                Ask::Secret { title, prompt, echo } => {
+                    ui.heading(title.as_str());
+                    ui.add_space(4.0);
+                    ui.label(prompt.as_str());
+                    ui.add_space(6.0);
+                    let field = ui.add(egui::TextEdit::singleline(&mut self.text).password(!*echo).desired_width(320.0));
+                    if !self.focused {
+                        field.request_focus();
+                        self.focused = true;
+                    }
+                    let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() || enter {
+                            let text = std::mem::take(&mut self.text);
+                            reply = Some(Some(text));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            reply = Some(None);
+                        }
+                    });
+                },
+            }
+        });
+        match reply {
+            Some(value) => {
+                self.answer(value);
+                true
+            },
+            None => false,
+        }
+    }
+}
+
+impl Drop for Question {
+    fn drop(&mut self) {
+        self.answer(None);
+    }
+}
+
+pub type Asker = Arc<dyn Fn(Ask) -> oneshot::Receiver<Option<String>> + Send + Sync>;
+
+pub struct Form {
+    pub profile: Profile,
+    pub password: String,
+    sessions: Vec<Profile>,
+    selected: Option<usize>,
+    ports: Vec<String>,
+    message: Option<String>,
+    files: bool,
+    custom_baud: bool,
+}
+
+pub enum FormAction {
+    Connect,
+}
+
+const BAUDS: [u32; 15] = [300, 1200, 2400, 4800, 9600, 14_400, 19_200, 38_400, 57_600, 115_200, 230_400, 460_800, 921_600, 1_000_000, 2_000_000];
+
+impl Form {
+    pub fn new(files: bool, profile: Option<Profile>) -> Self {
+        let profile = profile.unwrap_or_else(|| Profile::new(if files { Protocol::Sftp } else { Protocol::Ssh }));
+        let custom_baud = !BAUDS.contains(&profile.baud);
+        let mut form = Self {
+            profile,
+            password: String::new(),
+            sessions: load_sessions().into_iter().filter(|session| session.protocol.is_files() == files).collect(),
+            selected: None,
+            ports: Vec::new(),
+            message: None,
+            files,
+            custom_baud,
+        };
+        form.refresh_ports();
+        form
+    }
+
+    fn refresh_ports(&mut self) {
+        self.ports = serialport::available_ports().map(|ports| ports.into_iter().map(|port| port.port_name).collect()).unwrap_or_default();
+        self.ports.sort();
+        if self.profile.device.is_empty() {
+            if let Some(first) = self.ports.first() {
+                self.profile.device = first.clone();
+            }
+        }
+    }
+
+    fn save_session(&mut self) {
+        if self.profile.name.trim().is_empty() {
+            self.profile.name = self.profile.label();
+        }
+        let mut all = load_sessions();
+        match all.iter().position(|session| session.name == self.profile.name) {
+            Some(index) => all[index] = self.profile.clone(),
+            None => all.push(self.profile.clone()),
+        }
+        all.sort_by_key(|session| session.name.to_lowercase());
+        self.message = Some(match save_sessions(&all) {
+            Ok(()) => format!("Saved \u{201c}{}\u{201d}.", self.profile.name),
+            Err(error) => format!("Could not save the session: {error}"),
+        });
+        self.sessions = all.into_iter().filter(|session| session.protocol.is_files() == self.files).collect();
+        self.selected = self.sessions.iter().position(|session| session.name == self.profile.name);
+    }
+
+    fn delete_session(&mut self, name: &str) {
+        let all: Vec<Profile> = load_sessions().into_iter().filter(|session| session.name != name).collect();
+        if let Err(error) = save_sessions(&all) {
+            self.message = Some(format!("Could not save the sessions: {error}"));
+        }
+        self.sessions = all.into_iter().filter(|session| session.protocol.is_files() == self.files).collect();
+        self.selected = None;
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, error: Option<&str>) -> Option<FormAction> {
+        let mut action = None;
+        let width = ui.available_width().min(860.0);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(width);
+                ui.add_space(24.0);
+                ui.heading(if self.files { "New File Transfer" } else { "New Terminal" });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(if self.files {
+                        "Browse and transfer files over SFTP, FTP or FTPS."
+                    } else {
+                        "Open a shell on this computer, or connect over SSH, Telnet, raw TCP or a serial port."
+                    })
+                    .weak(),
+                );
+                if !self.files {
+                    ui.add_space(10.0);
+                    if ui.button("Open a Local Shell").clicked() {
+                        self.profile = Profile::new(Protocol::Local);
+                        action = Some(FormAction::Connect);
+                    }
+                }
+                ui.add_space(16.0);
+            });
+            if let Some(error) = error {
+                ui.vertical_centered(|ui| {
+                    ui.set_max_width(width);
+                    ui.label(RichText::new(error).color(ui.visuals().error_fg_color));
+                    ui.add_space(8.0);
+                });
+            }
+            let left = ((ui.available_width() - width) / 2.0).max(0.0);
+            ui.horizontal_top(|ui| {
+                ui.add_space(left);
+                ui.vertical(|ui| {
+                    ui.set_width(220.0);
+                    ui.label(RichText::new("Saved sessions").strong());
+                    ui.add_space(4.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_min_height(260.0);
+                        ui.set_width(200.0);
+                        if self.sessions.is_empty() {
+                            ui.label(RichText::new("None yet. Fill in the form and choose Save.").weak());
+                        }
+                        let mut chosen = None;
+                        let mut connect = false;
+                        let mut delete = None;
+                        for (index, session) in self.sessions.iter().enumerate() {
+                            let response = ui.selectable_label(self.selected == Some(index), &session.name).on_hover_text(session.address());
+                            if response.clicked() {
+                                chosen = Some(index);
+                            }
+                            if response.double_clicked() {
+                                chosen = Some(index);
+                                connect = true;
+                            }
+                            response.context_menu(|ui| {
+                                if ui.button("Connect").clicked() {
+                                    chosen = Some(index);
+                                    connect = true;
+                                    ui.close();
+                                }
+                                if ui.button("Delete").clicked() {
+                                    delete = Some(session.name.clone());
+                                    ui.close();
+                                }
+                            });
+                        }
+                        if let Some(index) = chosen {
+                            self.selected = Some(index);
+                            self.profile = self.sessions[index].clone();
+                            self.password.clear();
+                            self.custom_baud = !BAUDS.contains(&self.profile.baud);
+                            if connect {
+                                action = Some(FormAction::Connect);
+                            }
+                        }
+                        if let Some(name) = delete {
+                            self.delete_session(&name);
+                        }
+                    });
+                });
+                ui.add_space(24.0);
+                ui.vertical(|ui| {
+                    ui.set_width((width - 260.0).max(360.0));
+                    if self.fields(ui) {
+                        action = Some(FormAction::Connect);
+                    }
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(RichText::new("Connect").strong()).min_size(egui::vec2(110.0, 28.0))).clicked() {
+                            action = Some(FormAction::Connect);
+                        }
+                        ui.add_space(12.0);
+                        ui.label("Name");
+                        let hint = self.profile.label();
+                        ui.add(egui::TextEdit::singleline(&mut self.profile.name).hint_text(hint).desired_width(150.0));
+                        if ui.button("Save Session").clicked() {
+                            self.save_session();
+                        }
+                    });
+                    if let Some(message) = &self.message {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(message).weak());
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Passwords are never saved. Mimir asks for them when it connects.").small().weak());
+                });
+            });
+        });
+        if action.is_some() && self.profile.protocol.networked() && self.profile.host.trim().is_empty() {
+            self.message = Some("Enter a host name or address first.".into());
+            return None;
+        }
+        if action.is_some() && self.profile.protocol == Protocol::Serial && self.profile.device.trim().is_empty() {
+            self.message = Some("Choose a serial port first.".into());
+            return None;
+        }
+        action
+    }
+
+    fn fields(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut submit = false;
+        let protocols: &[Protocol] = if self.files { &Protocol::FILES } else { &Protocol::TERMINAL };
+        let profile = &mut self.profile;
+        egui::Grid::new(egui::Id::unique(("mimir-connect", self.files))).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label("Protocol");
+            let before = profile.protocol;
+            egui::ComboBox::from_id_salt("mimir-protocol").selected_text(profile.protocol.label()).width(220.0).show_ui(ui, |ui| {
+                for protocol in protocols {
+                    ui.selectable_value(&mut profile.protocol, *protocol, protocol.label());
+                }
+            });
+            if before != profile.protocol && (profile.port == before.default_port() || profile.port == 0) {
+                profile.port = profile.protocol.default_port();
+            }
+            ui.end_row();
+            let enter_pressed = |response: &egui::Response, ui: &egui::Ui| response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            match profile.protocol {
+                Protocol::Local => {
+                    ui.label("");
+                    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+                    ui.label(RichText::new(format!("Runs {shell} on this computer.")).weak());
+                    ui.end_row();
+                },
+                Protocol::Serial => {
+                    ui.label("Port");
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("mimir-serial-port")
+                            .selected_text(if profile.device.is_empty() { "None found" } else { profile.device.as_str() })
+                            .width(220.0)
+                            .show_ui(ui, |ui| {
+                                for port in &self.ports {
+                                    ui.selectable_value(&mut profile.device, port.clone(), port);
+                                }
+                            });
+                        if ui.button("Refresh").clicked() {
+                            self.ports = serialport::available_ports().map(|ports| ports.into_iter().map(|port| port.port_name).collect()).unwrap_or_default();
+                            self.ports.sort();
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("");
+                    ui.add(egui::TextEdit::singleline(&mut profile.device).hint_text("or type a device path").desired_width(260.0));
+                    ui.end_row();
+                    ui.label("Baud rate");
+                    ui.horizontal(|ui| {
+                        let shown = if self.custom_baud { "Custom".to_string() } else { profile.baud.to_string() };
+                        egui::ComboBox::from_id_salt("mimir-baud").selected_text(shown).width(110.0).show_ui(ui, |ui| {
+                            for baud in BAUDS {
+                                if ui.selectable_label(!self.custom_baud && profile.baud == baud, baud.to_string()).clicked() {
+                                    profile.baud = baud;
+                                    self.custom_baud = false;
+                                }
+                            }
+                            if ui.selectable_label(self.custom_baud, "Custom").clicked() {
+                                self.custom_baud = true;
+                            }
+                        });
+                        if self.custom_baud {
+                            ui.add(egui::DragValue::new(&mut profile.baud).range(50..=12_000_000));
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Data bits");
+                    ui.horizontal(|ui| {
+                        for bits in [5u8, 6, 7, 8] {
+                            ui.radio_value(&mut profile.data_bits, bits, bits.to_string());
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Parity");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut profile.parity, Parity::None, "None");
+                        ui.radio_value(&mut profile.parity, Parity::Even, "Even");
+                        ui.radio_value(&mut profile.parity, Parity::Odd, "Odd");
+                    });
+                    ui.end_row();
+                    ui.label("Stop bits");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut profile.stop_bits, 1, "1");
+                        ui.radio_value(&mut profile.stop_bits, 2, "2");
+                    });
+                    ui.end_row();
+                    ui.label("Flow control");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut profile.flow, Flow::None, "None");
+                        ui.radio_value(&mut profile.flow, Flow::Software, "XON/XOFF");
+                        ui.radio_value(&mut profile.flow, Flow::Hardware, "RTS/CTS");
+                    });
+                    ui.end_row();
+                },
+                _ => {
+                    ui.label("Host");
+                    ui.horizontal(|ui| {
+                        let host = ui.add(egui::TextEdit::singleline(&mut profile.host).hint_text("name or address").desired_width(260.0));
+                        if enter_pressed(&host, ui) {
+                            submit = true;
+                        }
+                        ui.label("Port");
+                        ui.add(egui::DragValue::new(&mut profile.port).range(1..=65535));
+                    });
+                    ui.end_row();
+                    if profile.protocol.has_user() {
+                        ui.label("User");
+                        let hint = if profile.protocol.uses_ssh() {
+                            std::env::var("USER").unwrap_or_default()
+                        } else {
+                            "anonymous".to_string()
+                        };
+                        let user = ui.add(egui::TextEdit::singleline(&mut profile.user).hint_text(hint).desired_width(260.0));
+                        if enter_pressed(&user, ui) {
+                            submit = true;
+                        }
+                        ui.end_row();
+                        ui.label("Password");
+                        let password = ui.add(
+                            egui::TextEdit::singleline(&mut self.password)
+                                .password(true)
+                                .hint_text(if profile.protocol.uses_ssh() { "leave empty to use keys or be asked" } else { "leave empty to be asked" })
+                                .desired_width(260.0),
+                        );
+                        if enter_pressed(&password, ui) {
+                            submit = true;
+                        }
+                        ui.end_row();
+                    }
+                    if profile.protocol.uses_ssh() {
+                        ui.label("Key file");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut profile.key).hint_text("automatic (~/.ssh, ssh-agent)").desired_width(260.0));
+                            if ui.button("Browse...").clicked() {
+                                if let Some(path) = rfd::FileDialog::new().set_title("Choose a Private Key").set_directory(home().join(".ssh")).pick_file() {
+                                    profile.key = path.display().to_string();
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    if profile.protocol.is_files() {
+                        ui.label("Folder");
+                        ui.add(egui::TextEdit::singleline(&mut profile.path).hint_text("start folder (optional)").desired_width(260.0));
+                        ui.end_row();
+                    }
+                    if matches!(profile.protocol, Protocol::Ftp | Protocol::Ftps) {
+                        ui.label("");
+                        ui.checkbox(&mut profile.active, "Active mode (passive is the default)");
+                        ui.end_row();
+                    }
+                },
+            }
+            if matches!(profile.protocol, Protocol::Serial | Protocol::Raw) {
+                ui.label("Enter sends");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut profile.enter, Enter::Cr, "CR");
+                    ui.radio_value(&mut profile.enter, Enter::Lf, "LF");
+                    ui.radio_value(&mut profile.enter, Enter::CrLf, "CR+LF");
+                });
+                ui.end_row();
+                ui.label("");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut profile.echo, "Local echo");
+                    ui.checkbox(&mut profile.hex, "Show received bytes as hex");
+                });
+                ui.end_row();
+            }
+        });
+        submit
+    }
+}
+
+pub fn file_name(path: &Path) -> String {
+    path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_urls() {
+        let (profile, password) = Profile::from_url("sftp://anna:secret@example.org:2222/srv/www").unwrap();
+        assert_eq!(profile.protocol, Protocol::Sftp);
+        assert_eq!(profile.user, "anna");
+        assert_eq!(profile.port, 2222);
+        assert_eq!(profile.path, "/srv/www");
+        assert_eq!(password.as_deref(), Some("secret"));
+        let (profile, _) = Profile::from_url("telnet://router:2323").unwrap();
+        assert_eq!(profile.protocol, Protocol::Telnet);
+        assert_eq!(profile.port, 2323);
+        let (profile, _) = Profile::from_url("serial:/dev/ttyUSB0?baud=9600").unwrap();
+        assert_eq!(profile.device, "/dev/ttyUSB0");
+        assert_eq!(profile.baud, 9600);
+        assert!(Profile::from_url("https://example.org").is_none());
+    }
+
+    #[test]
+    fn matches_patterns() {
+        assert!(pattern_matches("*.example.org", "a.example.org"));
+        assert!(pattern_matches("web?", "web1"));
+        assert!(!pattern_matches("web?", "web12"));
+    }
+}

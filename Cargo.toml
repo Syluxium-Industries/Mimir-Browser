@@ -26,6 +26,16 @@ regex = "1.13"
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 two-face = { version = "0.5.3", default-features = false, features = ["syntect-default-fancy"] }
 cef = "158.1.1"
+alacritty_terminal = { version = "0.26", default-features = false }
+russh = "0.66"
+russh-sftp = "4.0"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+suppaftp = { version = "13.1", default-features = false, features = ["rustls-aws-lc-rs"] }
+rustls-platform-verifier = "0.7"
+sha2 = "0.10"
+jiff = "0.2"
+portable-pty = "0.9"
+serialport = "4.10"
 
 [profile.release]
 debug = 1

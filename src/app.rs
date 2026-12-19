@@ -71,6 +71,7 @@ pub struct Running {
     last_click: Option<(Instant, PhysicalPosition<f64>, u8, i32)>,
     held_link_click: Option<MouseButton>,
     test_steps: Vec<String>,
+    test_pause: Option<Instant>,
     repaint_at: Arc<Mutex<Option<Instant>>>,
 }
 
@@ -168,6 +169,12 @@ impl ApplicationHandler<Wake> for App {
                 let _ = proxy.send_event(Wake::Chromium);
             }
         }));
+        let remote_proxy = Mutex::new(self_proxy.clone());
+        crate::remote::init(Arc::new(move || {
+            if let Ok(proxy) = remote_proxy.lock() {
+                let _ = proxy.send_event(Wake::Chromium);
+            }
+        }));
         crate::downloads::init(Arc::new(move || {
             if let Ok(proxy) = download_proxy.lock() {
                 let _ = proxy.send_event(Wake::Chromium);
@@ -186,6 +193,12 @@ impl ApplicationHandler<Wake> for App {
             }
         } else if matches!(start.as_deref(), Some("about:settings" | "about:preferences" | "mimir:settings")) {
             browser.open_settings();
+        } else if let Some((profile, password)) = start.as_deref().and_then(crate::remote::Profile::from_url) {
+            if profile.protocol.is_files() {
+                browser.open_files(Some(profile), password);
+            } else {
+                browser.open_terminal(Some(profile), password);
+            }
         } else if let Some(first) = start.as_deref().and_then(|text| browser::address_to_url(text, &search)) {
             browser.open_tab(first);
         } else {
@@ -224,6 +237,7 @@ impl ApplicationHandler<Wake> for App {
             fullscreen_before: None,
             last_click: None,
             held_link_click: None,
+            test_pause: None,
             test_steps: std::env::var("MIMIR_TEST").map(|steps| steps.split(';').map(str::to_string).collect()).unwrap_or_default(),
             repaint_at,
         }));
@@ -567,8 +581,9 @@ impl Running {
             self.browser.page_fullscreen.set(on);
             self.ui.page_fullscreen = on;
         }
-        let Running { browser, window_context, egui, ui: state, top_px, page_visible, title, started, snapshot, mouse, test_steps, .. } = self;
+        let Running { browser, window_context, egui, ui: state, top_px, page_visible, title, started, snapshot, mouse, test_steps, test_pause, .. } = self;
         browser.poll_chromium();
+        browser.poll_tools(&egui.egui_ctx);
         if state.settings.autosave > 0 {
             for problem in browser.autosave(state.settings.autosave, false) {
                 state.notice = Some(problem);
@@ -702,8 +717,9 @@ impl Running {
         }
         let mut actions = frame.unwrap_or_default();
         if !test_steps.is_empty() {
-            let due = started.elapsed().as_secs() >= 6;
+            let due = started.elapsed().as_secs() >= 6 && test_pause.is_none_or(|until| Instant::now() >= until);
             if due {
+                *test_pause = None;
                 let step = test_steps.remove(0);
                 match step.split_once(':') {
                     Some(("find", text)) => {
@@ -741,6 +757,69 @@ impl Running {
                             }
                         }
                         browser.window.request_redraw();
+                    },
+                    Some(("sleep", millis)) => {
+                        *test_pause = millis.parse().ok().map(|millis| Instant::now() + Duration::from_millis(millis));
+                    },
+                    Some(("shot", path)) => *snapshot = Some(path.to_string()),
+                    Some(("key", combo)) => {
+                        let mut modifiers = egui::Modifiers::NONE;
+                        let mut key = None;
+                        for part in combo.split('+') {
+                            match part.to_lowercase().as_str() {
+                                "ctrl" => {
+                                    modifiers.ctrl = true;
+                                    modifiers.command = true;
+                                },
+                                "shift" => modifiers.shift = true,
+                                "alt" => modifiers.alt = true,
+                                _ => key = egui::Key::from_name(part),
+                            }
+                        }
+                        if let Some(key) = key {
+                            let input = egui.egui_winit.egui_input_mut();
+                            for pressed in [true, false] {
+                                input.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+                            }
+                        }
+                    },
+                    Some((kind @ ("press" | "move" | "release"), place)) => {
+                        if let Some((x, y)) = place.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))) {
+                            let ppp = egui.egui_ctx.pixels_per_point();
+                            let pos = egui::pos2(x / ppp, y / ppp);
+                            let input = egui.egui_winit.egui_input_mut();
+                            input.events.push(egui::Event::PointerMoved(pos));
+                            if kind != "move" {
+                                input.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: kind == "press", modifiers: egui::Modifiers::NONE });
+                            }
+                        }
+                    },
+                    Some(("wheel", spec)) => {
+                        let parts: Vec<f32> = spec.split(',').filter_map(|part| part.parse().ok()).collect();
+                        if let [x, y, lines] = parts[..] {
+                            let ppp = egui.egui_ctx.pixels_per_point();
+                            let pos = egui::pos2(x / ppp, y / ppp);
+                            let input = egui.egui_winit.egui_input_mut();
+                            input.events.push(egui::Event::PointerMoved(pos));
+                            input.events.push(egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Line,
+                                delta: egui::vec2(0.0, lines),
+                                phase: egui::TouchPhase::Move,
+                                source: egui::MouseWheelSource::Unknown,
+                                modifiers: egui::Modifiers::NONE,
+                            });
+                        }
+                    },
+                    Some(("tap", place)) => {
+                        if let Some((x, y)) = place.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))) {
+                            let ppp = egui.egui_ctx.pixels_per_point();
+                            let pos = egui::pos2(x / ppp, y / ppp);
+                            let input = egui.egui_winit.egui_input_mut();
+                            input.events.push(egui::Event::PointerMoved(pos));
+                            for pressed in [true, false] {
+                                input.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                            }
+                        }
                     },
                     Some(("ed", command)) => {
                         if let Some(mut editor) = browser.active_editor() {
@@ -818,6 +897,9 @@ impl Running {
                         "zoomout" => actions.push(Action::Zoom(-1)),
                         "next" => actions.push(Action::Find(1)),
                         "source" => actions.push(Action::ViewSource),
+                        "shell" => actions.push(Action::NewShell),
+                        "terminal" => actions.push(Action::NewTerminal),
+                        "files" => actions.push(Action::NewFileTransfer),
                         _ => {},
                     },
                 }
@@ -838,8 +920,15 @@ impl Running {
                 Action::OpenSettings => browser.open_settings(),
                 Action::Zoom(step) => match browser.active_editor() {
                     Some(mut editor) => editor.zoom(step),
-                    None => browser.zoom(step),
+                    None => {
+                        if !browser.zoom_tool(step) {
+                            browser.zoom(step);
+                        }
+                    },
                 },
+                Action::NewTerminal => browser.open_terminal(None, None),
+                Action::NewShell => browser.open_local_terminal(),
+                Action::NewFileTransfer => browser.open_files(None, None),
                 Action::Find(direction) => browser.find(&state.find_text, direction, state.find_case),
                 Action::EndFind => browser.end_find(),
                 Action::ViewSource => browser.view_source(),
@@ -925,6 +1014,12 @@ impl Running {
                         browser.open_settings();
                     } else if matches!(text.trim(), "about:downloads" | "mimir:downloads") {
                         browser.open_downloads();
+                    } else if let Some((profile, password)) = crate::remote::Profile::from_url(text.trim()) {
+                        if profile.protocol.is_files() {
+                            browser.open_files(Some(profile), password);
+                        } else {
+                            browser.open_terminal(Some(profile), password);
+                        }
                     } else if path.is_absolute() && path.is_file() {
                         if let Err(error) = browser.open_path(&path) {
                             state.notice = Some(error);
