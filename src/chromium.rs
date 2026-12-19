@@ -99,17 +99,19 @@ pub fn start(pump_due: Arc<Mutex<Option<Instant>>>, wake: Wake) -> Result<(), St
         return Ok(());
     }
     let runtime = runtime_dir().ok_or("Chromium's files were not found next to Mimir")?;
-    let cache = crate::bookmarks::data_dir().map(|dir| dir.join("chromium")).ok_or("no folder for Chromium's data was found")?;
+    let cache = crate::instance::chromium_dir().ok_or("no folder for Chromium's data was found")?;
     std::fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
     let runtime = runtime.to_string_lossy().into_owned();
+    let private = crate::instance::private();
+    let profile = if private { String::new() } else { cache.join("default").to_string_lossy().into_owned() };
     let settings = Settings {
         windowless_rendering_enabled: true as _,
         external_message_pump: true as _,
         resources_dir_path: runtime.as_str().into(),
         locales_dir_path: format!("{runtime}/locales").as_str().into(),
         root_cache_path: cache.to_string_lossy().as_ref().into(),
-        cache_path: cache.join("default").to_string_lossy().as_ref().into(),
-        persist_session_cookies: true as _,
+        cache_path: profile.as_str().into(),
+        persist_session_cookies: (!private) as _,
         log_severity: LogSeverity::ERROR,
         ..Default::default()
     };
@@ -138,6 +140,7 @@ pub fn started() -> bool {
 pub fn pump() {
     if started() {
         do_message_loop_work();
+        drop_old_scratch();
     }
 }
 
@@ -145,6 +148,7 @@ pub fn stop() {
     if !started() {
         return;
     }
+    SCRATCH.with_borrow_mut(|scratch| scratch.take());
     let deadline = Instant::now() + Duration::from_secs(2);
     while OPEN_BROWSERS.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
         do_message_loop_work();
@@ -179,6 +183,8 @@ pub struct Shared {
     pub source: RefCell<Option<String>>,
     pub fullscreen: Cell<Option<bool>>,
     pub hit: RefCell<Option<crate::browser::PageHit>>,
+    browser: RefCell<Option<Browser>>,
+    pub printed: RefCell<Option<Option<PathBuf>>>,
     redraw: Wake,
 }
 
@@ -269,7 +275,11 @@ wrap_display_handler! {
         fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut cef::Frame>, url: Option<&CefString>) {
             let main = frame.map(|frame| frame.is_main() != 0).unwrap_or(true);
             if main {
-                *self.handlers.shared.url.borrow_mut() = url.and_then(|url| Url::parse(&url.to_string()).ok());
+                let parsed = url.and_then(|url| Url::parse(&url.to_string()).ok());
+                if let Some(address) = &parsed {
+                    crate::history::visit(address, None);
+                }
+                *self.handlers.shared.url.borrow_mut() = parsed;
                 (self.handlers.shared.redraw)();
             }
         }
@@ -280,7 +290,11 @@ wrap_display_handler! {
         }
 
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
-            *self.handlers.shared.title.borrow_mut() = title.map(|title| title.to_string()).unwrap_or_default();
+            let title = title.map(|title| title.to_string()).unwrap_or_default();
+            if let Some(url) = self.handlers.shared.url.borrow().as_ref() {
+                crate::history::title(url, &title);
+            }
+            *self.handlers.shared.title.borrow_mut() = title;
             (self.handlers.shared.redraw)();
         }
 
@@ -369,6 +383,7 @@ wrap_life_span_handler! {
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
             OPEN_BROWSERS.fetch_sub(1, Ordering::SeqCst);
+            self.handlers.shared.browser.borrow_mut().take();
         }
     }
 }
@@ -597,16 +612,119 @@ wrap_string_visitor! {
     }
 }
 
+#[derive(Clone)]
+struct CookieRule {
+    since: Option<i64>,
+    site: Option<String>,
+}
+
+wrap_cookie_visitor! {
+    struct CookieSweeper {
+        rule: CookieRule,
+    }
+
+    impl CookieVisitor {
+        fn visit(
+            &self,
+            cookie: Option<&Cookie>,
+            _count: ::std::os::raw::c_int,
+            _total: ::std::os::raw::c_int,
+            delete_cookie: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(cookie), Some(delete)) = (cookie, delete_cookie) else {
+                return true as _;
+            };
+            let recent = self.rule.since.is_none_or(|since| cookie.creation.val >= since);
+            let matches = match &self.rule.site {
+                None => true,
+                Some(site) => {
+                    let domain = cookie.domain.to_string().trim_start_matches('.').to_lowercase();
+                    domain == *site || domain.ends_with(&format!(".{site}")) || site.ends_with(&format!(".{domain}"))
+                },
+            };
+            if recent && matches {
+                *delete = true as _;
+            }
+            true as _
+        }
+    }
+}
+
+const WINDOWS_EPOCH_OFFSET: i64 = 11_644_473_600;
+
+pub fn clear_cookies(since: Option<u64>, site: Option<String>) -> bool {
+    if !started() {
+        return false;
+    }
+    let Some(manager) = cookie_manager_get_global_manager(None) else {
+        return false;
+    };
+    let since = since.map(|seconds| (seconds as i64 + WINDOWS_EPOCH_OFFSET) * 1_000_000);
+    let mut visitor = CookieSweeper::new(CookieRule { since, site });
+    let started = manager.visit_all_cookies(Some(&mut visitor)) != 0;
+    manager.flush_store(None);
+    started
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Option<(Page, Instant)>> = const { RefCell::new(None) };
+}
+
+pub fn with_scratch_page(redraw: Wake, work: impl FnOnce(&Page)) -> bool {
+    if !started() {
+        return false;
+    }
+    let existing = SCRATCH.with_borrow(|scratch| scratch.is_some());
+    if !existing {
+        let Some(blank) = Url::parse("about:blank").ok() else {
+            return false;
+        };
+        match Page::new(&blank, 1.0, redraw) {
+            Ok(page) => SCRATCH.with_borrow_mut(|scratch| *scratch = Some((page, Instant::now()))),
+            Err(_) => return false,
+        }
+    }
+    SCRATCH.with_borrow_mut(|scratch| {
+        if let Some((page, when)) = scratch.as_mut() {
+            *when = Instant::now();
+            work(page);
+        }
+    });
+    true
+}
+
+fn drop_old_scratch() {
+    let old = SCRATCH.with_borrow(|scratch| scratch.as_ref().is_some_and(|(_, when)| when.elapsed() > Duration::from_secs(10)));
+    if old {
+        let page = SCRATCH.with_borrow_mut(|scratch| scratch.take());
+        drop(page);
+    }
+}
+
+wrap_pdf_print_callback! {
+    struct PrintedBuilder {
+        visitor: SourceVisitor,
+    }
+
+    impl PdfPrintCallback {
+        fn on_pdf_print_finished(&self, path: Option<&CefString>, ok: ::std::os::raw::c_int) {
+            let done = path.map(|path| PathBuf::from(path.to_string())).filter(|_| ok != 0);
+            *self.visitor.shared.printed.borrow_mut() = Some(done);
+            (self.visitor.shared.redraw)();
+        }
+    }
+}
+
 pub struct Page {
-    browser: Browser,
     pub shared: Rc<Shared>,
     texture: RefCell<Option<egui::TextureHandle>>,
     zoom: Cell<f32>,
+    zoom_site: RefCell<Option<String>>,
+    pub print_pending: Cell<bool>,
 }
 
-impl Page {
-    pub fn new(url: &Url, scale: f32, redraw: Wake) -> Result<Self, String> {
-        let shared = Rc::new(Shared {
+fn new_shared(url: &Url, scale: f32, redraw: Wake) -> Rc<Shared> {
+    Rc::new(Shared {
             size: Cell::new((1024, 700)),
             scale: Cell::new(scale),
             frame: RefCell::default(),
@@ -621,18 +739,29 @@ impl Page {
             source: RefCell::new(None),
             fullscreen: Cell::new(None),
             hit: RefCell::new(None),
+            browser: RefCell::new(None),
+            printed: RefCell::new(None),
             redraw,
-        });
-        let handlers = Handlers { shared: shared.clone() };
-        let mut client = ClientBuilder::new(
-            RenderBuilder::new(handlers.clone()),
-            DisplayBuilder::new(handlers.clone()),
-            LoadBuilder::new(handlers.clone()),
-            LifeSpanBuilder::new(handlers.clone()),
-            FindBuilder::new(handlers.clone()),
-            MenuBuilder::new(handlers.clone()),
-            DownloadBuilder::new(handlers),
-        );
+        })
+}
+
+fn new_client(shared: &Rc<Shared>) -> Client {
+    let handlers = Handlers { shared: shared.clone() };
+    ClientBuilder::new(
+        RenderBuilder::new(handlers.clone()),
+        DisplayBuilder::new(handlers.clone()),
+        LoadBuilder::new(handlers.clone()),
+        LifeSpanBuilder::new(handlers.clone()),
+        FindBuilder::new(handlers.clone()),
+        MenuBuilder::new(handlers.clone()),
+        DownloadBuilder::new(handlers),
+    )
+}
+
+impl Page {
+    pub fn new(url: &Url, scale: f32, redraw: Wake) -> Result<Self, String> {
+        let shared = new_shared(url, scale, redraw);
+        let mut client = new_client(&shared);
         let window_info = WindowInfo { windowless_rendering_enabled: true as _, ..Default::default() };
         let settings = BrowserSettings { windowless_frame_rate: 60, background_color: 0xFFFF_FFFF, ..Default::default() };
         let browser = browser_host_create_browser_sync(
@@ -644,11 +773,65 @@ impl Page {
             None,
         )
         .ok_or("Chromium could not open the page")?;
-        Ok(Self { browser, shared, texture: RefCell::new(None), zoom: Cell::new(1.0) })
+        *shared.browser.borrow_mut() = Some(browser);
+        Ok(Self { shared, texture: RefCell::new(None), zoom: Cell::new(1.0), zoom_site: RefCell::new(None), print_pending: Cell::new(false) })
+    }
+
+    pub fn show_devtools(&self) -> bool {
+        let Some(host) = self.host() else {
+            return false;
+        };
+        let window_info = WindowInfo { window_name: "Mimir Developer Tools".into(), ..Default::default() };
+        host.show_dev_tools(Some(&window_info), None, None, None);
+        true
+    }
+
+    fn browser(&self) -> Option<Browser> {
+        self.shared.browser.borrow().clone()
     }
 
     fn host(&self) -> Option<BrowserHost> {
-        self.browser.host()
+        self.browser()?.host()
+    }
+
+    pub fn ready(&self) -> bool {
+        self.shared.browser.borrow().is_some()
+    }
+
+
+    pub fn apply_site_zoom(&self) {
+        let Some(url) = self.url() else {
+            return;
+        };
+        let site = url.host_str().map(str::to_lowercase);
+        if *self.zoom_site.borrow() == site {
+            return;
+        }
+        *self.zoom_site.borrow_mut() = site;
+        self.set_zoom(crate::zoom::get(&url));
+    }
+
+    pub fn devtools_method(&self, method: &str, params: &[(&str, &str)]) -> bool {
+        let Some(host) = self.host() else {
+            return false;
+        };
+        let mut dictionary = dictionary_value_create();
+        if let Some(dictionary) = dictionary.as_mut() {
+            for (key, value) in params {
+                dictionary.set_string(Some(&(*key).into()), Some(&(*value).into()));
+            }
+        }
+        host.execute_dev_tools_method(0, Some(&method.into()), dictionary.as_mut()) != 0
+    }
+
+    pub fn print_to_pdf(&self, path: &std::path::Path) -> bool {
+        let Some(host) = self.host() else {
+            return false;
+        };
+        let settings = PdfPrintSettings { print_background: true as _, ..Default::default() };
+        let mut callback = PrintedBuilder::new(SourceVisitor { shared: self.shared.clone() });
+        host.print_to_pdf(Some(&path.to_string_lossy().as_ref().into()), Some(&settings), Some(&mut callback));
+        true
     }
 
     pub fn url(&self) -> Option<Url> {
@@ -660,21 +843,27 @@ impl Page {
     }
 
     pub fn load(&self, url: &Url) {
-        if let Some(frame) = self.browser.main_frame() {
+        if let Some(frame) = self.browser().and_then(|browser| browser.main_frame()) {
             frame.load_url(Some(&url.as_str().into()));
         }
     }
 
     pub fn back(&self) {
-        self.browser.go_back();
+        if let Some(browser) = self.browser() {
+            browser.go_back();
+        }
     }
 
     pub fn forward(&self) {
-        self.browser.go_forward();
+        if let Some(browser) = self.browser() {
+            browser.go_forward();
+        }
     }
 
     pub fn reload(&self) {
-        self.browser.reload();
+        if let Some(browser) = self.browser() {
+            browser.reload();
+        }
     }
 
     pub fn scale(&self) -> f32 {
@@ -682,7 +871,7 @@ impl Page {
     }
 
     pub fn edit(&self, command: &str) {
-        let Some(frame) = self.browser.focused_frame().or_else(|| self.browser.main_frame()) else {
+        let Some(frame) = self.browser().and_then(|browser| browser.focused_frame().or_else(|| browser.main_frame())) else {
             return;
         };
         match command {
@@ -704,8 +893,13 @@ impl Page {
     }
 
     pub fn print(&self) {
-        if let Some(host) = self.host() {
-            host.print();
+        let dir = std::env::temp_dir().join("mimir-print");
+        let _ = std::fs::create_dir_all(&dir);
+        let title = self.title();
+        let base = if title.trim().is_empty() { "page".to_string() } else { crate::downloads::clean_name(&title) };
+        let path = crate::downloads::unique_path(&dir, &format!("{base}.pdf"));
+        if !self.print_to_pdf(&path) {
+            *self.shared.printed.borrow_mut() = Some(None);
         }
     }
 
@@ -716,7 +910,9 @@ impl Page {
     }
 
     pub fn stop(&self) {
-        self.browser.stop_load();
+        if let Some(browser) = self.browser() {
+            browser.stop_load();
+        }
     }
 
     pub fn zoom(&self) -> f32 {
@@ -762,7 +958,7 @@ impl Page {
     }
 
     pub fn request_source(&self) {
-        if let Some(frame) = self.browser.main_frame() {
+        if let Some(frame) = self.browser().and_then(|browser| browser.main_frame()) {
             let mut visitor = SourceBuilder::new(SourceVisitor { shared: self.shared.clone() });
             frame.source(Some(&mut visitor));
         }

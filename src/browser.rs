@@ -13,6 +13,7 @@ use servo::{
     ColorPicker, ConsoleLogLevel, ContextMenu, Theme, CreateNewWebViewRequest, Cursor, EmbedderControl, EmbedderControlId, FilePicker,
     JSValue, SelectElement, SimpleDialog, UserContentManager, UserScript, LoadStatus, NamedCursor, OffscreenRenderingContext,
     NavigationRequest, RenderingContext, Servo, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
+    AllowOrDenyRequest, ServoDelegate, ServoError, StorageType,
 };
 use url::Url;
 use winit::window::{CursorIcon, Window};
@@ -27,6 +28,78 @@ pub enum Content {
     Downloads,
     Editor(Box<Editor>),
     Settings,
+    Internal(Internal),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Internal {
+    History,
+    Bookmarks,
+    Shortcuts,
+}
+
+impl Internal {
+    pub fn label(self) -> &'static str {
+        match self {
+            Internal::History => "History",
+            Internal::Bookmarks => "Bookmarks",
+            Internal::Shortcuts => "Keyboard Shortcuts",
+        }
+    }
+
+    pub fn address(self) -> &'static str {
+        match self {
+            Internal::History => "about:history",
+            Internal::Bookmarks => "about:bookmarks",
+            Internal::Shortcuts => "about:shortcuts",
+        }
+    }
+
+    pub fn from_address(text: &str) -> Option<Self> {
+        match text.trim() {
+            "about:history" | "mimir:history" => Some(Internal::History),
+            "about:bookmarks" | "mimir:bookmarks" => Some(Internal::Bookmarks),
+            "about:shortcuts" | "mimir:shortcuts" | "about:keys" => Some(Internal::Shortcuts),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct DevtoolsState {
+    pub port: Cell<Option<u16>>,
+    pub failed: Cell<bool>,
+    pub requests: RefCell<Vec<AllowOrDenyRequest>>,
+}
+
+struct ServoEvents {
+    state: Rc<DevtoolsState>,
+    wake: chromium::Wake,
+}
+
+impl ServoDelegate for ServoEvents {
+    fn notify_error(&self, error: ServoError) {
+        if matches!(error, ServoError::DevtoolsFailedToStart) {
+            self.state.failed.set(true);
+        }
+        (self.wake)();
+    }
+
+    fn notify_devtools_server_started(&self, port: u16, _token: String) {
+        self.state.port.set(Some(port));
+        (self.wake)();
+    }
+
+    fn request_devtools_connection(&self, request: AllowOrDenyRequest) {
+        self.state.requests.borrow_mut().push(request);
+        (self.wake)();
+    }
+}
+
+pub enum Outcome {
+    Done,
+    NeedsChromium,
+    Nothing,
 }
 
 pub struct Tab {
@@ -134,6 +207,8 @@ pub struct Browser {
     fullscreen_request: Cell<Option<bool>>,
     pub page_fullscreen: Cell<bool>,
     page_dark: Cell<Option<bool>>,
+    pub saves: RefCell<Vec<(String, String)>>,
+    pub devtools: Rc<DevtoolsState>,
     me: RefCell<Weak<Browser>>,
     pub window: Window,
 }
@@ -146,6 +221,8 @@ impl Browser {
         chromium_wake: chromium::Wake,
         pump_due: Arc<Mutex<Option<Instant>>>,
     ) -> Rc<Self> {
+        let devtools = Rc::new(DevtoolsState::default());
+        servo.set_delegate(Rc::new(ServoEvents { state: devtools.clone(), wake: chromium_wake.clone() }));
         let user_content = Rc::new(UserContentManager::new(&servo));
         user_content.add_script(Rc::new(UserScript::new(include_str!("compat.js").to_string(), None)));
         let browser = Rc::new(Self {
@@ -172,6 +249,8 @@ impl Browser {
             fullscreen_request: Cell::new(None),
             page_fullscreen: Cell::new(false),
             page_dark: Cell::new(None),
+            saves: RefCell::new(Vec::new()),
+            devtools,
             me: RefCell::new(Weak::new()),
         });
         *browser.me.borrow_mut() = Rc::downgrade(&browser);
@@ -445,15 +524,9 @@ impl Browser {
             PageCommand::Back => self.go_back(),
             PageCommand::Forward => self.go_forward(),
             PageCommand::Reload => self.reload_active(),
-            PageCommand::SavePage => {
-                if let Some(url) = self.page_state().url {
-                    self.download(url);
-                }
-            },
+            PageCommand::SavePage => self.save_page(),
             PageCommand::Print => {
-                if let Some(page) = self.active_chromium() {
-                    page.print();
-                }
+                self.print();
             },
             PageCommand::ViewSource => self.view_source(),
             PageCommand::OtherEngine => self.switch_engine(!self.site_uses_chromium()),
@@ -649,6 +722,25 @@ impl Browser {
         let mut sources = Vec::new();
         for tab in self.tabs.borrow().iter() {
             if let Content::Chromium(page) = &tab.content {
+                page.apply_site_zoom();
+                if page.print_pending.get() && page.ready() && !page.shared.loading.get() {
+                    page.print_pending.set(false);
+                    page.print();
+                }
+                if let Some(printed) = page.shared.printed.borrow_mut().take() {
+                    match printed {
+                        Some(path) => {
+                            if std::env::var_os("MIMIR_TEST").is_none() {
+                                crate::downloads::open(&path);
+                            }
+                            self.notices.borrow_mut().push(format!(
+                                "Mimir made a PDF of the page and opened it in your PDF viewer; print it from there. The file is {}.",
+                                path.display()
+                            ));
+                        },
+                        None => self.notices.borrow_mut().push("Chromium could not prepare the page for printing.".into()),
+                    }
+                }
                 opened.extend(page.shared.opened.borrow_mut().drain(..));
                 if let Some(text) = page.shared.source.borrow_mut().take() {
                     let label = page.url().map(|url| format!("Source of {}", display_url(&url))).unwrap_or_else(|| "Page source".into());
@@ -701,16 +793,232 @@ impl Browser {
         matches!(self.tabs.borrow().get(self.active.get()).map(|tab| &tab.content), Some(Content::Settings))
     }
 
-    pub fn session(&self) -> Vec<Url> {
-        self.tabs
-            .borrow()
-            .iter()
-            .filter_map(|tab| match &tab.content {
-                Content::Web(webview) => webview.url().filter(|url| url.as_str() != "about:blank"),
-                Content::Chromium(page) => page.url().filter(|url| url.as_str() != "about:blank"),
+    pub fn session_state(&self) -> (Vec<Url>, usize) {
+        let active = self.active.get();
+        let mut urls = Vec::new();
+        let mut chosen = 0;
+        for (index, tab) in self.tabs.borrow().iter().enumerate() {
+            let url = match &tab.content {
+                Content::Web(webview) => webview.url(),
+                Content::Chromium(page) => page.url(),
                 _ => None,
+            };
+            if let Some(url) = url.filter(|url| url.as_str() != "about:blank") {
+                if index <= active {
+                    chosen = urls.len();
+                }
+                urls.push(url);
+            }
+        }
+        (urls, chosen)
+    }
+
+    pub fn open_internal(&self, page: Internal) {
+        let existing = self.tabs.borrow().iter().position(|tab| matches!(tab.content, Content::Internal(kind) if kind == page));
+        match existing {
+            Some(index) => self.activate(index),
+            None => self.add(Content::Internal(page)),
+        }
+    }
+
+    pub fn internal_active(&self) -> Option<Internal> {
+        match self.tabs.borrow().get(self.active.get()).map(|tab| &tab.content) {
+            Some(Content::Internal(page)) => Some(*page),
+            _ => None,
+        }
+    }
+
+    pub fn web_tabs(&self) -> Vec<(String, Url)> {
+        let infos = self.infos();
+        (0..self.count())
+            .filter_map(|index| {
+                let url = self.url_at(index)?;
+                history_url(&url).then(|| (infos.get(index).map(|info| info.label.clone()).unwrap_or_default(), url))
             })
             .collect()
+    }
+
+    pub fn save_page(&self) {
+        if let Some(page) = self.active_chromium() {
+            if let Some(url) = page.url() {
+                crate::downloads::ask_once();
+                page.download(&url);
+            }
+            return;
+        }
+        let Some(webview) = self.active() else {
+            return;
+        };
+        let Some(url) = webview.url().filter(|url| url.as_str() != "about:blank") else {
+            return;
+        };
+        let title = webview.page_title().filter(|title| !title.trim().is_empty());
+        let base = title.unwrap_or_else(|| crate::downloads::name_from_url(&url));
+        let mut name = crate::downloads::clean_name(&base);
+        let lower = name.to_lowercase();
+        if !lower.ends_with(".html") && !lower.ends_with(".htm") {
+            name.push_str(".html");
+        }
+        let me = self.me();
+        webview.evaluate_javascript(SOURCE_SCRIPT, move |result| {
+            match result {
+                Ok(JSValue::String(text)) => me.saves.borrow_mut().push((text, name)),
+                _ => me.notices.borrow_mut().push("The page could not be read for saving.".into()),
+            }
+            me.window.request_redraw();
+        });
+    }
+
+    pub fn print(&self) -> Outcome {
+        if let Some(page) = self.active_chromium() {
+            page.print();
+            return Outcome::Done;
+        }
+        if self.active().is_some() && self.page_state().url.is_some() {
+            return Outcome::NeedsChromium;
+        }
+        Outcome::Nothing
+    }
+
+    pub fn print_in_chromium(&self) {
+        let Some(url) = self.page_state().url else {
+            return;
+        };
+        if let Some(content) = self.new_chromium_page(&url) {
+            if let Content::Chromium(page) = &content {
+                page.print_pending.set(true);
+            }
+            self.add_next(content);
+        }
+    }
+
+    pub fn open_devtools(&self) -> Outcome {
+        match self.active_chromium().map(|page| page.show_devtools()) {
+            Some(true) => Outcome::Done,
+            Some(false) => {
+                self.notices.borrow_mut().push("Chromium could not open its developer tools for this tab.".into());
+                Outcome::Nothing
+            },
+            None if self.active().is_some() => Outcome::NeedsChromium,
+            None => Outcome::Nothing,
+        }
+    }
+
+    pub fn inspect_in_chromium(&self) {
+        let Some(url) = self.page_state().url else {
+            return;
+        };
+        if let Some(content) = self.new_chromium_page(&url) {
+            self.add_next(content);
+            self.open_devtools();
+        }
+    }
+
+    fn add_next(&self, content: Content) {
+        let index = {
+            let mut tabs = self.tabs.borrow_mut();
+            let at = (self.active.get() + 1).min(tabs.len());
+            tabs.insert(at, Tab { content });
+            at
+        };
+        self.activate(index);
+    }
+
+    fn any_chromium_page(&self, work: impl FnOnce(&Page)) -> bool {
+        let tabs = self.tabs.borrow();
+        let page = tabs.iter().find_map(|tab| match &tab.content {
+            Content::Chromium(page) if page.ready() => Some(page),
+            _ => None,
+        });
+        match page {
+            Some(page) => {
+                work(page);
+                true
+            },
+            None => {
+                drop(tabs);
+                chromium::with_scratch_page(self.chromium_wake.clone(), work)
+            },
+        }
+    }
+
+    fn start_chromium(&self) -> bool {
+        chromium::runtime_dir().is_some() && chromium::start(self.pump_due.clone(), self.chromium_wake.clone()).is_ok()
+    }
+
+    pub fn clear_browsing_data(&self, since: Option<u64>, cookies: bool, cache: bool, origins: &[String]) -> Vec<String> {
+        let mut problems = Vec::new();
+        if cookies {
+            let manager = self.servo.site_data_manager();
+            manager.clear_cookies(None);
+            let sites: Vec<String> = manager.site_data(StorageType::all()).iter().map(|site| site.name()).collect();
+            let names: Vec<&str> = sites.iter().map(String::as_str).collect();
+            manager.clear_site_data(&names, StorageType::all());
+        }
+        if cache {
+            self.servo.network_manager().clear_cache();
+        }
+        if !cookies && !cache {
+            return problems;
+        }
+        if !chromium::started() && since.is_none() {
+            if let Some(profile) = crate::instance::chromium_dir() {
+                let mut names: Vec<&str> = Vec::new();
+                if cookies {
+                    names.extend(["Default/Cookies", "Default/Cookies-journal", "Default/Local Storage", "Default/Session Storage", "Default/IndexedDB", "Default/Service Worker", "Default/WebStorage", "Default/shared_proto_db"]);
+                }
+                if cache {
+                    names.extend(["Default/Cache", "Default/Code Cache", "Default/GPUCache", "Default/DawnGraphiteCache", "Default/DawnWebGPUCache", "GrShaderCache", "ShaderCache", "GraphiteDawnCache"]);
+                }
+                for name in names {
+                    let path = profile.join(name);
+                    let result = if path.is_dir() { std::fs::remove_dir_all(&path) } else if path.exists() { std::fs::remove_file(&path) } else { Ok(()) };
+                    if let Err(error) = result {
+                        problems.push(format!("{}: {error}", path.display()));
+                    }
+                }
+            }
+            return problems;
+        }
+        if !self.start_chromium() {
+            return problems;
+        }
+        if cookies && !chromium::clear_cookies(since, None) {
+            problems.push("Chromium's cookies could not be cleared".into());
+        }
+        let origins = origins.to_vec();
+        let worked = self.any_chromium_page(move |page| {
+            if cache {
+                page.devtools_method("Network.clearBrowserCache", &[]);
+            }
+            if cookies {
+                for origin in &origins {
+                    page.devtools_method("Storage.clearDataForOrigin", &[("origin", origin), ("storageTypes", SITE_STORAGE)]);
+                }
+            }
+        });
+        if !worked {
+            problems.push("Chromium's cache and site storage could not be reached".into());
+        }
+        problems
+    }
+
+    pub fn clear_site_cookies(&self) -> Option<String> {
+        let url = self.page_state().url?;
+        let host = url.host_str()?.to_lowercase();
+        let site = host.strip_prefix("www.").unwrap_or(&host).to_string();
+        let labels: Vec<&str> = host.split('.').collect();
+        let candidates: Vec<String> = (0..labels.len().saturating_sub(1)).map(|start| labels[start..].join(".")).collect();
+        let names: Vec<&str> = candidates.iter().map(String::as_str).collect();
+        self.servo.site_data_manager().clear_site_data(&names, StorageType::all());
+        if self.start_chromium() {
+            chromium::clear_cookies(None, Some(site.clone()));
+            let origin = url.origin().ascii_serialization();
+            self.any_chromium_page(move |page| {
+                page.devtools_method("Storage.clearDataForOrigin", &[("origin", &origin), ("storageTypes", "all")]);
+            });
+        }
+        Some(site)
     }
 
     pub fn open_tab_background(&self, url: Url) {
@@ -740,6 +1048,11 @@ impl Browser {
             page.set_zoom(next);
         } else if let Some(webview) = self.active() {
             webview.set_page_zoom(next);
+        } else {
+            return;
+        }
+        if let Some(url) = self.page_state().url {
+            crate::zoom::set(&url, next);
         }
         self.window.request_redraw();
     }
@@ -1050,6 +1363,7 @@ impl Browser {
                 },
                 Content::Editor(editor) => TabInfo { label: editor.title(), loading: false, chromium: false },
                 Content::Settings => TabInfo { label: "Settings".into(), loading: false, chromium: false },
+                Content::Internal(page) => TabInfo { label: page.label().into(), loading: false, chromium: false },
                 Content::Downloads => TabInfo { label: "Downloads".into(), loading: false, chromium: false },
             })
             .collect()
@@ -1142,11 +1456,19 @@ impl WebViewDelegate for Browser {
         self.window.request_redraw();
     }
 
-    fn notify_url_changed(&self, _: WebView, _: Url) {
+    fn notify_url_changed(&self, webview: WebView, url: Url) {
+        crate::history::visit(&url, None);
+        let wanted = crate::zoom::get(&url);
+        if (webview.page_zoom() - wanted).abs() > 0.001 {
+            webview.set_page_zoom(wanted);
+        }
         self.window.request_redraw();
     }
 
-    fn notify_page_title_changed(&self, _: WebView, _: Option<String>) {
+    fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
+        if let (Some(url), Some(title)) = (webview.url(), title) {
+            crate::history::title(&url, &title);
+        }
         self.window.request_redraw();
     }
 
@@ -1414,6 +1736,14 @@ fn js_string(text: &str) -> String {
     out.push('"');
     out
 }
+
+pub fn history_url(url: &Url) -> bool {
+    crate::history::recordable(url)
+}
+
+const SOURCE_SCRIPT: &str = "(function(){try{var x=new XMLHttpRequest();x.open('GET',location.href,false);x.send();return x.responseText;}catch(e){return document.documentElement.outerHTML;}})()";
+
+const SITE_STORAGE: &str = "local_storage,indexeddb,websql,cache_storage,service_workers,file_systems,shader_cache";
 
 pub fn blank() -> Url {
     Url::parse("about:blank").expect("about:blank is a valid URL")

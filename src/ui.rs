@@ -55,6 +55,30 @@ pub enum Action {
     ViewSource,
     GoWith(String, &'static str),
     GoNewTab(String),
+    OpenInternal(browser::Internal),
+    NewWindow(bool),
+    SavePage,
+    Print,
+    PrintInChromium,
+    DevTools,
+    InspectInChromium,
+    ClearSiteCookies,
+    ClearData(ClearRequest),
+    BookmarkAll,
+}
+
+pub struct ClearRequest {
+    pub since: Option<u64>,
+    pub history: bool,
+    pub cookies: bool,
+    pub cache: bool,
+    pub downloads: bool,
+}
+
+struct Suggestions {
+    query: String,
+    generation: u64,
+    items: Vec<crate::history::Suggestion>,
 }
 
 pub enum Confirm {
@@ -90,6 +114,11 @@ pub struct UiState {
     pub workspace: Option<crate::workspace::Workspace>,
     quick_open: Option<crate::workspace::QuickOpen>,
     split: Option<Split>,
+    pub pages: crate::pages::Pages,
+    suggestions: Option<Suggestions>,
+    suggest_index: Option<usize>,
+    suggest_rect: Option<egui::Rect>,
+    private_styled: bool,
 }
 
 struct Split {
@@ -209,9 +238,65 @@ fn item_if(ui: &mut egui::Ui, enabled: bool, label: &str, keys: &str) -> bool {
     clicked
 }
 
-fn later(ui: &mut egui::Ui, label: &str, keys: &str) {
-    ui.add_enabled(false, Button::new(label).shortcut_text(keys))
-        .on_disabled_hover_text("Not built yet");
+pub fn truncate_text(text: &str, max: usize) -> String {
+    truncate(text, max)
+}
+
+const PRIVATE_ACCENT: egui::Color32 = egui::Color32::from_rgb(0x8B, 0x5C, 0xF6);
+
+fn small_star(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: egui::Color32) {
+    let points: Vec<egui::Pos2> = (0..10)
+        .map(|i| {
+            let r = if i % 2 == 0 { radius } else { radius * 0.43 };
+            let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+            center + egui::vec2(angle.cos() * r, angle.sin() * r)
+        })
+        .collect();
+    for i in 0..10 {
+        painter.add(egui::Shape::convex_polygon(vec![center, points[i], points[(i + 1) % 10]], color, egui::Stroke::NONE));
+    }
+}
+
+fn draw_suggestions(ctx: &Context, field: egui::Rect, state: &mut UiState, actions: &mut Vec<Action>) -> Option<egui::Rect> {
+    let items = state.suggestions.as_ref().map(|list| &list.items)?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut chosen = None;
+    let area = egui::Area::new(egui::Id::unique("mimir-suggestions"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(field.left_bottom() + egui::vec2(0.0, 2.0))
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
+                ui.set_width(field.width() - 8.0);
+                for (index, item) in items.iter().enumerate() {
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), egui::Sense::click());
+                    let visuals = ui.style().visuals.clone();
+                    let selected = state.suggest_index == Some(index);
+                    if selected || response.hovered() {
+                        ui.painter().rect_filled(rect, 4.0, if selected { visuals.selection.bg_fill.gamma_multiply(0.35) } else { visuals.widgets.hovered.weak_bg_fill });
+                    }
+                    let left = rect.left() + 10.0;
+                    let title = if item.title.trim().is_empty() { browser::display_url(&item.url) } else { item.title.clone() };
+                    let room = ((rect.width() - 40.0) / 7.0).max(10.0) as usize;
+                    ui.painter().text(egui::pos2(left, rect.top() + 11.0), egui::Align2::LEFT_CENTER, truncate(&title, room), egui::FontId::proportional(13.5), visuals.strong_text_color());
+                    ui.painter().text(egui::pos2(left, rect.top() + 27.0), egui::Align2::LEFT_CENTER, truncate(&browser::display_url(&item.url), room + 10), egui::FontId::proportional(11.5), visuals.weak_text_color());
+                    if item.bookmark {
+                        small_star(ui.painter(), egui::pos2(rect.right() - 14.0, rect.center().y), 6.5, egui::Color32::from_rgb(0xE8, 0xA3, 0x17));
+                    }
+                    if response.clicked() {
+                        chosen = Some(item.url.to_string());
+                    }
+                }
+            });
+        });
+    if let Some(url) = chosen {
+        actions.push(Action::Go(url));
+        state.suggestions = None;
+        state.suggest_index = None;
+        return None;
+    }
+    Some(area.response.rect)
 }
 
 fn truncate(text: &str, max: usize) -> String {
@@ -518,11 +603,16 @@ fn draw_page_menu(ctx: &Context, browser: &Browser, top: f32, state: &UiState, a
                             actions.push(Action::ToggleBookmark(active_index));
                             command = Some(PageCommand::Dismiss);
                         }
-                        if item_if(ui, page.url.is_some(), "Save Page As...", "") {
+                        if item_if(ui, page.url.is_some(), "Save Page As...", "Ctrl+S") {
                             command = Some(PageCommand::SavePage);
                         }
-                        if hit.chromium && item(ui, "Print...", "") {
-                            command = Some(PageCommand::Print);
+                        if item(ui, "Print...", "Ctrl+P") {
+                            if hit.chromium {
+                                command = Some(PageCommand::Print);
+                            } else {
+                                actions.push(Action::Print);
+                                command = Some(PageCommand::Dismiss);
+                            }
                         }
                         if item_if(ui, page.url.is_some(), "Copy Page Address", "") {
                             if let Some(url) = &page.url {
@@ -1195,6 +1285,12 @@ fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<Str
         changed |= ui.checkbox(&mut settings.folder_panel, "Show the folder panel beside text files").changed();
         ui.label(RichText::new("Autosave writes files that already have a name; new files still ask where to save.").small());
 
+        ui.add_space(18.0);
+        ui.label(RichText::new("Developer Tools").strong().size(16.0));
+        ui.add_space(4.0);
+        changed |= ui.checkbox(&mut settings.servo_devtools, "Let Firefox's developer tools connect to Servo tabs").changed();
+        ui.label(RichText::new(format!("Takes effect after restarting Mimir. Servo then listens on localhost port {} and asks before a connection is allowed. Chromium tabs always have developer tools (F12).", crate::instance::devtools_port())).small());
+
         ui.add_space(24.0);
         if ui.button("Restore All Settings to Default").clicked() {
             *settings = Settings::default();
@@ -1238,6 +1334,13 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         }
         state.applied = Some(wanted);
     }
+    if crate::instance::private() && !state.private_styled {
+        state.private_styled = true;
+        ctx.all_styles_mut(|style| {
+            style.visuals.selection.bg_fill = PRIVATE_ACCENT;
+            style.visuals.selection.stroke.color = egui::Color32::WHITE;
+        });
+    }
     let mut settings_changed = false;
     downloads::set_preferences(
         (!state.settings.download_dir.trim().is_empty()).then(|| std::path::PathBuf::from(state.settings.download_dir.trim())),
@@ -1257,14 +1360,51 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     let can_back = page.can_back;
     let can_forward = page.can_forward;
 
+    if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::T) {
+        actions.push(Action::ReopenClosed);
+    }
     if shortcut(ctx, Modifiers::COMMAND, Key::T) {
         actions.push(Action::NewTab);
     }
     if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::N) {
         actions.push(Action::NewEditor);
     }
+    if shortcut(ctx, Modifiers::COMMAND, Key::N) {
+        actions.push(Action::NewWindow(false));
+    }
+    if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::P) {
+        actions.push(Action::NewWindow(true));
+    }
+    if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::O) {
+        actions.push(Action::OpenInternal(browser::Internal::Bookmarks));
+    }
     if shortcut(ctx, Modifiers::COMMAND, Key::O) {
         actions.push(Action::OpenFile);
+    }
+    if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::D) {
+        state.pages.bookmark_all = true;
+    }
+    if !editor_active {
+        if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::Delete) {
+            state.pages.open_clear();
+        }
+        if shortcut(ctx, Modifiers::COMMAND, Key::H) {
+            actions.push(Action::OpenInternal(browser::Internal::History));
+        }
+    }
+    if page.web && !editor_active {
+        if shortcut(ctx, Modifiers::COMMAND, Key::S) {
+            actions.push(Action::SavePage);
+        }
+        if shortcut(ctx, Modifiers::COMMAND, Key::P) {
+            actions.push(Action::Print);
+        }
+        if shortcut(ctx, Modifiers::NONE, Key::F12) {
+            actions.push(Action::DevTools);
+        }
+    }
+    if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::W) {
+        request_quit(browser, state, &mut actions);
     }
     if shortcut(ctx, Modifiers::COMMAND, Key::W) {
         request_close(browser, state, &mut actions, active_index);
@@ -1313,9 +1453,6 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     }
     if shortcut(ctx, Modifiers::COMMAND, Key::F4) {
         request_close(browser, state, &mut actions, active_index);
-    }
-    if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::W) {
-        request_quit(browser, state, &mut actions);
     }
     if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::B) {
         state.settings.bookmarks_bar = !state.settings.bookmarks_bar;
@@ -1377,9 +1514,6 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     if shortcut(ctx, Modifiers::COMMAND, Key::J) || shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::Y) {
         actions.push(Action::OpenDownloads);
     }
-    if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::T) {
-        actions.push(Action::ReopenClosed);
-    }
     if !editor_active && shortcut(ctx, Modifiers::COMMAND, Key::D) {
         actions.push(Action::ToggleBookmark(active_index));
     }
@@ -1416,8 +1550,12 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 if item(ui, "New Text File", "Ctrl+Shift+N") {
                     actions.push(Action::NewEditor);
                 }
-                later(ui, "New Window", "Ctrl+N");
-                later(ui, "New Private Window", "Ctrl+Shift+P");
+                if item(ui, "New Window", "Ctrl+N") {
+                    actions.push(Action::NewWindow(false));
+                }
+                if item(ui, "New Private Window", "Ctrl+Shift+P") {
+                    actions.push(Action::NewWindow(true));
+                }
                 ui.separator();
                 if item(ui, "Open File...", "Ctrl+O") {
                     actions.push(Action::OpenFile);
@@ -1429,10 +1567,12 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     if item(ui, "Save As...", "Ctrl+Shift+S") {
                         actions.push(Action::SaveAs(active_index));
                     }
-                } else {
-                    later(ui, "Save Page As...", "Ctrl+S");
+                } else if item_if(ui, page.url.is_some(), "Save Page As...", "Ctrl+S") {
+                    actions.push(Action::SavePage);
                 }
-                later(ui, "Print...", "Ctrl+P");
+                if item_if(ui, page.url.is_some() && !editor_active, "Print...", "Ctrl+P") {
+                    actions.push(Action::Print);
+                }
                 ui.separator();
                 if item(ui, "Close Tab", "Ctrl+W") {
                     request_close(browser, state, &mut actions, active_index);
@@ -1760,8 +1900,25 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 if item_if(ui, browser.has_closed(), "Reopen Closed Tab", "Ctrl+Shift+T") {
                     actions.push(Action::ReopenClosed);
                 }
-                later(ui, "Show All History", "Ctrl+H");
-                later(ui, "Clear Recent History...", "Ctrl+Shift+Del");
+                if item(ui, "Show All History", "Ctrl+H") {
+                    actions.push(Action::OpenInternal(browser::Internal::History));
+                }
+                if item(ui, "Clear Recent History...", "Ctrl+Shift+Del") {
+                    state.pages.open_clear();
+                }
+                let recent = crate::history::recent(15);
+                if !recent.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("Recently visited").small().weak());
+                    for entry in recent {
+                        if ui.add(Button::new(truncate(entry.label(), 60))).on_hover_text(&entry.url).clicked() {
+                            if let Ok(url) = url::Url::parse(&entry.url) {
+                                actions.push(Action::OpenBookmark(url));
+                            }
+                            ui.close();
+                        }
+                    }
+                }
             });
             ui.menu_button("Bookmarks", |ui| {
                 let current = page.url.clone();
@@ -1769,8 +1926,12 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 if item_if(ui, current.is_some(), if marked { "Remove Bookmark" } else { "Bookmark This Page" }, "Ctrl+D") {
                     actions.push(Action::ToggleBookmark(active_index));
                 }
-                later(ui, "Bookmark All Tabs...", "Ctrl+Shift+D");
-                later(ui, "Manage Bookmarks", "Ctrl+Shift+O");
+                if item(ui, "Bookmark All Tabs...", "Ctrl+Shift+D") {
+                    state.pages.bookmark_all = true;
+                }
+                if item(ui, "Manage Bookmarks", "Ctrl+Shift+O") {
+                    actions.push(Action::OpenInternal(browser::Internal::Bookmarks));
+                }
                 ui.separator();
                 if state.bookmarks.items.is_empty() {
                     ui.add_enabled(false, Button::new("No bookmarks yet"));
@@ -1814,12 +1975,18 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         ui.label(RichText::new(explanation).small());
                     });
                 });
-                later(ui, "Clear Cookies for This Site", "");
+                if item_if(ui, page.url.is_some(), "Clear Cookies for This Site", "") {
+                    actions.push(Action::ClearSiteCookies);
+                }
                 ui.separator();
-                later(ui, "Developer Tools", "F12");
+                if item_if(ui, page.web, "Developer Tools", "F12") {
+                    actions.push(Action::DevTools);
+                }
             });
             ui.menu_button("Help", |ui| {
-                later(ui, "Keyboard Shortcuts", "");
+                if item(ui, "Keyboard Shortcuts", "") {
+                    actions.push(Action::OpenInternal(browser::Internal::Shortcuts));
+                }
                 if item(ui, "About Mimir", "") {
                     state.about_open = true;
                 }
@@ -1910,6 +2077,12 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         if ui.add(Button::new("+").min_size(egui::vec2(28.0, 26.0))).on_hover_text("New tab (Ctrl+T)").clicked() {
                             actions.push(Action::NewTab);
                         }
+                        if crate::instance::private() {
+                            ui.add_space(8.0);
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 22.0), egui::Sense::hover());
+                            ui.painter().rect_filled(rect, 11.0, PRIVATE_ACCENT);
+                            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Private", egui::FontId::proportional(12.5), egui::Color32::WHITE);
+                        }
                     });
                 });
             });
@@ -1961,6 +2134,19 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                             ctx.memory_mut(|memory| memory.surrender_focus(location_id));
                         }
                     }
+                    let focused = ctx.memory(|memory| memory.has_focus(location_id));
+                    let shown = state.suggestions.as_ref().map(|list| list.items.len()).unwrap_or(0);
+                    if focused && shown > 0 {
+                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                            state.suggest_index = Some(state.suggest_index.map_or(0, |index| (index + 1) % shown));
+                        }
+                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                            state.suggest_index = match state.suggest_index {
+                                Some(0) | None => None,
+                                Some(index) => Some(index - 1),
+                            };
+                        }
+                    }
                     let zoom = page.zoom;
                     let zoom_width = if (zoom - 1.0).abs() > 0.001 { 58.0 } else { 0.0 };
                     let field = ui.add_sized(
@@ -1975,7 +2161,31 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     }
                     state.editing = field.has_focus();
                     if field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
-                        actions.push(Action::Go(state.location.clone()));
+                        let picked = state.suggest_index.and_then(|index| state.suggestions.as_ref().and_then(|list| list.items.get(index)).map(|item| item.url.to_string()));
+                        actions.push(Action::Go(picked.unwrap_or_else(|| state.location.clone())));
+                        state.suggestions = None;
+                        state.suggest_index = None;
+                    }
+                    let shown_address = page.url.as_ref().map(browser::display_url).unwrap_or_default();
+                    let typed = state.location.trim().to_string();
+                    if field.has_focus() && !typed.is_empty() && typed != shown_address {
+                        let generation = crate::history::generation();
+                        let stale = state.suggestions.as_ref().is_none_or(|list| list.query != typed || list.generation != generation);
+                        if stale {
+                            let items = crate::history::suggest(&typed, &state.bookmarks.items, 8);
+                            if state.suggestions.as_ref().is_none_or(|list| list.query != typed) {
+                                state.suggest_index = None;
+                            }
+                            state.suggestions = Some(Suggestions { query: typed, generation, items });
+                        }
+                    } else if field.has_focus() || !ctx.input(|input| input.pointer.interact_pos()).is_some_and(|pos| state.suggest_rect.is_some_and(|rect| rect.contains(pos))) {
+                        state.suggestions = None;
+                        state.suggest_index = None;
+                    }
+                    if state.suggestions.is_some() {
+                        state.suggest_rect = draw_suggestions(ctx, field.rect, state, &mut actions);
+                    } else {
+                        state.suggest_rect = None;
                     }
                     if zoom_width > 0.0 {
                 let label = format!("{:.0}%", zoom * 100.0);
@@ -2030,6 +2240,8 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             page.url.as_ref().map(browser::display_url).unwrap_or_default()
         } else if let Some(editor) = browser.active_editor() {
             editor.path.as_ref().map(|path| path.display().to_string()).unwrap_or_default()
+        } else if let Some(internal) = browser.internal_active() {
+            internal.address().to_string()
         } else {
             String::new()
         };
@@ -2272,6 +2484,14 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 downloads_page(ui);
             });
         });
+    } else if let Some(internal) = browser.internal_active() {
+        egui::CentralPanel::default().show(root, |ui| {
+            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(32, 8)).show(ui, |ui| match internal {
+                browser::Internal::History => crate::pages::history_page(ui, state, &mut actions),
+                browser::Internal::Bookmarks => crate::pages::bookmarks_page(ui, state, &mut actions),
+                browser::Internal::Shortcuts => crate::pages::shortcuts_page(ui),
+            });
+        });
     } else if browser.settings_active() {
         let current = state.last_page.clone();
         egui::CentralPanel::default().show(root, |ui| {
@@ -2295,6 +2515,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         page_visible = true;
     }
 
+    settings_changed |= crate::pages::draw_dialogs(ctx, browser, state, &mut actions);
     if settings_changed {
         if let Err(error) = state.settings.save() {
             state.notice = Some(format!("Could not save settings: {error}"));

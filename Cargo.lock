@@ -4035,6 +4035,7 @@ dependencies = [
  "euclid",
  "glow",
  "image",
+ "libc",
  "md-5",
  "percent-encoding",
  "regex",
