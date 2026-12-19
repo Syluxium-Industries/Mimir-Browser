@@ -28,6 +28,7 @@ mod termio;
 mod termview;
 mod texttools;
 mod theme;
+mod torrent;
 mod ui;
 mod update;
 mod workspace;

@@ -44,6 +44,7 @@ rustls-platform-verifier = "0.7"
 jiff = "0.2"
 portable-pty = "0.9"
 serialport = "4.10"
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
 
 [profile.release]
 debug = 1
