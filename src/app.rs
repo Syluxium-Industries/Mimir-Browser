@@ -221,6 +221,8 @@ impl ApplicationHandler<Wake> for App {
             }
         } else if matches!(start.as_deref(), Some("about:settings" | "about:preferences" | "mimir:settings")) {
             browser.open_settings();
+        } else if matches!(start.as_deref(), Some("about:downloads" | "mimir:downloads")) {
+            browser.open_downloads();
         } else if let Some(page) = start.as_deref().and_then(browser::Internal::from_address) {
             browser.open_internal(page);
         } else if let Some((profile, password)) = start.as_deref().and_then(crate::remote::Profile::from_url) {
