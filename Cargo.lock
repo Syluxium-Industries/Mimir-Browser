@@ -4019,6 +4019,7 @@ dependencies = [
  "egui-winit",
  "egui_extras",
  "egui_glow",
+ "encoding_rs",
  "euclid",
  "glow",
  "image",

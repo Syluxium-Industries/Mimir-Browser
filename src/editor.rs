@@ -39,9 +39,98 @@ pub struct Editor {
     request: Option<Request>,
     saved_at: Option<Instant>,
     disk: Option<(std::time::SystemTime, u64)>,
+    pub encoding: &'static str,
     disk_checked: Option<Instant>,
     pub changed_on_disk: bool,
     tab: usize,
+}
+
+pub const ENCODINGS: [(&str, &str); 16] = [
+    ("UTF-8", "UTF-8"),
+    ("UTF-8 with BOM", "UTF-8"),
+    ("UTF-16 LE", "UTF-16LE"),
+    ("UTF-16 BE", "UTF-16BE"),
+    ("Windows-1252 (Western)", "windows-1252"),
+    ("ISO-8859-15 (Western, euro)", "ISO-8859-15"),
+    ("Windows-1250 (Central European)", "windows-1250"),
+    ("ISO-8859-2 (Central European)", "ISO-8859-2"),
+    ("Windows-1251 (Cyrillic)", "windows-1251"),
+    ("KOI8-R (Cyrillic)", "KOI8-R"),
+    ("Windows-1253 (Greek)", "windows-1253"),
+    ("Windows-1254 (Turkish)", "windows-1254"),
+    ("Shift_JIS (Japanese)", "Shift_JIS"),
+    ("GBK (Chinese simplified)", "GBK"),
+    ("Big5 (Chinese traditional)", "Big5"),
+    ("EUC-KR (Korean)", "EUC-KR"),
+];
+
+fn encoding_named(label: &str) -> &'static encoding_rs::Encoding {
+    encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8)
+}
+
+pub fn decode(bytes: &[u8], forced: Option<&str>) -> (String, &'static str, Option<String>) {
+    if let Some(name) = forced {
+        let label = ENCODINGS.iter().find(|(shown, _)| *shown == name).map(|(_, label)| *label).unwrap_or("UTF-8");
+        let encoding = encoding_named(label);
+        let body = match (name, bytes) {
+            ("UTF-8 with BOM", [0xEF, 0xBB, 0xBF, rest @ ..]) => rest,
+            ("UTF-16 LE", [0xFF, 0xFE, rest @ ..]) | ("UTF-16 BE", [0xFE, 0xFF, rest @ ..]) => rest,
+            ("UTF-8", [0xEF, 0xBB, 0xBF, rest @ ..]) => rest,
+            _ => bytes,
+        };
+        let (text, had_errors) = encoding.decode_without_bom_handling(body);
+        let shown = ENCODINGS.iter().find(|(shown, _)| *shown == name).map(|(shown, _)| *shown).unwrap_or("UTF-8");
+        let note = had_errors.then(|| format!("Some bytes are not valid {shown} and are shown as \u{fffd}"));
+        return (text.into_owned(), shown, note);
+    }
+    if let Some((encoding, length)) = encoding_rs::Encoding::for_bom(bytes) {
+        let (text, _) = encoding.decode_without_bom_handling(&bytes[length..]);
+        let shown = if encoding == encoding_rs::UTF_8 {
+            "UTF-8 with BOM"
+        } else if encoding == encoding_rs::UTF_16LE {
+            "UTF-16 LE"
+        } else {
+            "UTF-16 BE"
+        };
+        return (text.into_owned(), shown, None);
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return (text.to_string(), "UTF-8", None);
+    }
+    let sample = &bytes[..bytes.len().min(4096)];
+    let even_zeros = sample.iter().step_by(2).filter(|byte| **byte == 0).count();
+    let odd_zeros = sample.iter().skip(1).step_by(2).filter(|byte| **byte == 0).count();
+    if sample.len() >= 8 && odd_zeros * 3 > sample.len() / 2 && even_zeros * 10 < sample.len() / 2 {
+        let (text, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(bytes);
+        return (text.into_owned(), "UTF-16 LE", None);
+    }
+    if sample.len() >= 8 && even_zeros * 3 > sample.len() / 2 && odd_zeros * 10 < sample.len() / 2 {
+        let (text, _) = encoding_rs::UTF_16BE.decode_without_bom_handling(bytes);
+        return (text.into_owned(), "UTF-16 BE", None);
+    }
+    let (text, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes);
+    (text.into_owned(), "Windows-1252 (Western)", Some("This file is not UTF-8, so it was opened as Windows-1252. Choose another encoding from the status bar if the text looks wrong.".into()))
+}
+
+pub fn encode(text: &str, name: &str) -> Result<Vec<u8>, String> {
+    match name {
+        "UTF-8" => Ok(text.as_bytes().to_vec()),
+        "UTF-8 with BOM" => Ok([&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat()),
+        "UTF-16 LE" => Ok([0xFFu8, 0xFE].into_iter().chain(text.encode_utf16().flat_map(|unit| unit.to_le_bytes())).collect()),
+        "UTF-16 BE" => Ok([0xFEu8, 0xFF].into_iter().chain(text.encode_utf16().flat_map(|unit| unit.to_be_bytes())).collect()),
+        _ => {
+            let label = ENCODINGS.iter().find(|(shown, _)| *shown == name).map(|(_, label)| *label).unwrap_or("UTF-8");
+            let (bytes, _, had_errors) = encoding_named(label).encode(text);
+            if had_errors {
+                let bad: String = text.chars().filter(|c| {
+                    let mut buffer = [0u8; 4];
+                    encoding_named(label).encode(c.encode_utf8(&mut buffer)).2
+                }).take(5).collect();
+                return Err(format!("{name} can't hold some characters in this file ({bad}). Convert it to UTF-8 from the status bar, or remove them."));
+            }
+            Ok(bytes.into_owned())
+        },
+    }
 }
 
 fn disk_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
@@ -76,6 +165,7 @@ impl Editor {
             request: None,
             saved_at: None,
             disk: None,
+            encoding: "UTF-8",
             disk_checked: None,
             changed_on_disk: false,
             tab: 4,
@@ -92,19 +182,14 @@ impl Editor {
             return Err(format!("{} is {} MB, larger than the editor's 32 MB limit", path.display(), size / (1024 * 1024)));
         }
         let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-        let (text, message) = match String::from_utf8(bytes) {
-            Ok(text) => (text, None),
-            Err(error) => (
-                String::from_utf8_lossy(error.as_bytes()).into_owned(),
-                Some("This file is not UTF-8. Unreadable characters are shown as \u{fffd}, and saving writes UTF-8.".to_string()),
-            ),
-        };
+        let (text, encoding, message) = decode(&bytes, None);
         let crlf = text.contains("\r\n");
         let text = if crlf { text.replace("\r\n", "\n") } else { text };
         let first = text.lines().next().unwrap_or("");
         let language = languages::detect(Some(path), first);
         let mut editor = Self::build(id, &text, Some(path.to_path_buf()), language);
         editor.disk = disk_stamp(path);
+        editor.encoding = encoding;
         editor.crlf = crlf;
         editor.message = message;
         Ok(editor)
@@ -151,7 +236,8 @@ impl Editor {
             ".{}.mimir-save",
             path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
         ));
-        std::fs::write(&temporary, contents.as_bytes()).map_err(|error| error.to_string())?;
+        let bytes = encode(&contents, self.encoding)?;
+        std::fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
         if let Ok(metadata) = std::fs::metadata(&path) {
             let _ = std::fs::set_permissions(&temporary, metadata.permissions());
         }
@@ -207,6 +293,30 @@ impl Editor {
         if let Some(language) = languages::by_name(name) {
             self.view.set_language(language);
             self.language_chosen = true;
+        }
+    }
+
+    pub fn reopen_as(&mut self, name: &str) -> Result<(), String> {
+        let path = self.path.clone().ok_or("this file has not been saved yet")?;
+        let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+        let (text, encoding, note) = decode(&bytes, Some(name));
+        let crlf = text.contains("\r\n");
+        let text = if crlf { text.replace("\r\n", "\n") } else { text };
+        self.view.replace_all_text(&text);
+        self.crlf = crlf;
+        self.encoding = encoding;
+        self.saved_version = self.view.version;
+        self.dirty = false;
+        self.disk = disk_stamp(&path);
+        self.message = Some(note.unwrap_or_else(|| format!("Reopened as {encoding}")));
+        Ok(())
+    }
+
+    pub fn convert_to(&mut self, name: &str) {
+        if let Some((shown, _)) = ENCODINGS.iter().find(|(shown, _)| *shown == name) {
+            self.encoding = shown;
+            self.saved_version = 0;
+            self.message = Some(format!("Saves as {shown} from now on"));
         }
     }
 
@@ -408,6 +518,11 @@ impl Editor {
             },
             "caret_above" => self.view.add_caret_vertical(false, self.tab),
             "caret_below" => self.view.add_caret_vertical(true, self.tab),
+            "save" => {
+                if let Err(error) = self.save() {
+                    self.message = Some(error);
+                }
+            },
             "mark" => self.view.toggle_mark(),
             "next_mark" => {
                 if !self.view.next_mark(true) {
@@ -583,7 +698,7 @@ impl Editor {
         let unit = self.view.indent_unit(prefs);
         let indent = if unit == "\t" { "Tabs".to_string() } else { format!("Spaces: {}", unit.len()) };
         let status = format!(
-            "Ln {}, Col {}{selected}    {} lines    {indent}    UTF-8    {}    {}",
+            "Ln {}, Col {}{selected}    {} lines    {indent}    {}    {}",
             self.view.cursor.line + 1,
             self.view.cursor.col + 1,
             self.view.lines.len(),
@@ -610,6 +725,38 @@ impl Editor {
                     }
                 });
                 ui.label(RichText::new(status).small());
+                let mut reopen = None;
+                let mut convert = None;
+                ui.menu_button(RichText::new(self.encoding).small(), |ui| {
+                    ui.add_enabled_ui(self.path.is_some(), |ui| {
+                        ui.menu_button("Reopen With Encoding", |ui| {
+                            for (shown, _) in ENCODINGS {
+                                if ui.selectable_label(self.encoding == shown, shown).clicked() {
+                                    reopen = Some(shown);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                    ui.menu_button("Convert To", |ui| {
+                        for (shown, _) in ENCODINGS {
+                            if ui.selectable_label(self.encoding == shown, shown).clicked() {
+                                convert = Some(shown);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+                if let Some(name) = reopen {
+                    if self.dirty {
+                        self.message = Some("Save or undo your changes before reopening with another encoding".into());
+                    } else if let Err(error) = self.reopen_as(name) {
+                        self.message = Some(error);
+                    }
+                }
+                if let Some(name) = convert {
+                    self.convert_to(name);
+                }
                 if ui.small_button(if self.crlf { "To LF" } else { "To CRLF" }).on_hover_text("Change the line endings used when saving").clicked() {
                     self.crlf = !self.crlf;
                     self.saved_version = 0;
