@@ -36,6 +36,7 @@ struct Change {
     after: (Pos, Pos),
     kind: Kind,
     time: Instant,
+    group: u64,
 }
 
 pub struct Prefs {
@@ -59,6 +60,12 @@ pub struct CodeView {
     folded: BTreeSet<usize>,
     pub marks: BTreeSet<usize>,
     pub show_whitespace: bool,
+    pub extras: Vec<(Pos, Pos)>,
+    group: u64,
+    batch: bool,
+    log: Vec<(Pos, Pos, Pos)>,
+    column_drag: bool,
+    typing_group: Option<(u64, Instant)>,
     fold_ends: Vec<Option<usize>>,
     fold_version: u64,
     visible: Vec<usize>,
@@ -114,6 +121,12 @@ impl CodeView {
             folded: BTreeSet::new(),
             marks: BTreeSet::new(),
             show_whitespace: false,
+            extras: Vec::new(),
+            group: 0,
+            batch: false,
+            log: Vec::new(),
+            column_drag: false,
+            typing_group: None,
             fold_ends: Vec::new(),
             fold_version: 0,
             visible: Vec::new(),
@@ -238,6 +251,7 @@ impl CodeView {
         }
         self.version += 1;
         self.edited_from = Some(self.edited_from.map_or(start.line, |line| line.min(start.line)));
+        self.log.push((start, end, Pos::new(end_line, end_col)));
         Pos::new(end_line, end_col)
     }
 
@@ -246,6 +260,9 @@ impl CodeView {
         let removed = self.slice(start, end);
         if removed.is_empty() && text.is_empty() {
             return;
+        }
+        if !self.batch {
+            self.group += 1;
         }
         let before = (self.cursor, self.anchor);
         let after_pos = self.raw_replace(start, end, text);
@@ -257,6 +274,7 @@ impl CodeView {
         if let Some(last) = self.undo.last_mut() {
             let mergeable = last.kind == kind
                 && kind != Kind::Other
+                && self.extras.is_empty()
                 && last.time.elapsed() < Duration::from_millis(1200)
                 && !text.contains('\n');
             if mergeable && kind == Kind::Typing && removed.is_empty() && last.after.0 == start {
@@ -284,7 +302,7 @@ impl CodeView {
                 }
             }
         }
-        self.undo.push(Change { at: start, removed, inserted: text.to_string(), before, after: (after_pos, after_pos), kind, time: Instant::now() });
+        self.undo.push(Change { at: start, removed, inserted: text.to_string(), before, after: (after_pos, after_pos), kind, time: Instant::now(), group: self.group });
         if self.undo.len() > 5000 {
             self.undo.remove(0);
         }
@@ -298,27 +316,228 @@ impl CodeView {
     }
 
     pub fn undo(&mut self) {
-        if let Some(change) = self.undo.pop() {
-            let end = Self::end_of(change.at, &change.inserted);
-            self.raw_replace(change.at, end, &change.removed);
-            self.cursor = change.before.0;
-            self.anchor = change.before.1;
-            self.redo.push(change);
-            self.reveal = true;
-            self.last_edit = Some(Instant::now());
+        self.extras.clear();
+        let Some(group) = self.undo.last().map(|change| change.group) else {
+            return;
+        };
+        while self.undo.last().is_some_and(|change| change.group == group) {
+            if let Some(change) = self.undo.pop() {
+                let end = Self::end_of(change.at, &change.inserted);
+                self.raw_replace(change.at, end, &change.removed);
+                self.cursor = change.before.0;
+                self.anchor = change.before.1;
+                self.redo.push(change);
+            }
         }
+        self.cursor = self.clamp(self.cursor);
+        self.anchor = self.clamp(self.anchor);
+        self.reveal = true;
+        self.last_edit = Some(Instant::now());
     }
 
     pub fn redo(&mut self) {
-        if let Some(change) = self.redo.pop() {
-            let end = Self::end_of(change.at, &change.removed);
-            self.raw_replace(change.at, end, &change.inserted);
-            self.cursor = change.after.0;
-            self.anchor = change.after.1;
-            self.undo.push(change);
-            self.reveal = true;
-            self.last_edit = Some(Instant::now());
+        self.extras.clear();
+        let Some(group) = self.redo.last().map(|change| change.group) else {
+            return;
+        };
+        while self.redo.last().is_some_and(|change| change.group == group) {
+            if let Some(change) = self.redo.pop() {
+                let end = Self::end_of(change.at, &change.removed);
+                self.raw_replace(change.at, end, &change.inserted);
+                self.cursor = change.after.0;
+                self.anchor = change.after.1;
+                self.undo.push(change);
+            }
         }
+        self.cursor = self.clamp(self.cursor);
+        self.anchor = self.clamp(self.anchor);
+        self.reveal = true;
+        self.last_edit = Some(Instant::now());
+    }
+
+    fn shift_pos(pos: Pos, start: Pos, old_end: Pos, new_end: Pos) -> Pos {
+        if pos < start {
+            return pos;
+        }
+        if pos < old_end {
+            return new_end;
+        }
+        if pos.line == old_end.line {
+            Pos::new(new_end.line, new_end.col + (pos.col - old_end.col))
+        } else {
+            Pos::new(pos.line - old_end.line + new_end.line, pos.col)
+        }
+    }
+
+    pub fn caret_count(&self) -> usize {
+        1 + self.extras.len()
+    }
+
+    fn each_caret(&mut self, action: impl FnMut(&mut Self, usize)) {
+        self.each_caret_grouped(false, action);
+    }
+
+    fn type_everywhere(&mut self, text: &str, prefs: &Prefs) {
+        let word = text.chars().all(is_word);
+        self.each_caret_grouped(word, |view, _| view.type_text(text, prefs));
+    }
+
+    fn each_caret_grouped(&mut self, typing: bool, mut action: impl FnMut(&mut Self, usize)) {
+        let mut carets: Vec<(usize, Pos, Pos)> = std::iter::once((0, self.cursor, self.anchor))
+            .chain(self.extras.iter().enumerate().map(|(index, (cursor, anchor))| (index + 1, *cursor, *anchor)))
+            .collect();
+        let mut order: Vec<(usize, Pos)> = carets.iter().map(|(index, cursor, anchor)| (*index, (*cursor).min(*anchor))).collect();
+        order.sort_by_key(|(_, pos)| *pos);
+        let rank: std::collections::HashMap<usize, usize> = order.iter().enumerate().map(|(rank, (index, _))| (*index, rank)).collect();
+        carets.sort_by(|a, b| b.1.max(b.2).cmp(&a.1.max(a.2)));
+        let continuing = typing
+            && !self.extras.is_empty()
+            && self.typing_group.is_some_and(|(group, when)| group == self.group && when.elapsed() < Duration::from_millis(1200));
+        if !continuing {
+            self.group += 1;
+        }
+        self.batch = true;
+        let single = carets.len() == 1;
+        let mut done: Vec<(usize, Pos, Pos)> = Vec::with_capacity(carets.len());
+        for (index, cursor, anchor) in carets {
+            self.cursor = self.clamp(cursor);
+            self.anchor = self.clamp(anchor);
+            if !single {
+                self.preferred_x = None;
+            }
+            self.log.clear();
+            action(self, rank.get(&index).copied().unwrap_or(0));
+            let changes = std::mem::take(&mut self.log);
+            for (start, old_end, new_end) in changes {
+                for entry in done.iter_mut() {
+                    entry.1 = Self::shift_pos(entry.1, start, old_end, new_end);
+                    entry.2 = Self::shift_pos(entry.2, start, old_end, new_end);
+                }
+            }
+            done.push((index, self.cursor, self.anchor));
+        }
+        self.batch = false;
+        self.typing_group = if typing { Some((self.group, Instant::now())) } else { None };
+        let primary = done.iter().find(|(index, _, _)| *index == 0).map(|(_, cursor, anchor)| (*cursor, *anchor)).unwrap_or((self.cursor, self.anchor));
+        self.cursor = primary.0;
+        self.anchor = primary.1;
+        self.extras = done.into_iter().filter(|(index, _, _)| *index != 0).map(|(_, cursor, anchor)| (cursor, anchor)).collect();
+        self.normalize_carets();
+    }
+
+    fn normalize_carets(&mut self) {
+        let primary = (self.cursor, self.anchor);
+        let mut all: Vec<(Pos, Pos)> = std::iter::once(primary).chain(self.extras.iter().copied()).map(|(c, a)| (self.clamp(c), self.clamp(a))).collect();
+        all.sort_by_key(|(cursor, anchor)| (*cursor).min(*anchor));
+        let mut merged: Vec<(Pos, Pos)> = Vec::new();
+        for caret in all {
+            if let Some(last) = merged.last() {
+                let last_end = last.0.max(last.1);
+                let start = caret.0.min(caret.1);
+                if start < last_end || (start == last_end && caret.0 == caret.1 && last.0 == last.1) {
+                    continue;
+                }
+            }
+            merged.push(caret);
+        }
+        let primary_index = merged.iter().position(|caret| *caret == (self.clamp(primary.0), self.clamp(primary.1))).unwrap_or(merged.len() - 1);
+        let (cursor, anchor) = merged.remove(primary_index);
+        self.cursor = cursor;
+        self.anchor = anchor;
+        self.extras = merged;
+    }
+
+    pub fn selections(&self) -> Vec<(Pos, Pos)> {
+        let mut all: Vec<(Pos, Pos)> = std::iter::once((self.cursor, self.anchor))
+            .chain(self.extras.iter().copied())
+            .map(|(cursor, anchor)| if cursor <= anchor { (cursor, anchor) } else { (anchor, cursor) })
+            .collect();
+        all.sort();
+        all
+    }
+
+    pub fn add_caret_vertical(&mut self, down: bool, tab: usize) {
+        let carets: Vec<Pos> = std::iter::once(self.cursor).chain(self.extras.iter().map(|(cursor, _)| *cursor)).collect();
+        let edge = if down { carets.iter().max() } else { carets.iter().min() }.copied().unwrap_or(self.cursor);
+        let index = self.visible_index(edge.line) as isize + if down { 1 } else { -1 };
+        if index < 0 || index as usize >= self.visible.len() {
+            return;
+        }
+        let line = self.visible[index as usize];
+        let display = self.col_to_display(self.cursor.line, self.cursor.col, tab);
+        let pos = Pos::new(line, self.display_to_col(line, display, tab));
+        self.extras.push((self.cursor, self.anchor));
+        self.cursor = pos;
+        self.anchor = pos;
+        self.normalize_carets();
+        self.reveal = true;
+    }
+
+    pub fn select_all_occurrences(&mut self) -> usize {
+        let needle = if self.has_selection() && self.selection().0.line == self.selection().1.line {
+            self.selected_text()
+        } else {
+            let (start, end) = self.word_bounds(self.cursor);
+            self.slice(start, end)
+        };
+        if needle.trim().is_empty() {
+            return 0;
+        }
+        let mut found = Vec::new();
+        for (line, text) in self.lines.iter().enumerate() {
+            let mut from = 0;
+            while let Some(at) = text[from..].find(&needle) {
+                let start = from + at;
+                let col = char_count(&text[..start]);
+                found.push((Pos::new(line, col + char_count(&needle)), Pos::new(line, col)));
+                from = start + needle.len().max(1);
+                if found.len() > 5000 {
+                    break;
+                }
+            }
+        }
+        if found.is_empty() {
+            return 0;
+        }
+        let count = found.len();
+        let (cursor, anchor) = found.remove(0);
+        self.cursor = cursor;
+        self.anchor = anchor;
+        self.extras = found;
+        self.normalize_carets();
+        count
+    }
+
+    fn column_select(&mut self, from: Pos, to: Pos, tab: usize) {
+        let first = from.line.min(to.line);
+        let last = from.line.max(to.line);
+        let a = self.col_to_display(from.line, from.col, tab);
+        let b = self.col_to_display(to.line, to.col, tab);
+        let mut carets = Vec::new();
+        for line in first..=last {
+            if !self.visible.contains(&line) {
+                continue;
+            }
+            let anchor = Pos::new(line, self.display_to_col(line, a, tab));
+            let cursor = Pos::new(line, self.display_to_col(line, b, tab));
+            carets.push((cursor, anchor));
+        }
+        if carets.is_empty() {
+            return;
+        }
+        let primary = if to.line >= from.line { carets.pop() } else { Some(carets.remove(0)) };
+        if let Some((cursor, anchor)) = primary {
+            self.cursor = cursor;
+            self.anchor = anchor;
+        }
+        self.extras = carets;
+    }
+
+    fn copy_text(&self) -> String {
+        if self.extras.is_empty() {
+            return if self.has_selection() { self.selected_text() } else { format!("{}\n", self.lines[self.cursor.line]) };
+        }
+        self.selections().into_iter().map(|(start, end)| self.slice(start, end)).collect::<Vec<_>>().join("\n")
     }
 
     pub fn replace_all_text(&mut self, text: &str) {
@@ -1324,6 +1543,40 @@ impl CodeView {
     }
 
     fn handle_key(&mut self, key: Key, modifiers: Modifiers, prefs: &Prefs, page_rows: usize, cols: usize, clipboard: &mut Option<String>) {
+        if modifiers.command && modifiers.alt && matches!(key, Key::ArrowUp | Key::ArrowDown) {
+            self.add_caret_vertical(key == Key::ArrowDown, prefs.tab_width.max(1));
+            return;
+        }
+        if self.extras.is_empty() {
+            self.group += 1;
+            self.batch = true;
+            self.key_single(key, modifiers, prefs, page_rows, cols, clipboard);
+            self.batch = false;
+            return;
+        }
+        self.complete = None;
+        let per_caret = matches!(
+            key,
+            Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End | Key::Backspace | Key::Delete | Key::Enter | Key::Tab
+        ) && !(modifiers.alt && matches!(key, Key::ArrowUp | Key::ArrowDown))
+            && !(modifiers.command && matches!(key, Key::Home | Key::End));
+        if key == Key::Escape {
+            self.extras.clear();
+            return;
+        }
+        if per_caret {
+            self.each_caret(|view, _| {
+                let mut ignored = None;
+                view.key_single(key, modifiers, prefs, page_rows, cols, &mut ignored);
+            });
+            self.reveal = true;
+            return;
+        }
+        self.extras.clear();
+        self.key_single(key, modifiers, prefs, page_rows, cols, clipboard);
+    }
+
+    fn key_single(&mut self, key: Key, modifiers: Modifiers, prefs: &Prefs, page_rows: usize, cols: usize, clipboard: &mut Option<String>) {
         let extend = modifiers.shift;
         let tab = prefs.tab_width;
         if let Some(completion) = self.complete.as_mut() {
@@ -1540,7 +1793,10 @@ impl CodeView {
             if let Some(point) = response.interact_pointer_pos() {
                 let pos = self.pos_at(point, origin, gutter, char_width, row_height, cols, tab);
                 let shift = ui.input(|input| input.modifiers.shift);
+                let command = ui.input(|input| input.modifiers.command);
+                let alt = ui.input(|input| input.modifiers.alt);
                 if response.triple_clicked() {
+                    self.extras.clear();
                     let next = self.visible.get(self.visible_index(pos.line) + 1).copied();
                     self.anchor = Pos::new(pos.line, 0);
                     self.cursor = match next {
@@ -1548,7 +1804,8 @@ impl CodeView {
                         None => Pos::new(pos.line, self.line_len(pos.line)),
                     };
                     self.drag_anchor = None;
-                } else if response.double_clicked() {
+                } else if response.double_clicked() && !command {
+                    self.extras.clear();
                     let (start, end) = self.word_bounds(pos);
                     self.anchor = start;
                     self.cursor = end;
@@ -1557,9 +1814,17 @@ impl CodeView {
                     if ui.input(|input| input.pointer.primary_down() || input.pointer.primary_released()) {
                         self.complete = None;
                         self.preferred_x = None;
-                        if shift {
+                        self.column_drag = alt && !command;
+                        if command && !shift && response.clicked() {
+                            self.extras.push((self.cursor, self.anchor));
+                            self.cursor = pos;
+                            self.anchor = pos;
+                            self.normalize_carets();
+                        } else if shift {
+                            self.extras.clear();
                             self.cursor = pos;
                         } else {
+                            self.extras.clear();
                             self.cursor = pos;
                             self.anchor = pos;
                         }
@@ -1568,8 +1833,12 @@ impl CodeView {
                     }
                 } else if response.dragged() && ui.input(|input| input.pointer.primary_down()) {
                     if let Some(anchor) = self.drag_anchor {
-                        self.anchor = anchor;
-                        self.cursor = pos;
+                        if self.column_drag {
+                            self.column_select(anchor, pos, tab);
+                        } else {
+                            self.anchor = anchor;
+                            self.cursor = pos;
+                        }
                         self.reveal = true;
                     }
                 }
@@ -1594,28 +1863,46 @@ impl CodeView {
                             if text == "\n" || text == "\r" {
                                 continue;
                             }
-                            if self.complete.is_some() && !text.chars().all(is_word) {
+                            if self.complete.is_some() && (!text.chars().all(is_word) || !self.extras.is_empty()) {
                                 self.complete = None;
                             }
-                            self.type_text(&text, prefs);
-                            typed = text.chars().all(is_word);
+                            self.type_everywhere(&text, prefs);
+                            typed = text.chars().all(is_word) && self.extras.is_empty();
                         },
                         Event::Ime(egui::ImeEvent::Commit(text)) => {
                             if !text.is_empty() {
-                                self.type_text(&text, prefs);
+                                self.each_caret(|view, _| view.type_text(&text, prefs));
                             }
                         },
                         Event::Copy => {
-                            let text = if self.has_selection() { self.selected_text() } else { format!("{}\n", self.lines[self.cursor.line]) };
-                            clipboard_out = Some(text);
+                            clipboard_out = Some(self.copy_text());
                         },
                         Event::Cut => {
-                            clipboard_out = Some(self.cut_text());
+                            if self.extras.is_empty() {
+                                clipboard_out = Some(self.cut_text());
+                            } else {
+                                clipboard_out = Some(self.copy_text());
+                                self.each_caret(|view, _| {
+                                    let (start, end) = view.selection();
+                                    view.edit(start, end, "", Kind::Other);
+                                });
+                            }
                         },
                         Event::Paste(text) => {
                             let text = text.replace("\r\n", "\n").replace('\r', "\n");
                             self.complete = None;
-                            self.insert(&text);
+                            let pieces: Vec<String> = text.trim_end_matches('\n').split('\n').map(str::to_string).collect();
+                            if !self.extras.is_empty() && pieces.len() == self.caret_count() {
+                                self.each_caret(|view, rank| {
+                                    let (start, end) = view.selection();
+                                    view.edit(start, end, &pieces[rank], Kind::Other);
+                                });
+                            } else {
+                                self.each_caret(|view, _| {
+                                    let (start, end) = view.selection();
+                                    view.edit(start, end, &text, Kind::Other);
+                                });
+                            }
                         },
                         Event::Key { key, pressed: true, modifiers, .. } => {
                             let mut clip = None;
@@ -1672,6 +1959,7 @@ impl CodeView {
                 ui.ctx().request_repaint_after(Duration::from_millis(30));
             }
             let (sel_start, sel_end) = self.selection();
+            let selections = self.selections();
             let bracket = if focused { self.matching_bracket() } else { None };
             let occurrence = if self.has_selection() && sel_start.line == sel_end.line {
                 let word = self.selected_text();
@@ -1765,13 +2053,24 @@ impl CodeView {
                         from = end;
                     }
                 }
-                if self.has_selection() && sel_start.line <= line && line <= sel_end.line {
+                for &(sel_start, sel_end) in &selections {
+                    if sel_start == sel_end || line < sel_start.line || line > sel_end.line {
+                        continue;
+                    }
                     let a = if line == sel_start.line { sel_start.col } else { 0 };
                     let b = if line == sel_end.line { sel_end.col } else { char_count(text) };
                     mark_range(a, b, selection_color);
                     if line != sel_end.line {
                         let p = cell_pos(col_display[b.min(col_display.len() - 1)]);
                         painter.rect_filled(Rect::from_min_size(p, Vec2::new(char_width * 0.6, row_height)), 0.0, selection_color);
+                    }
+                }
+                if focused {
+                    for (extra, _) in &self.extras {
+                        if extra.line == line {
+                            let p = cell_pos(col_display[extra.col.min(col_display.len() - 1)]);
+                            painter.rect_filled(Rect::from_min_size(p, Vec2::new(2.0, row_height)), 0.0, visuals.text_color().gamma_multiply(0.85));
+                        }
                     }
                 }
                 if let Some((a, b)) = bracket {

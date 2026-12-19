@@ -1467,6 +1467,20 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                             }
                         }
                     });
+                    ui.menu_button("Multiple Cursors", |ui| {
+                        for (label, keys, command) in [
+                            ("Select All Occurrences", "Alt+F3", "occurrences"),
+                            ("Add Cursor Above", "Ctrl+Alt+Up", "caret_above"),
+                            ("Add Cursor Below", "Ctrl+Alt+Down", "caret_below"),
+                        ] {
+                            if item(ui, label, keys) {
+                                if let Some(mut editor) = browser.active_editor() {
+                                    editor.command(command);
+                                }
+                            }
+                        }
+                        ui.label(RichText::new("Ctrl+click adds a cursor. Alt+drag selects a column. Esc goes back to one cursor.").small().weak());
+                    });
                     ui.menu_button("Bookmarks in File", |ui| {
                         for (label, keys, command) in [
                             ("Toggle Bookmark", "Ctrl+F2", "mark"),

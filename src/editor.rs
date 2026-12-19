@@ -288,6 +288,9 @@ impl Editor {
         if pressed(Modifiers::ALT | Modifiers::SHIFT, Key::Num0) {
             self.view.fold_all(false);
         }
+        if pressed(Modifiers::ALT, Key::F3) {
+            self.command("occurrences");
+        }
         if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::F2) {
             self.command("clear_marks");
         }
@@ -385,6 +388,12 @@ impl Editor {
                 self.goto.clear();
             },
             "find_files" => self.request = Some(Request::FindInFiles(self.query_from_selection())),
+            "occurrences" => {
+                let count = self.view.select_all_occurrences();
+                self.message = Some(if count == 0 { "Nothing to select".into() } else { format!("{count} cursors") });
+            },
+            "caret_above" => self.view.add_caret_vertical(false, self.tab),
+            "caret_below" => self.view.add_caret_vertical(true, self.tab),
             "mark" => self.view.toggle_mark(),
             "next_mark" => {
                 if !self.view.next_mark(true) {
