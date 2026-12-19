@@ -57,6 +57,7 @@ pub struct Running {
     window_context: Rc<WindowRenderingContext>,
     ui: UiState,
     top_px: f32,
+    page_rect: egui::Rect,
     page_visible: bool,
     mouse: PhysicalPosition<f64>,
     mouse_in_page: bool,
@@ -258,6 +259,7 @@ impl ApplicationHandler<Wake> for App {
             egui,
             ui,
             top_px: 0.0,
+            page_rect: egui::Rect::NOTHING,
             page_visible: true,
             mouse: PhysicalPosition::new(0.0, 0.0),
             mouse_in_page: false,
@@ -612,8 +614,11 @@ impl Running {
         if !self.page_visible {
             return None;
         }
-        let y = self.mouse.y as f32 - self.top_px;
-        (y >= 0.0).then(|| DevicePoint::new(self.mouse.x as f32, y))
+        let point = egui::pos2(self.mouse.x as f32, self.mouse.y as f32);
+        if !self.page_rect.contains(point) {
+            return None;
+        }
+        Some(DevicePoint::new(point.x - self.page_rect.min.x, point.y - self.page_rect.min.y))
     }
 
     fn redraw(&mut self) -> bool {
@@ -633,7 +638,7 @@ impl Running {
             self.browser.page_fullscreen.set(on);
             self.ui.page_fullscreen = on;
         }
-        let Running { browser, window_context, egui, ui: state, top_px, page_visible, title, started, snapshot, mouse, test_steps, test_pause, test_shot, .. } = self;
+        let Running { browser, window_context, egui, ui: state, top_px, page_rect, page_visible, title, started, snapshot, mouse, test_steps, test_pause, test_shot, .. } = self;
         browser.poll_chromium();
         browser.poll_tools(&egui.egui_ctx);
         if state.settings.remember_files && crate::instance::primary() && !crate::instance::private() {
@@ -658,6 +663,8 @@ impl Running {
             *top_px = drawn.top * pixels_per_point;
             *page_visible = drawn.page_visible;
             let page = root.available_rect_before_wrap();
+            state.page_origin = Some(page.min);
+            *page_rect = egui::Rect::from_min_max((page.min.to_vec2() * pixels_per_point).to_pos2(), (page.max.to_vec2() * pixels_per_point).to_pos2());
             let chromium_page = browser.active_chromium();
             if drawn.page_visible && chromium_page.is_some() {
                 if let Some(chromium_page) = chromium_page.as_ref() {
@@ -733,7 +740,7 @@ impl Running {
         }
         window_context.present();
 
-        if *page_visible && mouse.y as f32 >= *top_px {
+        if *page_visible && page_rect.contains(egui::pos2(mouse.x as f32, mouse.y as f32)) {
             let cursor = match browser.active_chromium() {
                 Some(page) => page.shared.cursor.get().or(Some(winit::window::CursorIcon::Default)),
                 None => browser.page_cursor.get(),
@@ -862,6 +869,14 @@ impl Running {
                         }
                         browser.window.request_redraw();
                     },
+                    Some(("dock", side)) => {
+                        let side = match side {
+                            "right" => browser::Side::Right,
+                            "left" => browser::Side::Left,
+                            _ => browser::Side::Bottom,
+                        };
+                        actions.push(Action::Dock(browser.active_index(), side));
+                    },
                     Some(("ui", "quickopen")) => state.quick_open_now(),
                     Some(("ui", "compare")) => state.compare_with_first_other(browser),
                     Some(("ui", "newtext")) => browser.open_editor(Editor::empty(browser.next_id())),
@@ -926,8 +941,9 @@ impl Running {
                     },
                     Some(("rclick", place)) => {
                         if let Some((x, y)) = place.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))) {
-                            if y >= *top_px && *page_visible {
-                                let page_y = y - *top_px;
+                            if page_rect.contains(egui::pos2(x, y)) && *page_visible {
+                                let page_y = y - page_rect.min.y;
+                                let x = x - page_rect.min.x;
                                 if let Some(page) = browser.active_chromium() {
                                     let scale = page.scale();
                                     page.mouse_move(x / scale, page_y / scale, 0);
@@ -1190,6 +1206,35 @@ impl Running {
                 Action::Reload => browser.reload_active(),
                 Action::Stop => browser.stop_active(),
                 Action::OpenDownloads => browser.open_downloads(),
+                Action::Dock(index, side) => browser.dock(index, side),
+                Action::Undock(side) => {
+                    browser.undock(side);
+                    state.dock_focus = None;
+                },
+                Action::MoveDock(from, to) => {
+                    browser.move_dock(from, to);
+                    state.dock_focus = Some(to);
+                },
+                Action::CloseDock(side) => {
+                    if !browser.close_dock(side) {
+                        state.confirm = Some(ui::Confirm::CloseTab(browser.active_index()));
+                    }
+                    state.dock_focus = None;
+                },
+                Action::SaveDock(side) => {
+                    let missing = browser.dock_editor(side).is_some_and(|editor| editor.path.is_none());
+                    let chosen = if missing { rfd::FileDialog::new().set_title("Save As").save_file() } else { None };
+                    if let Some(mut editor) = browser.dock_editor(side) {
+                        let result = match chosen {
+                            Some(path) => editor.save_to(path),
+                            None if missing => Ok(()),
+                            None => editor.save(),
+                        };
+                        if let Err(error) = result {
+                            state.notice = Some(format!("Could not save: {error}"));
+                        }
+                    }
+                },
                 Action::SaveAll => {
                     for index in 0..browser.count() {
                         if browser.editor_at(index).is_some_and(|editor| editor.dirty) {

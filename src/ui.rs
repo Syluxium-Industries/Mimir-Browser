@@ -19,6 +19,11 @@ pub enum Action {
     Save(usize),
     SaveAs(usize),
     SaveAll,
+    Dock(usize, browser::Side),
+    Undock(browser::Side),
+    MoveDock(browser::Side, browser::Side),
+    CloseDock(browser::Side),
+    SaveDock(browser::Side),
     SaveAndClose(usize),
     OpenInBrowser,
     Activate(usize),
@@ -118,6 +123,9 @@ pub struct UiState {
     pub workspace: Option<crate::workspace::Workspace>,
     quick_open: Option<crate::workspace::QuickOpen>,
     split: Option<Split>,
+    pub dock_focus: Option<browser::Side>,
+    pub page_origin: Option<egui::Pos2>,
+    dock_rects: Vec<(browser::Side, egui::Rect)>,
     pub pages: crate::pages::Pages,
     suggestions: Option<Suggestions>,
     suggest_index: Option<usize>,
@@ -478,7 +486,8 @@ fn draw_page_menu(ctx: &Context, browser: &Browser, top: f32, state: &UiState, a
     };
     let page = browser.page_state();
     let pixels_per_point = ctx.pixels_per_point();
-    let at = egui::pos2(hit.x / pixels_per_point, top + hit.y / pixels_per_point);
+    let left = state.page_origin.map(|origin| origin.x).unwrap_or(0.0);
+    let at = egui::pos2(left + hit.x / pixels_per_point, top + hit.y / pixels_per_point);
     let mut command: Option<PageCommand> = None;
     let engine = if state.settings.engine == "Custom" { "the web".to_string() } else { state.settings.engine.clone() };
     let marked = page.url.as_ref().is_some_and(|url| state.bookmarks.contains(url));
@@ -1336,7 +1345,7 @@ fn draw_downloads_popup(ctx: &Context, state: &mut UiState, actions: &mut Vec<Ac
     }
 }
 
-fn draw_controls(ctx: &Context, browser: &Browser, top: f32) {
+fn draw_controls(ctx: &Context, browser: &Browser, top: f32, left: f32) {
     let pixels_per_point = ctx.pixels_per_point();
     let count = browser.controls.borrow().len();
     for index in (0..count).rev() {
@@ -1351,7 +1360,7 @@ fn draw_controls(ctx: &Context, browser: &Browser, top: f32) {
                 Control::Select(select) => {
                     let rect = select.position();
                     let at = egui::pos2(
-                        rect.min.x as f32 / pixels_per_point,
+                        left + rect.min.x as f32 / pixels_per_point,
                         top + rect.max.y as f32 / pixels_per_point,
                     );
                     let width = (rect.width() as f32 / pixels_per_point).max(160.0);
@@ -1747,8 +1756,29 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         .unwrap_or((false, false));
     let can_back = page.can_back;
     let can_forward = page.can_forward;
+    if let Some(side) = browser.dock_shown.take() {
+        state.dock_focus = Some(side);
+    }
+    if let Some(pos) = ctx.input(|input| input.pointer.any_pressed().then(|| input.pointer.interact_pos()).flatten()) {
+        state.dock_focus = state.dock_rects.iter().find(|(_, rect)| rect.contains(pos)).map(|(side, _)| *side);
+    }
+    if state.dock_focus.is_some_and(|side| !browser.dock_sides().contains(&side)) {
+        state.dock_focus = None;
+    }
+    let dock_editor_focused = state.dock_focus.is_some_and(|side| browser.dock_editor(side).is_some());
+    for side in browser.dock_sides() {
+        if let Some(mut terminal) = browser.dock_terminal(side) {
+            terminal.claim_keys(ctx);
+        }
+    }
     if let Some(mut terminal) = browser.active_terminal() {
         terminal.claim_keys(ctx);
+    }
+    if let (true, Some(side)) = (dock_editor_focused, state.dock_focus) {
+        let save = browser.dock_editor(side).is_some_and(|mut editor| editor.shortcuts(ctx));
+        if save {
+            actions.push(Action::SaveDock(side));
+        }
     }
 
     if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::T) {
@@ -1809,7 +1839,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     if shortcut(ctx, Modifiers::COMMAND, Key::Q) {
         request_quit(browser, state, &mut actions);
     }
-    if editor_active {
+    if editor_active && !dock_editor_focused {
         if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
             actions.push(Action::SaveAs(active_index));
         }
@@ -2469,9 +2499,18 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                                         actions.push(Action::ToggleBookmark(index));
                                         ui.close();
                                     }
-                                } else if ui.button("Save").clicked() {
+                                } else if browser.editor_at(index).is_some() && ui.button("Save").clicked() {
                                     actions.push(Action::Save(index));
                                     ui.close();
+                                }
+                                if browser.dockable(index) {
+                                    ui.separator();
+                                    for side in [browser::Side::Bottom, browser::Side::Right, browser::Side::Left] {
+                                        if ui.button(format!("Dock at {}", side.name())).clicked() {
+                                            actions.push(Action::Dock(index, side));
+                                            ui.close();
+                                        }
+                                    }
                                 }
                                 ui.separator();
                                 if ui.button("Close Tab").clicked() {
@@ -2790,6 +2829,57 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         }
     }
 
+    state.dock_rects.clear();
+    let dock_prefs = state.editor_prefs();
+    for side in browser.dock_sides() {
+        let label = browser.dock_label(side);
+        let focused = state.dock_focus == Some(side);
+        let id = egui::Id::unique(("mimir-dock", side as u8));
+        let width = root.available_width();
+        let panel = match side {
+            browser::Side::Bottom => Panel::bottom(id).resizable(true).default_size(280.0).min_size(110.0),
+            browser::Side::Right => Panel::right(id).resizable(true).default_size((width * 0.42).max(320.0)).min_size(240.0),
+            browser::Side::Left => Panel::left(id).resizable(true).default_size((width * 0.42).max(320.0)).min_size(240.0),
+        };
+        let mut request = None;
+        let shown = panel.show(root, |ui| {
+            let header = ui.horizontal(|ui| {
+                ui.label(RichText::new(label.trim_start_matches("● ")).small().strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Close").on_hover_text("Close this pane").clicked() {
+                        actions.push(Action::CloseDock(side));
+                    }
+                    if ui.small_button("To Tabs").on_hover_text("Move back into the tab bar").clicked() {
+                        actions.push(Action::Undock(side));
+                    }
+                    for other in [browser::Side::Left, browser::Side::Right, browser::Side::Bottom] {
+                        if other != side && ui.small_button(other.name()).on_hover_text(format!("Move this pane to the {}", other.name().to_lowercase())).clicked() {
+                            actions.push(Action::MoveDock(side, other));
+                        }
+                    }
+                });
+            });
+            if focused {
+                let rect = header.response.rect;
+                ui.painter().line_segment([rect.left_top(), rect.right_top()], egui::Stroke::new(2.0, ui.visuals().selection.bg_fill));
+            }
+            if let Some(mut terminal) = browser.dock_terminal(side) {
+                terminal.show(ui, dark);
+            } else if let Some(mut editor) = browser.dock_editor(side) {
+                editor.show(ui, &dock_prefs);
+                request = editor.take_request();
+            } else if let Some(mut files) = browser.dock_files(side) {
+                files.show(ui);
+            }
+        });
+        state.dock_rects.push((side, shown.response.rect));
+        match request {
+            Some(crate::editor::Request::FindAllTabs(query)) => actions.push(Action::FindAllTabs(query)),
+            Some(crate::editor::Request::FindInFiles(query)) => state.find_files = Some(find_files_state(browser, query)),
+            None => {},
+        }
+    }
+
     if !editor_active {
         if let Some(split) = state.split.take() {
             if let Some(mut other) = browser.editor_by_id(split.other) {
@@ -2959,7 +3049,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         }
     }
 
-    draw_controls(ctx, browser, top);
+    draw_controls(ctx, browser, top, state.page_origin.map(|origin| origin.x).unwrap_or(0.0));
     draw_page_menu(ctx, browser, top, state, &mut actions, active_index);
     match download_anchor {
         Some(anchor) if state.downloads_open => draw_downloads_popup(ctx, state, &mut actions, anchor),

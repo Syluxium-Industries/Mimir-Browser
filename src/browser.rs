@@ -111,6 +111,28 @@ pub struct Tab {
     pub content: Content,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    Bottom,
+    Right,
+    Left,
+}
+
+impl Side {
+    pub fn name(self) -> &'static str {
+        match self {
+            Side::Bottom => "Bottom",
+            Side::Right => "Right",
+            Side::Left => "Left",
+        }
+    }
+}
+
+pub struct Docked {
+    pub side: Side,
+    pub content: Content,
+}
+
 pub enum Control {
     Select(SelectElement),
     Color(ColorPicker),
@@ -209,6 +231,8 @@ pub struct Browser {
     pub notices: RefCell<Vec<String>>,
     handoffs: RefCell<Vec<(WebViewId, Url)>>,
     pub page_menu: RefCell<Option<PendingMenu>>,
+    pub docks: RefCell<Vec<Docked>>,
+    pub dock_shown: Cell<Option<Side>>,
     fullscreen_request: Cell<Option<bool>>,
     pub page_fullscreen: Cell<bool>,
     page_dark: Cell<Option<bool>>,
@@ -251,6 +275,8 @@ impl Browser {
             notices: RefCell::new(Vec::new()),
             handoffs: RefCell::new(Vec::new()),
             page_menu: RefCell::new(None),
+            docks: RefCell::new(Vec::new()),
+            dock_shown: Cell::new(None),
             fullscreen_request: Cell::new(None),
             page_fullscreen: Cell::new(false),
             page_dark: Cell::new(None),
@@ -336,17 +362,17 @@ impl Browser {
     }
 
     pub fn editor_documents(&self) -> Vec<(u64, String, String)> {
-        self.tabs
-            .borrow()
-            .iter()
-            .filter_map(|tab| match &tab.content {
-                Content::Editor(editor) => Some((editor.id, editor.title(), editor.text())),
-                _ => None,
-            })
-            .collect()
+        let mut documents = Vec::new();
+        self.with_editors(|editor| documents.push((editor.id, editor.title(), editor.text())));
+        documents
     }
 
     pub fn activate_editor(&self, id: u64) -> bool {
+        let docked = self.docks.borrow().iter().find(|dock| matches!(&dock.content, Content::Editor(editor) if editor.id == id)).map(|dock| dock.side);
+        if let Some(side) = docked {
+            self.dock_shown.set(Some(side));
+            return true;
+        }
         let index = self.tabs.borrow().iter().position(|tab| matches!(&tab.content, Content::Editor(editor) if editor.id == id));
         match index {
             Some(index) => {
@@ -359,6 +385,14 @@ impl Browser {
 
     pub fn activate_path(&self, path: &Path) -> bool {
         let wanted = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let docked = self.docks.borrow().iter().find(|dock| match &dock.content {
+            Content::Editor(editor) => editor.path.as_ref().is_some_and(|own| std::fs::canonicalize(own).unwrap_or_else(|_| own.clone()) == wanted),
+            _ => false,
+        }).map(|dock| dock.side);
+        if let Some(side) = docked {
+            self.dock_shown.set(Some(side));
+            return true;
+        }
         let index = self.tabs.borrow().iter().position(|tab| match &tab.content {
             Content::Editor(editor) => editor.path.as_ref().is_some_and(|own| std::fs::canonicalize(own).unwrap_or_else(|_| own.clone()) == wanted),
             _ => false,
@@ -374,8 +408,10 @@ impl Browser {
 
     pub fn autosave(&self, seconds: u64, now: bool) -> Vec<String> {
         let mut problems = Vec::new();
-        for tab in self.tabs.borrow_mut().iter_mut() {
-            if let Content::Editor(editor) = &mut tab.content {
+        let mut tabs = self.tabs.borrow_mut();
+        let mut docks = self.docks.borrow_mut();
+        for content in tabs.iter_mut().map(|tab| &mut tab.content).chain(docks.iter_mut().map(|dock| &mut dock.content)) {
+            if let Content::Editor(editor) = content {
                 let due = if now { editor.dirty && editor.path.is_some() } else { editor.autosave_due(seconds) };
                 if due {
                     if let Err(error) = editor.autosave() {
@@ -1220,8 +1256,10 @@ impl Browser {
 
     pub fn poll_tools(&self, ctx: &egui::Context) {
         let mut opens = Vec::new();
-        for tab in self.tabs.borrow_mut().iter_mut() {
-            match &mut tab.content {
+        let mut tabs = self.tabs.borrow_mut();
+        let mut docks = self.docks.borrow_mut();
+        for content in tabs.iter_mut().map(|tab| &mut tab.content).chain(docks.iter_mut().map(|dock| &mut dock.content)) {
+            match content {
                 Content::Terminal(terminal) => {
                     terminal.poll(ctx);
                 },
@@ -1232,6 +1270,8 @@ impl Browser {
                 _ => {},
             }
         }
+        drop(tabs);
+        drop(docks);
         for path in opens {
             if !self.activate_path(&path) {
                 if let Err(error) = self.open_path(&path) {
@@ -1241,11 +1281,140 @@ impl Browser {
         }
     }
 
+    pub fn dockable(&self, index: usize) -> bool {
+        matches!(self.tabs.borrow().get(index).map(|tab| &tab.content), Some(Content::Editor(_) | Content::Terminal(_) | Content::Files(_)))
+    }
+
+    fn take_tab(&self, index: usize) -> Option<Content> {
+        let (content, remaining) = {
+            let mut tabs = self.tabs.borrow_mut();
+            if index >= tabs.len() {
+                return None;
+            }
+            let tab = tabs.remove(index);
+            (tab.content, tabs.len())
+        };
+        if remaining == 0 {
+            self.open_tab(blank());
+        } else {
+            let active = self.active.get();
+            let next = if active > index || active >= remaining { active.saturating_sub(1) } else { active };
+            self.activate(next.min(remaining - 1));
+        }
+        Some(content)
+    }
+
+    pub fn dock(&self, index: usize, side: Side) {
+        if !self.dockable(index) {
+            return;
+        }
+        if self.docks.borrow().iter().any(|dock| dock.side == side) {
+            self.undock(side);
+        }
+        let index = index.min(self.tabs.borrow().len().saturating_sub(1));
+        if let Some(content) = self.take_tab(index) {
+            self.docks.borrow_mut().push(Docked { side, content });
+            self.dock_shown.set(Some(side));
+        }
+        self.window.request_redraw();
+    }
+
+    pub fn undock(&self, side: Side) {
+        let position = self.docks.borrow().iter().position(|dock| dock.side == side);
+        if let Some(position) = position {
+            let dock = self.docks.borrow_mut().remove(position);
+            self.add(dock.content);
+        }
+    }
+
+    pub fn move_dock(&self, from: Side, to: Side) {
+        let mut docks = self.docks.borrow_mut();
+        for dock in docks.iter_mut() {
+            if dock.side == from {
+                dock.side = to;
+            } else if dock.side == to {
+                dock.side = from;
+            }
+        }
+        drop(docks);
+        self.dock_shown.set(Some(to));
+    }
+
+    pub fn close_dock(&self, side: Side) -> bool {
+        let dirty = self.docks.borrow().iter().any(|dock| dock.side == side && matches!(&dock.content, Content::Editor(editor) if editor.dirty));
+        if dirty {
+            self.undock(side);
+            return false;
+        }
+        self.docks.borrow_mut().retain(|dock| dock.side != side);
+        self.window.request_redraw();
+        true
+    }
+
+    pub fn dock_sides(&self) -> Vec<Side> {
+        let mut sides: Vec<Side> = self.docks.borrow().iter().map(|dock| dock.side).collect();
+        sides.sort_by_key(|side| *side as u8);
+        sides
+    }
+
+    pub fn dock_label(&self, side: Side) -> String {
+        self.docks
+            .borrow()
+            .iter()
+            .find(|dock| dock.side == side)
+            .map(|dock| match &dock.content {
+                Content::Editor(editor) => editor.title(),
+                Content::Terminal(terminal) => terminal.label(),
+                Content::Files(files) => files.label(),
+                _ => String::new(),
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn dock_editor(&self, side: Side) -> Option<RefMut<'_, Editor>> {
+        RefMut::filter_map(self.docks.borrow_mut(), |docks| {
+            docks.iter_mut().find(|dock| dock.side == side).and_then(|dock| match &mut dock.content {
+                Content::Editor(editor) => Some(editor.as_mut()),
+                _ => None,
+            })
+        })
+        .ok()
+    }
+
+    pub fn dock_terminal(&self, side: Side) -> Option<RefMut<'_, Terminal>> {
+        RefMut::filter_map(self.docks.borrow_mut(), |docks| {
+            docks.iter_mut().find(|dock| dock.side == side).and_then(|dock| match &mut dock.content {
+                Content::Terminal(terminal) => Some(terminal.as_mut()),
+                _ => None,
+            })
+        })
+        .ok()
+    }
+
+    pub fn dock_files(&self, side: Side) -> Option<RefMut<'_, Files>> {
+        RefMut::filter_map(self.docks.borrow_mut(), |docks| {
+            docks.iter_mut().find(|dock| dock.side == side).and_then(|dock| match &mut dock.content {
+                Content::Files(files) => Some(files.as_mut()),
+                _ => None,
+            })
+        })
+        .ok()
+    }
+
     pub fn open_editor(&self, editor: Editor) {
         self.add(Content::Editor(Box::new(editor)));
     }
 
     pub fn editor_by_id(&self, id: u64) -> Option<RefMut<'_, Editor>> {
+        let docked = RefMut::filter_map(self.docks.borrow_mut(), |docks| {
+            docks.iter_mut().find_map(|dock| match &mut dock.content {
+                Content::Editor(editor) if editor.id == id => Some(editor.as_mut()),
+                _ => None,
+            })
+        });
+        if let Ok(editor) = docked {
+            return Some(editor);
+        }
         RefMut::filter_map(self.tabs.borrow_mut(), |tabs| {
             tabs.iter_mut().find_map(|tab| match &mut tab.content {
                 Content::Editor(editor) if editor.id == id => Some(editor.as_mut()),
@@ -1256,14 +1425,9 @@ impl Browser {
     }
 
     pub fn editor_list(&self) -> Vec<(u64, String)> {
-        self.tabs
-            .borrow()
-            .iter()
-            .filter_map(|tab| match &tab.content {
-                Content::Editor(editor) => Some((editor.id, editor.title())),
-                _ => None,
-            })
-            .collect()
+        let mut list = Vec::new();
+        self.with_editors(|editor| list.push((editor.id, editor.title())));
+        list
     }
 
     pub fn open_editor_background(&self, editor: Editor) {
@@ -1276,15 +1440,18 @@ impl Browser {
                 visit(editor);
             }
         }
+        for dock in self.docks.borrow().iter() {
+            if let Content::Editor(editor) = &dock.content {
+                visit(editor);
+            }
+        }
     }
 
     pub fn editor_stamp(&self) -> u64 {
         let mut stamp = 0u64;
-        for tab in self.tabs.borrow().iter() {
-            if let Content::Editor(editor) = &tab.content {
-                stamp = stamp.wrapping_mul(1_000_003).wrapping_add(editor.id).wrapping_add(editor.view.version << 20).wrapping_add(editor.view.cursor.line as u64);
-            }
-        }
+        self.with_editors(|editor| {
+            stamp = stamp.wrapping_mul(1_000_003).wrapping_add(editor.id).wrapping_add(editor.view.version << 20).wrapping_add(editor.view.cursor.line as u64);
+        });
         stamp
     }
 
@@ -1366,6 +1533,8 @@ impl Browser {
 
     pub fn shut_down(&self) {
         self.controls.borrow_mut().clear();
+        let docks = std::mem::take(&mut *self.docks.borrow_mut());
+        drop(docks);
         let tabs = std::mem::take(&mut *self.tabs.borrow_mut());
         drop(tabs);
         self.servo.spin_event_loop();
@@ -1487,11 +1656,13 @@ impl Browser {
     }
 
     pub fn dirty_editors(&self) -> usize {
-        self.tabs
-            .borrow()
-            .iter()
-            .filter(|tab| matches!(&tab.content, Content::Editor(editor) if editor.dirty))
-            .count()
+        let mut count = 0;
+        self.with_editors(|editor| {
+            if editor.dirty {
+                count += 1;
+            }
+        });
+        count
     }
 
     pub fn active_label(&self) -> String {
