@@ -3363,6 +3363,11 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     let devtools_target = browser.focused_web();
     let mut devtools_close = false;
     let mut devtools_sources = Vec::new();
+    if browser.devtools_panel.borrow().is_some() && devtools_target.is_none() && browser.active_chromium().is_none() {
+        if let Some(old) = browser.devtools_panel.borrow_mut().take() {
+            old.close();
+        }
+    }
     if browser.devtools_panel.borrow().is_some() {
         if let Some(target) = devtools_target.as_ref() {
             let mut panel = browser.devtools_panel.borrow_mut();
@@ -3374,6 +3379,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             }
             drop(panel);
             let console = browser.console_for(target);
+            let requests = browser.requests_for(target);
             Panel::bottom("mimir-devtools").resizable(true).default_size(320.0).min_size(140.0).show(root, |ui| {
                 ui.set_min_height(ui.available_height());
                 let mut panel = browser.devtools_panel.borrow_mut();
@@ -3386,7 +3392,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                             }
                         });
                     });
-                    tools.show(ui, &console);
+                    tools.show(ui, &console, &requests);
                     devtools_sources.extend(tools.open_requests.drain(..));
                 }
             });
@@ -3395,8 +3401,12 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     if devtools_close {
         actions.push(Action::DevTools);
     }
-    for (name, text, kind) in devtools_sources {
-        browser.open_editor(crate::editor::Editor::from_text(browser.next_id(), text, kind, name));
+    for (name, text, kind, at) in devtools_sources {
+        let mut editor = crate::editor::Editor::from_text(browser.next_id(), text, kind, name);
+        if let Some((row, column)) = at {
+            editor.go_to(row.saturating_sub(1), column.saturating_sub(1), 0);
+        }
+        browser.open_editor(editor);
     }
     state.dock_rects.clear();
     state.dock_web_rects.clear();

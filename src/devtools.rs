@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Button, RichText};
@@ -26,6 +26,32 @@ struct Node {
     children: Vec<Node>,
     path: Vec<usize>,
 }
+
+enum Edit {
+    SetAttribute(String, String),
+    RemoveAttribute(String),
+    SetStyle(String, String),
+    RemoveStyle(String),
+}
+
+#[derive(Clone)]
+pub struct Request {
+    pub method: String,
+    pub url: String,
+    pub kind: String,
+    pub headers: Vec<(String, String)>,
+    pub main_frame: bool,
+}
+
+#[derive(Clone)]
+struct Response {
+    status: String,
+    headers: Vec<(String, String)>,
+    body: String,
+    source: String,
+}
+
+static LOCATION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"((?:https?|file)://\S+?):(\d+):(\d+)").expect("location pattern"));
 
 #[derive(Clone)]
 pub struct LogLine {
@@ -61,6 +87,9 @@ struct Shared {
     log: Vec<LogLine>,
     error: Option<String>,
     picked: Option<Vec<usize>>,
+    inline_styles: Vec<(String, String)>,
+    responses: std::collections::HashMap<String, Response>,
+    loading: HashSet<String>,
 }
 
 pub struct DevTools {
@@ -73,9 +102,16 @@ pub struct DevTools {
     picking: bool,
     polled: Instant,
     seen: usize,
-    fetched: Arc<Mutex<Vec<(String, String)>>>,
-    pub open_requests: Vec<(String, String, &'static str)>,
+    fetched: Arc<Mutex<Vec<(String, String, Option<(usize, usize)>)>>>,
+    fetched_responses: Arc<Mutex<Vec<(String, Response)>>>,
+    pub open_requests: Vec<(String, String, &'static str, Option<(usize, usize)>)>,
     loaded: bool,
+    new_attribute: String,
+    new_style: String,
+    focus_style: bool,
+    net_filter: String,
+    net_selected: Option<usize>,
+    net_polled: Instant,
 }
 
 fn quote(text: &str) -> String {
@@ -233,8 +269,15 @@ impl DevTools {
             polled: Instant::now(),
             seen: 0,
             fetched: Arc::new(Mutex::new(Vec::new())),
+            fetched_responses: Arc::new(Mutex::new(Vec::new())),
             open_requests: Vec::new(),
             loaded: false,
+            new_attribute: String::new(),
+            new_style: String::new(),
+            focus_style: false,
+            net_filter: String::new(),
+            net_selected: None,
+            net_polled: Instant::now(),
         }
     }
 
@@ -293,7 +336,8 @@ impl DevTools {
   const r = el.getBoundingClientRect(); box.style.left = r.left + 'px'; box.style.top = r.top + 'px'; box.style.width = r.width + 'px'; box.style.height = r.height + 'px';
   const styles = []; try {{ const cs = getComputedStyle(el); for (let i = 0; i < cs.length; i++) {{ const name = cs[i]; styles.push([name, cs.getPropertyValue(name)]); }} }} catch (error) {{}}
   const attributes = []; for (const a of el.attributes) attributes.push([a.name, a.value]);
-  return JSON.stringify({{ rect: [r.left, r.top, r.width, r.height], styles, attributes }}); }})()"#,
+  const inline = []; for (let i = 0; i < el.style.length; i++) {{ const name = el.style[i]; inline.push([name, el.style.getPropertyValue(name) + (el.style.getPropertyPriority(name) ? ' !important' : '')]); }}
+  return JSON.stringify({{ rect: [r.left, r.top, r.width, r.height], styles, attributes, inline }}); }})()"#,
             path = path_js(&path)
         );
         self.run(script, |shared, result| {
@@ -317,6 +361,7 @@ impl DevTools {
                     styles.sort();
                     shared.styles = styles;
                     shared.selected_attributes = pairs("attributes");
+                    shared.inline_styles = pairs("inline");
                     shared.rect = value.get("rect").and_then(|rect| rect.as_array()).and_then(|rect| {
                         Some([rect.first()?.as_f64()?, rect.get(1)?.as_f64()?, rect.get(2)?.as_f64()?, rect.get(3)?.as_f64()?])
                     });
@@ -326,6 +371,39 @@ impl DevTools {
     }
 
     fn refresh_network(&self) {
+        self.run(NET_HOOK.into(), |_, _| {});
+        self.run("JSON.stringify((window.__mimirNet || []).splice(0))".into(), |shared, result| {
+            if let Ok(JSValue::String(text)) = result {
+                if let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(&text) {
+                    for entry in entries {
+                        let Some(url) = entry.get("url").and_then(|url| url.as_str()) else {
+                            continue;
+                        };
+                        let headers = entry
+                            .get("headers")
+                            .and_then(|list| list.as_array())
+                            .map(|list| {
+                                list.iter()
+                                    .filter_map(|pair| {
+                                        let pair = pair.as_array()?;
+                                        Some((pair.first()?.as_str()?.to_string(), pair.get(1)?.as_str().unwrap_or("").to_string()))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        shared.responses.insert(
+                            url.to_string(),
+                            Response {
+                                status: entry.get("status").and_then(|status| status.as_str()).unwrap_or("").to_string(),
+                                headers,
+                                body: entry.get("body").and_then(|body| body.as_str()).unwrap_or("").to_string(),
+                                source: "Recorded as the page received it".into(),
+                            },
+                        );
+                    }
+                }
+            }
+        });
         self.run(NETWORK_SCRIPT.into(), |shared, result| {
             if let Ok(JSValue::String(text)) = result {
                 if let Ok(serde_json::Value::Array(rows)) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -423,7 +501,7 @@ impl DevTools {
         });
     }
 
-    fn fetch_source(&self, url: String) {
+    fn fetch_source(&self, url: String, at: Option<(usize, usize)>) {
         let fetched = self.fetched.clone();
         let _ = std::thread::Builder::new().name("mimir-devtools-fetch".into()).spawn(move || {
             let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build().into();
@@ -432,7 +510,7 @@ impl DevTools {
                 Err(error) => format!("Could not load {url}: {error}"),
             };
             if let Ok(mut fetched) = fetched.lock() {
-                fetched.push((url, text));
+                fetched.push((url, text, at));
             }
         });
     }
@@ -441,10 +519,21 @@ impl DevTools {
         self.webview.evaluate_javascript(HIGHLIGHT_OFF.to_string(), |_| {});
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, console: &[LogLine]) {
+    pub fn show(&mut self, ui: &mut egui::Ui, console: &[LogLine], requests: &[Request]) {
         if !self.loaded {
             self.loaded = true;
             self.refresh_dom();
+            self.run(NET_HOOK.into(), |_, _| {});
+        }
+        if let Ok(mut fetched) = self.fetched_responses.lock() {
+            let mut shared = self.shared.borrow_mut();
+            for (url, response) in fetched.drain(..) {
+                shared.loading.remove(&url);
+                shared.responses.insert(url, response);
+            }
+        }
+        if !self.shared.borrow().loading.is_empty() {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
         if console.len() > self.seen {
             let fresh: Vec<LogLine> = console[self.seen..].to_vec();
@@ -454,10 +543,9 @@ impl DevTools {
             self.seen = console.len();
         }
         if let Ok(mut fetched) = self.fetched.lock() {
-            for (url, text) in fetched.drain(..) {
-                let kind = if url.to_lowercase().contains(".css") { "css" } else { "js" };
-                let name = url.rsplit('/').next().unwrap_or(&url).split('?').next().unwrap_or("source").to_string();
-                self.open_requests.push((name, text, kind));
+            for (url, text, at) in fetched.drain(..) {
+                let (name, kind) = source_name(&url);
+                self.open_requests.push((name, text, kind, at));
             }
         }
         if self.picking && self.polled.elapsed() >= Duration::from_millis(250) {
@@ -510,7 +598,7 @@ impl DevTools {
         match self.tab {
             Tab::Elements => self.elements(ui),
             Tab::Console => self.console(ui),
-            Tab::Network => self.network(ui),
+            Tab::Network => self.network(ui, requests),
             Tab::Storage => self.storage(ui),
             Tab::Sources => self.sources(ui),
         }
@@ -519,6 +607,8 @@ impl DevTools {
     fn elements(&mut self, ui: &mut egui::Ui) {
         let mut chosen = None;
         let mut toggled = None;
+        let mut edits: Vec<Edit> = Vec::new();
+        let mut selected_path: Option<Vec<usize>> = None;
         let width = ui.available_width();
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
@@ -539,35 +629,86 @@ impl DevTools {
             ui.separator();
             ui.vertical(|ui| {
                 egui::ScrollArea::vertical().id_salt("mimir-devtools-styles").auto_shrink([false, false]).show(ui, |ui| {
-                    let shared = self.shared.borrow();
-                    if shared.selected.is_none() {
+                    let mut shared = self.shared.borrow_mut();
+                    let Some(path) = shared.selected.clone() else {
                         ui.label(RichText::new("Select an element in the tree, or use Pick an Element.").weak());
                         return;
-                    }
+                    };
                     if let Some([x, y, w, h]) = shared.rect {
                         ui.label(RichText::new("Box").strong());
                         ui.label(RichText::new(format!("{w:.0} × {h:.0} at {x:.0}, {y:.0}")).monospace());
                         ui.add_space(6.0);
                     }
-                    if !shared.selected_attributes.is_empty() {
-                        ui.label(RichText::new("Attributes").strong());
-                        for (name, value) in &shared.selected_attributes {
-                            ui.label(RichText::new(format!("{name} = {value}")).monospace().size(12.0));
+                    ui.label(RichText::new("Attributes").strong());
+                    egui::Grid::new("mimir-devtools-attributes").num_columns(3).spacing([8.0, 2.0]).show(ui, |ui| {
+                        for (name, value) in shared.selected_attributes.iter_mut() {
+                            ui.label(RichText::new(name.as_str()).monospace().size(12.0).color(ui.visuals().hyperlink_color));
+                            let field = ui.add_sized([((ui.available_width() - 70.0).max(120.0)).min(420.0), 20.0], egui::TextEdit::singleline(value).font(egui::TextStyle::Monospace));
+                            if field.lost_focus() && field.changed() || field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                                edits.push(Edit::SetAttribute(name.clone(), value.clone()));
+                            }
+                            if ui.small_button("Remove").clicked() {
+                                edits.push(Edit::RemoveAttribute(name.clone()));
+                            }
+                            ui.end_row();
                         }
-                        ui.add_space(6.0);
+                    });
+                    ui.horizontal(|ui| {
+                        let field = ui.add(egui::TextEdit::singleline(&mut self.new_attribute).font(egui::TextStyle::Monospace).hint_text("new attribute: name=value").desired_width(230.0));
+                        let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        if (entered || ui.small_button("Add").clicked()) && !self.new_attribute.trim().is_empty() {
+                            let text = std::mem::take(&mut self.new_attribute);
+                            let (name, value) = text.split_once('=').unwrap_or((text.as_str(), ""));
+                            edits.push(Edit::SetAttribute(name.trim().to_string(), value.trim().trim_matches('"').to_string()));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Inline styles").strong());
+                    if shared.inline_styles.is_empty() {
+                        ui.label(RichText::new("None. Add a property below, or click a computed style to change it.").small().weak());
                     }
+                    egui::Grid::new("mimir-devtools-inline").num_columns(3).spacing([8.0, 2.0]).show(ui, |ui| {
+                        for (name, value) in shared.inline_styles.iter_mut() {
+                            ui.label(RichText::new(name.as_str()).monospace().size(12.0).color(ui.visuals().hyperlink_color));
+                            let field = ui.add_sized([((ui.available_width() - 70.0).max(120.0)).min(420.0), 20.0], egui::TextEdit::singleline(value).font(egui::TextStyle::Monospace));
+                            if field.lost_focus() && field.changed() || field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                                edits.push(Edit::SetStyle(name.clone(), value.clone()));
+                            }
+                            if ui.small_button("Remove").clicked() {
+                                edits.push(Edit::RemoveStyle(name.clone()));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let field = ui.add(egui::TextEdit::singleline(&mut self.new_style).font(egui::TextStyle::Monospace).hint_text("new property: name: value").desired_width(230.0));
+                        if self.focus_style {
+                            field.request_focus();
+                            self.focus_style = false;
+                        }
+                        let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        if (entered || ui.small_button("Add").clicked()) && !self.new_style.trim().is_empty() {
+                            let text = std::mem::take(&mut self.new_style);
+                            let (name, value) = text.split_once(':').unwrap_or((text.as_str(), ""));
+                            edits.push(Edit::SetStyle(name.trim().to_string(), value.trim().trim_end_matches(';').to_string()));
+                        }
+                    });
+                    ui.add_space(6.0);
                     ui.label(RichText::new("Computed styles").strong());
-                    drop(shared);
                     ui.add(egui::TextEdit::singleline(&mut self.style_filter).hint_text("Filter, for example color or margin").desired_width(f32::INFINITY));
-                    let shared = self.shared.borrow();
                     let filter = self.style_filter.to_lowercase();
                     egui::Grid::new("mimir-devtools-style-grid").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
                         for (name, value) in shared.styles.iter().filter(|(name, value)| filter.is_empty() || name.contains(&filter) || value.to_lowercase().contains(&filter)) {
-                            ui.label(RichText::new(name).monospace().size(12.0).color(ui.visuals().hyperlink_color));
+                            let label = ui.add(Button::new(RichText::new(name).monospace().size(12.0).color(ui.visuals().hyperlink_color)).frame_when_inactive(false)).on_hover_text("Change this property");
+                            if label.clicked() {
+                                self.new_style = format!("{name}: {value}");
+                                self.focus_style = true;
+                            }
                             ui.label(RichText::new(value).monospace().size(12.0));
                             ui.end_row();
                         }
                     });
+                    selected_path = Some(path);
                 });
             });
         });
@@ -577,12 +718,32 @@ impl DevTools {
                 shared.expanded.insert(path);
             }
         }
+        if let (Some(path), false) = (selected_path, edits.is_empty()) {
+            for change in edits {
+                let body = match change {
+                    Edit::SetAttribute(name, value) => format!("el.setAttribute({}, {});", quote(&name), quote(&value)),
+                    Edit::RemoveAttribute(name) => format!("el.removeAttribute({});", quote(&name)),
+                    Edit::SetStyle(name, value) => {
+                        let (value, priority) = match value.strip_suffix("!important") {
+                            Some(rest) => (rest.trim().to_string(), "important"),
+                            None => (value, ""),
+                        };
+                        format!("el.style.setProperty({}, {}, {});", quote(&name), quote(&value), quote(priority))
+                    },
+                    Edit::RemoveStyle(name) => format!("el.style.removeProperty({});", quote(&name)),
+                };
+                self.run(format!("(() => {{ {FIND} const el = __find({}); if (!el) return ''; {body} return ''; }})()", path_js(&path)), |_, _| {});
+            }
+            self.select(path);
+            self.refresh_dom();
+        }
         if let Some(path) = chosen {
             self.select(path);
         }
     }
 
     fn console(&mut self, ui: &mut egui::Ui) {
+        let mut go_source = None;
         let height = ui.available_height() - 34.0;
         egui::ScrollArea::vertical().id_salt("mimir-devtools-console").max_height(height.max(60.0)).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
             let shared = self.shared.borrow();
@@ -591,16 +752,37 @@ impl DevTools {
             }
             for line in &shared.log {
                 let (prefix, color) = match line.level.as_str() {
-                    "error" => ("✕ ", ui.visuals().error_fg_color),
+                    "error" => ("x ", ui.visuals().error_fg_color),
                     "warn" => ("! ", ui.visuals().warn_fg_color),
                     "input" => ("> ", ui.visuals().hyperlink_color),
                     "result" => ("< ", ui.visuals().weak_text_color()),
                     _ => ("  ", ui.visuals().text_color()),
                 };
-                let prefix = if prefix == "✕ " { "x " } else { prefix };
-                ui.label(RichText::new(format!("{prefix}{}", line.text)).monospace().size(12.0).color(color));
+                match LOCATION.captures(&line.text) {
+                    Some(found) => {
+                        let whole = found.get(0).map(|m| (m.start(), m.end())).unwrap_or((0, 0));
+                        let url = found[1].to_string();
+                        let row: usize = found[2].parse().unwrap_or(1);
+                        let column: usize = found[3].parse().unwrap_or(1);
+                        let name = url.rsplit('/').next().filter(|name| !name.is_empty()).unwrap_or(&url).split('?').next().unwrap_or("").to_string();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.label(RichText::new(format!("{prefix}{}", &line.text[..whole.0])).monospace().size(12.0).color(color));
+                            if ui.link(RichText::new(format!("{name}:{row}:{column}")).monospace().size(12.0)).on_hover_text(format!("Open {url} at line {row}")).clicked() {
+                                go_source = Some((url.clone(), row, column));
+                            }
+                            ui.label(RichText::new(&line.text[whole.1..]).monospace().size(12.0).color(color));
+                        });
+                    },
+                    None => {
+                        ui.label(RichText::new(format!("{prefix}{}", line.text)).monospace().size(12.0).color(color));
+                    },
+                }
             }
         });
+        if let Some((url, row, column)) = go_source {
+            self.fetch_source(url, Some((row, column)));
+        }
         ui.horizontal(|ui| {
             let field = ui.add(egui::TextEdit::singleline(&mut self.input).font(egui::TextStyle::Monospace).hint_text("JavaScript, then Enter").desired_width(ui.available_width() - 130.0));
             let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
@@ -619,30 +801,127 @@ impl DevTools {
         });
     }
 
-    fn network(&mut self, ui: &mut egui::Ui) {
-        let shared = self.shared.borrow();
-        if shared.network.is_empty() {
-            ui.label(RichText::new("No requests recorded yet. Press Refresh after the page has loaded.").weak());
+    fn network(&mut self, ui: &mut egui::Ui, requests: &[Request]) {
+        if self.net_polled.elapsed() >= Duration::from_secs(2) {
+            self.net_polled = Instant::now();
+            self.refresh_network();
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(2));
+        if requests.is_empty() {
+            ui.label(RichText::new("No requests yet. Reload the page to see everything it loads.").weak());
             return;
         }
-        let total: u64 = shared.network.iter().map(|row| row.4).sum();
-        ui.label(RichText::new(format!("{} requests · {}", shared.network.len(), crate::downloads::size(total))).small());
-        egui::ScrollArea::both().id_salt("mimir-devtools-network").auto_shrink([false, false]).show(ui, |ui| {
-            egui::Grid::new("mimir-devtools-network-grid").num_columns(5).striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
-                for heading in ["Address", "Type", "Start", "Time", "Size"] {
-                    ui.label(RichText::new(heading).small().strong());
-                }
-                ui.end_row();
-                for (name, kind, start, duration, size) in &shared.network {
-                    let short = if name.len() > 90 { format!("{}…", &name[..name.char_indices().nth(88).map(|(index, _)| index).unwrap_or(name.len())]) } else { name.clone() };
-                    ui.label(RichText::new(short).monospace().size(12.0)).on_hover_text(name);
-                    ui.label(RichText::new(kind).size(12.0));
-                    ui.label(RichText::new(format!("{start:.0} ms")).size(12.0));
-                    ui.label(RichText::new(format!("{duration:.0} ms")).size(12.0));
-                    ui.label(RichText::new(if *size > 0 { crate::downloads::size(*size) } else { "cached".into() }).size(12.0));
-                    ui.end_row();
-                }
+        let mut load: Option<Request> = None;
+        let mut open: Option<(String, String)> = None;
+        {
+            let shared = self.shared.borrow();
+            let timing: std::collections::HashMap<&str, (f64, u64)> = shared.network.iter().map(|row| (row.0.as_str(), (row.3, row.4))).collect();
+            let total: u64 = shared.network.iter().map(|row| row.4).sum();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} requests · {} transferred", requests.len(), crate::downloads::size(total))).small());
+                ui.add(egui::TextEdit::singleline(&mut self.net_filter).hint_text("Filter addresses").desired_width(220.0));
             });
+            let filter = self.net_filter.to_lowercase();
+            let width = ui.available_width();
+            let showing = self.net_selected.and_then(|index| requests.get(index)).cloned();
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(if showing.is_some() { (width * 0.5).max(260.0) } else { width });
+                    egui::ScrollArea::both().id_salt("mimir-devtools-network").auto_shrink([false, false]).show(ui, |ui| {
+                        egui::Grid::new("mimir-devtools-network-grid").num_columns(5).striped(true).spacing([14.0, 3.0]).show(ui, |ui| {
+                            for heading in ["Method", "Address", "Type", "Time", "Size"] {
+                                ui.label(RichText::new(heading).small().strong());
+                            }
+                            ui.end_row();
+                            for (index, request) in requests.iter().enumerate().filter(|(_, request)| filter.is_empty() || request.url.to_lowercase().contains(&filter)) {
+                                ui.label(RichText::new(&request.method).size(12.0));
+                                let short = if request.url.chars().count() > 80 { format!("{}…", request.url.chars().take(78).collect::<String>()) } else { request.url.clone() };
+                                if ui.selectable_label(self.net_selected == Some(index), RichText::new(short).monospace().size(12.0)).on_hover_text(&request.url).clicked() {
+                                    self.net_selected = if self.net_selected == Some(index) { None } else { Some(index) };
+                                }
+                                ui.label(RichText::new(&request.kind).size(12.0));
+                                match timing.get(request.url.as_str()) {
+                                    Some((duration, size)) => {
+                                        ui.label(RichText::new(format!("{duration:.0} ms")).size(12.0));
+                                        ui.label(RichText::new(if *size > 0 { crate::downloads::size(*size) } else { String::new() }).size(12.0));
+                                    },
+                                    None => {
+                                        ui.label("");
+                                        ui.label("");
+                                    },
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+                });
+                let Some(request) = showing else {
+                    return;
+                };
+                ui.separator();
+                ui.vertical(|ui| {
+                    egui::ScrollArea::vertical().id_salt("mimir-devtools-request").auto_shrink([false, false]).show(ui, |ui| {
+                        ui.label(RichText::new("Request").strong());
+                        ui.add(egui::Label::new(RichText::new(format!("{} {}", request.method, request.url)).monospace().size(12.0)).wrap());
+                        ui.label(RichText::new(format!("Type: {}{}", request.kind, if request.main_frame { " (the page itself)" } else { "" })).small());
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Request headers").strong());
+                        header_grid(ui, "mimir-devtools-request-headers", &request.headers);
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Response").strong());
+                        match shared.responses.get(&request.url) {
+                            Some(response) => {
+                                ui.label(RichText::new(&response.status).monospace());
+                                ui.label(RichText::new(&response.source).small().weak());
+                                ui.add_space(4.0);
+                                ui.label(RichText::new("Response headers").strong());
+                                header_grid(ui, "mimir-devtools-response-headers", &response.headers);
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Body").strong());
+                                    if ui.small_button("Open in Editor").clicked() {
+                                        open = Some((request.url.clone(), response.body.clone()));
+                                    }
+                                    if ui.small_button("Load Again").clicked() {
+                                        load = Some(request.clone());
+                                    }
+                                });
+                                let mut body: &str = &response.body;
+                                ui.add(egui::TextEdit::multiline(&mut body).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).desired_rows(10));
+                            },
+                            None if shared.loading.contains(&request.url) => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Loading the response...");
+                                });
+                            },
+                            None => {
+                                if ui.button("Load the Response").on_hover_text("Requests this address again with the same headers and shows the status, headers and body the server sends back").clicked() {
+                                    load = Some(request.clone());
+                                }
+                            },
+                        }
+                    });
+                });
+            });
+        }
+        if let Some(request) = load {
+            self.load_response(request);
+        }
+        if let Some((url, body)) = open {
+            let (name, kind) = source_name(&url);
+            self.open_requests.push((name, body, kind, None));
+        }
+    }
+
+    fn load_response(&self, request: Request) {
+        self.shared.borrow_mut().loading.insert(request.url.clone());
+        let fetched = self.fetched_responses.clone();
+        let _ = std::thread::Builder::new().name("mimir-devtools-response".into()).spawn(move || {
+            let response = repeat_request(&request);
+            if let Ok(mut fetched) = fetched.lock() {
+                fetched.push((request.url, response));
+            }
         });
     }
 
@@ -687,7 +966,7 @@ impl DevTools {
     }
 
     fn sources(&mut self, ui: &mut egui::Ui) {
-        let mut open: Vec<(String, String, &'static str)> = Vec::new();
+        let mut open: Vec<(String, String, &'static str, Option<(usize, usize)>)> = Vec::new();
         let mut fetch: Vec<String> = Vec::new();
         {
             let shared = self.shared.borrow();
@@ -701,7 +980,7 @@ impl DevTools {
                     let label = if src.is_empty() { format!("Inline script {} ({} characters)", index + 1, inline.chars().count()) } else { src.clone() };
                     if ui.add(Button::new(RichText::new(label).monospace().size(12.0)).frame_when_inactive(false)).on_hover_text("Open in the code editor").clicked() {
                         if src.is_empty() {
-                            open.push((format!("inline-script-{}.js", index + 1), inline.clone(), "js"));
+                            open.push((format!("inline-script-{}.js", index + 1), inline.clone(), "js", None));
                         } else {
                             fetch.push(src.clone());
                         }
@@ -716,15 +995,122 @@ impl DevTools {
                 }
                 for (index, text) in sources.inline_styles.iter().enumerate() {
                     if ui.add(Button::new(RichText::new(format!("Inline style {} ({} characters)", index + 1, text.chars().count())).monospace().size(12.0)).frame_when_inactive(false)).clicked() {
-                        open.push((format!("inline-style-{}.css", index + 1), text.clone(), "css"));
+                        open.push((format!("inline-style-{}.css", index + 1), text.clone(), "css", None));
                     }
                 }
             });
         }
         self.open_requests.extend(open);
         for url in fetch {
-            self.fetch_source(url);
+            self.fetch_source(url, None);
         }
+    }
+}
+
+const NET_HOOK: &str = r#"(() => {
+  if (window.__mimirNetHooked) return '';
+  window.__mimirNetHooked = true;
+  window.__mimirNet = [];
+  const keep = (entry) => { window.__mimirNet.push(entry); if (window.__mimirNet.length > 200) window.__mimirNet.shift(); };
+  const listOf = (headers) => { const out = []; try { headers.forEach((value, key) => out.push([key, value])); } catch (error) {} return out; };
+  const original = window.fetch;
+  if (original) window.fetch = function (input, init) {
+    let url = '';
+    try { url = new URL(typeof input === 'string' ? input : (input && input.url) || String(input), location.href).href; } catch (error) {}
+    return original.apply(this, arguments).then((response) => {
+      try { response.clone().text().then((body) => keep({ url, status: response.status + ' ' + response.statusText, headers: listOf(response.headers), body: body.slice(0, 200000) })).catch(() => {}); } catch (error) {}
+      return response;
+    });
+  };
+  const open = XMLHttpRequest.prototype.open;
+  const send = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (method, url) { try { this.__mimirUrl = new URL(url, location.href).href; } catch (error) {} return open.apply(this, arguments); };
+  XMLHttpRequest.prototype.send = function () {
+    this.addEventListener('loadend', () => {
+      const headers = (this.getAllResponseHeaders() || '').trim().split(/[\r\n]+/).filter(Boolean).map((line) => { const at = line.indexOf(':'); return [line.slice(0, at).trim(), line.slice(at + 1).trim()]; });
+      let body = '';
+      try { body = (this.responseType === '' || this.responseType === 'text') ? this.responseText : '[' + this.responseType + ' data]'; } catch (error) {}
+      keep({ url: this.__mimirUrl || '', status: this.status + ' ' + this.statusText, headers, body: String(body).slice(0, 200000) });
+    });
+    return send.apply(this, arguments);
+  };
+  return '';
+})()"#;
+
+fn source_name(url: &str) -> (String, &'static str) {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let name = path.rsplit('/').next().filter(|name| !name.is_empty()).unwrap_or("page.html").to_string();
+    let lower = name.to_lowercase();
+    let kind = if lower.ends_with(".css") {
+        "css"
+    } else if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        "js"
+    } else if lower.ends_with(".json") {
+        "json"
+    } else if lower.ends_with(".svg") || lower.ends_with(".xml") {
+        "xml"
+    } else {
+        "html"
+    };
+    (name, kind)
+}
+
+fn header_grid(ui: &mut egui::Ui, id: &str, headers: &[(String, String)]) {
+    if headers.is_empty() {
+        ui.label(RichText::new("None").small().weak());
+        return;
+    }
+    egui::Grid::new(id).num_columns(2).striped(true).spacing([12.0, 2.0]).show(ui, |ui| {
+        for (name, value) in headers {
+            ui.label(RichText::new(name).monospace().size(12.0).color(ui.visuals().hyperlink_color));
+            ui.add(egui::Label::new(RichText::new(value).monospace().size(12.0)).wrap());
+            ui.end_row();
+        }
+    });
+}
+
+fn repeat_request(request: &Request) -> Response {
+    let method = request.method.to_uppercase();
+    if method != "GET" && method != "HEAD" {
+        return Response {
+            status: "Not repeated".into(),
+            headers: Vec::new(),
+            body: String::new(),
+            source: format!("Mimir only repeats GET and HEAD requests, so this {method} request was not sent again."),
+        };
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(0).timeout_global(Some(Duration::from_secs(20))).build().into();
+    let skip = ["host", "content-length", "connection", "accept-encoding", "transfer-encoding"];
+    let result = if method == "HEAD" {
+        let mut call = agent.head(&request.url);
+        for (name, value) in request.headers.iter().filter(|(name, _)| !skip.contains(&name.to_lowercase().as_str())) {
+            call = call.header(name.as_str(), value.as_str());
+        }
+        call.call()
+    } else {
+        let mut call = agent.get(&request.url);
+        for (name, value) in request.headers.iter().filter(|(name, _)| !skip.contains(&name.to_lowercase().as_str())) {
+            call = call.header(name.as_str(), value.as_str());
+        }
+        call.call()
+    };
+    match result {
+        Ok(mut response) => {
+            let status = response.status();
+            let headers = response.headers().iter().map(|(name, value)| (name.as_str().to_string(), value.to_str().unwrap_or("(not text)").to_string())).collect();
+            let bytes = if method == "HEAD" { Vec::new() } else { response.body_mut().with_config().limit(8 * 1024 * 1024).read_to_vec().unwrap_or_default() };
+            let body = match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(error) => format!("{} of binary data", crate::downloads::size(error.into_bytes().len() as u64)),
+            };
+            Response {
+                status: format!("{} {}", status.as_u16(), status.canonical_reason().unwrap_or("")),
+                headers,
+                body,
+                source: "Loaded again with the same request headers".into(),
+            }
+        },
+        Err(error) => Response { status: "Failed".into(), headers: Vec::new(), body: String::new(), source: format!("The request failed: {error}") },
     }
 }
 

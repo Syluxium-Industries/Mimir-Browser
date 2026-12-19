@@ -11,7 +11,7 @@ use std::time::Instant;
 use euclid::Scale;
 use servo::{
     ColorPicker, ConsoleLogLevel, ContextMenu, Theme, CreateNewWebViewRequest, Cursor, EmbedderControl, EmbedderControlId, FilePicker,
-    JSValue, SelectElement, SimpleDialog, UserContentManager, UserScript, LoadStatus, NamedCursor, OffscreenRenderingContext,
+    JSValue, SelectElement, WebResourceLoad, SimpleDialog, UserContentManager, UserScript, LoadStatus, NamedCursor, OffscreenRenderingContext,
     NavigationRequest, RenderingContext, Servo, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
     AllowOrDenyRequest, ServoDelegate, ServoError, StorageType,
 };
@@ -236,6 +236,7 @@ pub struct Browser {
     pub docks: RefCell<Vec<Docked>>,
     pub devtools_panel: RefCell<Option<crate::devtools::DevTools>>,
     console_logs: RefCell<std::collections::HashMap<servo::WebViewId, Vec<crate::devtools::LogLine>>>,
+    request_logs: RefCell<std::collections::HashMap<servo::WebViewId, Vec<crate::devtools::Request>>>,
     pub dock_shown: Cell<Option<Side>>,
     pub web_focus: Cell<Option<Side>>,
     fullscreen_request: Cell<Option<bool>>,
@@ -283,6 +284,7 @@ impl Browser {
             docks: RefCell::new(Vec::new()),
             devtools_panel: RefCell::new(None),
             console_logs: RefCell::new(std::collections::HashMap::new()),
+            request_logs: RefCell::new(std::collections::HashMap::new()),
             dock_shown: Cell::new(None),
             web_focus: Cell::new(None),
             fullscreen_request: Cell::new(None),
@@ -1061,6 +1063,10 @@ impl Browser {
         self.active()
     }
 
+    pub fn requests_for(&self, webview: &WebView) -> Vec<crate::devtools::Request> {
+        self.request_logs.borrow().get(&webview.id()).cloned().unwrap_or_default()
+    }
+
     pub fn console_for(&self, webview: &WebView) -> Vec<crate::devtools::LogLine> {
         self.console_logs.borrow().get(&webview.id()).cloned().unwrap_or_default()
     }
@@ -1780,6 +1786,9 @@ impl Browser {
 
     pub fn shut_down(&self) {
         self.controls.borrow_mut().clear();
+        drop(self.devtools_panel.borrow_mut().take());
+        self.console_logs.borrow_mut().clear();
+        self.request_logs.borrow_mut().clear();
         let docks = std::mem::take(&mut *self.docks.borrow_mut());
         drop(docks);
         let tabs = std::mem::take(&mut *self.tabs.borrow_mut());
@@ -2045,6 +2054,26 @@ impl WebViewDelegate for Browser {
             .position(|tab| matches!(&tab.content, Content::Web(view) if view.id() == webview.id()));
         if let Some(index) = index {
             self.close_tab(index);
+        }
+    }
+
+    fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
+        let request = &load.request;
+        let mut logs = self.request_logs.borrow_mut();
+        let lines = logs.entry(webview.id()).or_default();
+        if request.is_for_main_frame && !request.is_redirect {
+            lines.clear();
+        }
+        let kind = format!("{:?}", request.destination).to_lowercase();
+        lines.push(crate::devtools::Request {
+            method: request.method.as_str().to_string(),
+            url: request.url.as_str().to_string(),
+            kind: if kind == "none" { "fetch".into() } else { kind },
+            headers: request.headers.iter().map(|(name, value)| (name.as_str().to_string(), value.to_str().unwrap_or("(not text)").to_string())).collect(),
+            main_frame: request.is_for_main_frame,
+        });
+        if lines.len() > 2000 {
+            lines.drain(..500);
         }
     }
 
