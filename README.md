@@ -6,20 +6,68 @@ A free, open-source web browser for Linux, with Windows and macOS planned. Simpl
 
 In Norse myth, Odin gave up an eye to drink from Mimir's well of wisdom. A browser is your well of knowledge.
 
-## What it does
+## Download
 
-- **Two engines.** Pages are drawn by [Servo](https://servo.org). Sites that need it open in Chromium through the [Chromium Embedded Framework](https://bitbucket.org/chromiumembedded/cef). Mimir picks the engine per site: your own rule first, then what it has learned, then a built-in list, then Servo.
-- **Tabs, windows and split view.** Dock web pages, the code editor, terminals and file transfers to the left, right or bottom of the window, and drag tabs out into a new window.
-- **Downloads.** Several connections per file, pause and resume that survive a restart, a queue, speed limits, sorting into folders, and optional BitTorrent.
-- **Code editor.** Syntax colouring for 84 languages, folding, multiple cursors, find and replace with regular expressions, find in files, compare, macros and sessions.
-- **Terminal and SSH.** Your own shell in a tab, SSH with keys, tunnels, jump hosts, agent and X11 forwarding, plus Telnet and raw TCP.
-- **File transfer.** SFTP, FTP and FTPS with a site manager, transfer queue, resume, folder comparison and synchronised browsing.
-- **Serial tools.** Several ports at once, hex view, checksums, quick buffers, rules, Python scripts, a Modbus client, a live plot, virtual ports, a hex editor and a USB device map.
-- **Developer tools.** F12 on any page: elements with live editing of attributes and styles, console, network requests with headers and bodies, storage and sources.
+Get the newest version from the [releases page](https://github.com/Syluxium-Industries/Mimir-Browser/releases/latest) or [mimir.syluxium.com](https://mimir.syluxium.com/download/). Two formats are offered for Linux x86-64:
+
+- **AppImage**: one file. Make it executable and run it. Mimir adds itself to your applications menu the first time it starts.
+- **Package** (`.tar.xz`): unpack it and run `install.sh`, which installs Mimir for your user in `~/.local/opt/mimir`.
+
+Mimir checks for a new version once a day. When one is out, a small bubble offers **Update Now**: Mimir downloads the new version, checks its signature, replaces itself and asks you to restart. Your tabs come back after the restart.
+
+## Features
+
+### Browsing
+- Pages are drawn by [Servo](https://servo.org). Sites that need it open in Chromium through the [Chromium Embedded Framework](https://bitbucket.org/chromiumembedded/cef).
+- The engine is picked per site: your own rule first, then what Mimir has learned from earlier visits, then a built-in list, then Servo. A small badge on the tab shows when Chromium is used.
+- Address bar for addresses and searches, with suggestions from your history and bookmarks.
+- Bookmarks with a bookmarks bar and import and export as HTML, and browsing history with search.
+- Private windows, zoom per site, find in page, print to PDF, view source, and real full screen for videos.
+- A right-click menu on pages with open in new tab, copy, save, and view source.
+- Follows the system's light or dark theme.
+
+### Tabs, windows and split view
+- Drag tabs to reorder them, or out of the window to open them in a new window.
+- Dock web pages, the code editor, terminals and file transfers to the left, right or bottom of the window, by dragging a tab onto the side or from the tab's menu. Show two web pages side by side.
+- Resize docked panes with the dividers. The address bar and toolbar act on whichever pane you clicked last.
+
+### Downloads
+- Several connections per file for large downloads, with pause and resume that survive a restart.
+- Automatic retry after network drops, and new links for expired download addresses.
+- A queue with a limit on how many files download at once, speed limits for all downloads or per file, and optional sorting into folders by file type.
+- Optional BitTorrent for magnet links and `.torrent` files, turned off until you enable it.
+
+### Code editor
+- Syntax colouring for 84 languages, folding, auto-completion, guided indentation, bracket matching and auto-closing.
+- Multiple cursors and column selection, find and replace with regular expressions, find in all open tabs and in folders.
+- Folder panel, Go to File, compare two files side by side, a document map, macros, text tools (JSON and markup formatting, Base64, URL and HTML encoding, hashes) and a code toolbar.
+- Autosave, session restore and many text encodings.
+
+### Terminal and SSH
+- A terminal with your own shell (Ctrl+Alt+T).
+- SSH with password, key and certificate sign-in, a key manager that creates and imports keys, agent forwarding, X11 forwarding, jump hosts, and local, remote and dynamic (SOCKS) tunnels.
+- Choice of key exchange, cipher and MAC, a connection info panel, keep-alive and automatic reconnect, and shared connections so terminal and file tabs to the same server sign in once.
+- Telnet with option negotiation, line or character mode, character sets (UTF-8, CP437, ISO-8859-1, EBCDIC), login scripts and session logging, plus raw TCP.
+
+### File transfer
+- SFTP, FTP and FTPS, including IPv6 and connections through SOCKS5, HTTP and FTP proxies.
+- A site manager with folders; passwords are kept only in the system keyring.
+- A transfer queue with pause, reordering, speed limits, resume for large files, rules for files that already exist, and XML export and import.
+- Colour-coded folder comparison, synchronised browsing, filters, remote search, permissions and editing files on the server.
+
+### Serial tools
+- Up to 32 serial ports at once, each in its own tab, with a terminal or hex view of sent and received packets.
+- Quick buffers with counters and timed sending, 109 checksum types, RTS, DTR and Break control and line status lights.
+- Rules that answer or raise alarms, Python scripts, a Modbus client (RTU and TCP), forwarding to TCP, UDP or HTTP, logging and export.
+- A live plot of values, a hex editor, a USB device map and virtual serial port pairs.
+
+### Developer tools
+- F12 on any page. For Chromium pages this opens Chromium's own developer tools; for Servo pages Mimir has its own:
+- Elements with live editing of attributes and styles, console with page messages and a JavaScript prompt, network requests with headers and bodies, cookies and storage, and the page's scripts and style sheets in the code editor.
 
 ## Status
 
-Early development. No release has been published yet.
+Version 1.8.0 is the first release, for Linux. Windows and macOS are planned.
 
 ## Building on Linux
 

@@ -5263,6 +5263,7 @@ dependencies = [
  "cef",
  "crc",
  "crc32fast",
+ "ed25519-dalek",
  "egui",
  "egui-winit",
  "egui_extras",

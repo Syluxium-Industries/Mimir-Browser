@@ -68,6 +68,7 @@ pub enum Action {
     NewTerminal,
     NewConnection,
     ToolPage(&'static str),
+    RestartForUpdate,
     NewShell,
     NewFileTransfer,
     OpenInternal(browser::Internal),
@@ -110,6 +111,7 @@ pub struct UiState {
     about_icon: Option<egui::TextureHandle>,
     pub update_bubble: Option<crate::update::Outcome>,
     seen_url: Option<String>,
+    install_dismissed: bool,
     torrent_applied: Option<(bool, bool, Option<u64>)>,
     pub confirm: Option<Confirm>,
     pub notice: Option<String>,
@@ -1201,9 +1203,13 @@ fn mimir_icon(ctx: &Context, slot: &mut Option<egui::TextureHandle>) -> egui::Te
 }
 
 fn update_bubble(ctx: &Context, state: &mut UiState, actions: &mut Vec<Action>, settings_changed: &mut bool) {
-    let Some(outcome) = state.update_bubble.clone() else {
+    use crate::update::{Outcome, Progress};
+    let progress = crate::update::progress();
+    let installing = progress != Progress::Idle;
+    if state.update_bubble.is_none() && (!installing || state.install_dismissed) {
         return;
-    };
+    }
+    let outcome = state.update_bubble.clone();
     let icon = mimir_icon(ctx, &mut state.about_icon);
     let mut close = false;
     egui::Area::new(egui::Id::unique("mimir-update-bubble"))
@@ -1215,19 +1221,43 @@ fn update_bubble(ctx: &Context, state: &mut UiState, actions: &mut Vec<Action>, 
                 ui.horizontal(|ui| {
                     ui.add(egui::Image::new((icon, egui::vec2(40.0, 40.0))));
                     ui.vertical(|ui| {
-                        match &outcome {
-                            crate::update::Outcome::Available(release) => {
-                                ui.label(RichText::new(format!("Mimir {} is available", release.version)).strong());
-                                ui.label(RichText::new(format!("You have {}{}", env!("CARGO_PKG_VERSION"), if release.date.is_empty() { String::new() } else { format!(". Released {}", release.date) })).small().weak());
-                            },
-                            crate::update::Outcome::Current => {
-                                ui.label(RichText::new("Mimir is up to date").strong());
-                                ui.label(RichText::new(format!("You have the newest version, {}.", env!("CARGO_PKG_VERSION"))).small().weak());
-                            },
-                            crate::update::Outcome::Failed(reason) => {
-                                ui.label(RichText::new("Could not check for updates").strong());
-                                ui.label(RichText::new(reason).small().weak());
-                            },
+                        if installing {
+                            match &progress {
+                                Progress::Downloading { done, total } => {
+                                    ui.label(RichText::new("Updating Mimir").strong());
+                                    let amount = if *total > 0 { format!("{} of {}", downloads::size(*done), downloads::size(*total)) } else { downloads::size(*done) };
+                                    ui.label(RichText::new(format!("Downloading · {amount}")).small().weak());
+                                },
+                                Progress::Installing => {
+                                    ui.label(RichText::new("Updating Mimir").strong());
+                                    ui.label(RichText::new("Checking the signature and installing").small().weak());
+                                },
+                                Progress::Ready(version) => {
+                                    ui.label(RichText::new(format!("Mimir {version} is installed")).strong());
+                                    ui.label(RichText::new("Restart Mimir to start using it. Your tabs come back.").small().weak());
+                                },
+                                Progress::Failed(reason) => {
+                                    ui.label(RichText::new("The update did not finish").strong());
+                                    ui.label(RichText::new(reason).small().weak());
+                                },
+                                Progress::Idle => {},
+                            }
+                        } else {
+                            match &outcome {
+                                Some(Outcome::Available(release)) => {
+                                    ui.label(RichText::new(format!("Mimir {} is available", release.version)).strong());
+                                    ui.label(RichText::new(format!("You have {}{}", env!("CARGO_PKG_VERSION"), if release.date.is_empty() { String::new() } else { format!(". Released {}", release.date) })).small().weak());
+                                },
+                                Some(Outcome::Current) => {
+                                    ui.label(RichText::new("Mimir is up to date").strong());
+                                    ui.label(RichText::new(format!("You have the newest version, {}.", env!("CARGO_PKG_VERSION"))).small().weak());
+                                },
+                                Some(Outcome::Failed(reason)) => {
+                                    ui.label(RichText::new("Could not check for updates").strong());
+                                    ui.label(RichText::new(reason).small().weak());
+                                },
+                                None => {},
+                            }
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
@@ -1236,7 +1266,38 @@ fn update_bubble(ctx: &Context, state: &mut UiState, actions: &mut Vec<Action>, 
                         }
                     });
                 });
-                if let crate::update::Outcome::Available(release) = &outcome {
+                if installing {
+                    ui.add_space(8.0);
+                    match &progress {
+                        Progress::Downloading { done, total } => {
+                            ui.add(egui::ProgressBar::new(if *total > 0 { *done as f32 / *total as f32 } else { 0.0 }).desired_height(6.0));
+                        },
+                        Progress::Installing => {
+                            ui.add(egui::ProgressBar::new(1.0).desired_height(6.0).animate(true));
+                        },
+                        Progress::Ready(_) => {
+                            ui.horizontal(|ui| {
+                                if ui.button(RichText::new("Restart Now").strong()).clicked() {
+                                    actions.push(Action::RestartForUpdate);
+                                }
+                                if ui.button("Later").clicked() {
+                                    close = true;
+                                }
+                            });
+                        },
+                        Progress::Failed(_) => {
+                            ui.horizontal(|ui| {
+                                if ui.button("Open the Download Page").clicked() {
+                                    actions.push(Action::GoNewTab("https://mimir.syluxium.com/download/".into()));
+                                    close = true;
+                                }
+                            });
+                        },
+                        Progress::Idle => {},
+                    }
+                    return;
+                }
+                if let Some(Outcome::Available(release)) = &outcome {
                     if !release.notes.is_empty() {
                         ui.add_space(6.0);
                         ui.label(RichText::new("What's new").small().strong());
@@ -1251,8 +1312,15 @@ fn update_bubble(ctx: &Context, state: &mut UiState, actions: &mut Vec<Action>, 
                         }
                     }
                     ui.add_space(8.0);
+                    let in_place = release.asset.is_some() && crate::update::install_kind().is_some();
                     ui.horizontal(|ui| {
-                        if ui.button(RichText::new("Download").strong()).clicked() {
+                        if in_place {
+                            if ui.button(RichText::new("Update Now").strong()).clicked() {
+                                let wake = ctx.clone();
+                                state.install_dismissed = false;
+                                crate::update::install(release.clone(), std::sync::Arc::new(move || wake.request_repaint()));
+                            }
+                        } else if ui.button(RichText::new("Download").strong()).clicked() {
                             actions.push(Action::GoNewTab(release.page.clone()));
                             close = true;
                         }
@@ -1270,6 +1338,9 @@ fn update_bubble(ctx: &Context, state: &mut UiState, actions: &mut Vec<Action>, 
         });
     if close {
         state.update_bubble = None;
+        if installing {
+            state.install_dismissed = true;
+        }
     }
 }
 

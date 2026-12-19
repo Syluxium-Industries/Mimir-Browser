@@ -241,7 +241,7 @@ impl ApplicationHandler<Wake> for App {
         } else if let Some(first) = start.as_deref().and_then(|text| browser::address_to_url(text, &search)) {
             browser.open_tab(first);
         } else {
-            let (restored, active) = if ui.settings.startup == Startup::Restore && !fresh { settings::load_session() } else { (Vec::new(), 0) };
+            let (restored, active) = if (ui.settings.startup == Startup::Restore || std::env::var_os("MIMIR_RESTORE").is_some()) && !fresh { settings::load_session() } else { (Vec::new(), 0) };
             if restored.is_empty() {
                 if ui.settings.startup == Startup::Blank {
                     ui.focus_location = true;
@@ -1585,6 +1585,10 @@ impl Running {
                     browser.window.set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
                 },
                 Action::Quit => quit = true,
+                Action::RestartForUpdate => match crate::update::restart() {
+                    Ok(()) => quit = true,
+                    Err(error) => state.notice = Some(error),
+                },
                 Action::Home => {
                     browser.load_active(state.settings.home_url());
                 },

@@ -64,6 +64,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| "could not set up the TLS provider")?;
+    update::wait_for_previous();
+    let _ = update::install_kind();
+    update::integrate_appimage();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let private = args.iter().any(|arg| arg == "--private");
     let new_window = args.iter().any(|arg| arg == "--new-window");
