@@ -315,6 +315,11 @@ impl CodeView {
         if pieces.len() == 1 { Pos::new(start.line, start.col + last) } else { Pos::new(start.line + pieces.len() - 1, last) }
     }
 
+    pub fn undo_clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
     pub fn undo(&mut self) {
         self.extras.clear();
         let Some(group) = self.undo.last().map(|change| change.group) else {

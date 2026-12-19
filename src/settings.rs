@@ -59,6 +59,9 @@ pub struct Settings {
     pub indent_guides: bool,
     pub autosave: u64,
     pub autosave_leave: bool,
+    pub remember_files: bool,
+    pub workspace: String,
+    pub folder_panel: bool,
 }
 
 impl Default for Settings {
@@ -86,6 +89,9 @@ impl Default for Settings {
             indent_guides: true,
             autosave: 0,
             autosave_leave: false,
+            remember_files: true,
+            workspace: String::new(),
+            folder_panel: true,
         }
     }
 }
@@ -164,6 +170,9 @@ impl Settings {
                 "indent_guides" => settings.indent_guides = flag,
                 "autosave" => settings.autosave = value.parse().unwrap_or(0),
                 "autosave_leave" => settings.autosave_leave = flag,
+                "remember_files" => settings.remember_files = flag,
+                "workspace" => settings.workspace = value.to_string(),
+                "folder_panel" => settings.folder_panel = flag,
                 _ => {},
             }
         }
@@ -184,7 +193,7 @@ impl Settings {
         };
         let text = format!(
             "home = {}\nstartup = {}\nnew_tab = {}\nsearch_engine = {}\ncustom_search = {}\ntheme = {}\nscale = {:.2}\n\
-             menu_bar = {}\nbookmarks_bar = {}\ntabs_below = {}\nshow_back_forward = {}\nshow_reload = {}\nshow_home = {}\nshow_star = {}\ndownload_dir = {}\nask_downloads = {}\ntab_width = {}\nindent = {}\nautocomplete = {}\nindent_guides = {}\nautosave = {}\nautosave_leave = {}\n",
+             menu_bar = {}\nbookmarks_bar = {}\ntabs_below = {}\nshow_back_forward = {}\nshow_reload = {}\nshow_home = {}\nshow_star = {}\ndownload_dir = {}\nask_downloads = {}\ntab_width = {}\nindent = {}\nautocomplete = {}\nindent_guides = {}\nautosave = {}\nautosave_leave = {}\nremember_files = {}\nworkspace = {}\nfolder_panel = {}\n",
             self.home.trim(),
             startup,
             if self.new_tab == NewTab::Home { "home" } else { "blank" },
@@ -207,6 +216,9 @@ impl Settings {
             self.indent_guides,
             self.autosave,
             self.autosave_leave,
+            self.remember_files,
+            self.workspace.trim(),
+            self.folder_panel,
         );
         write_atomic(&dir.join("settings.conf"), &text)
     }

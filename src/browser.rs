@@ -841,6 +841,28 @@ impl Browser {
         self.add(Content::Editor(Box::new(editor)));
     }
 
+    pub fn open_editor_background(&self, editor: Editor) {
+        self.tabs.borrow_mut().push(Tab { content: Content::Editor(Box::new(editor)) });
+    }
+
+    pub fn with_editors(&self, mut visit: impl FnMut(&Editor)) {
+        for tab in self.tabs.borrow().iter() {
+            if let Content::Editor(editor) = &tab.content {
+                visit(editor);
+            }
+        }
+    }
+
+    pub fn editor_stamp(&self) -> u64 {
+        let mut stamp = 0u64;
+        for tab in self.tabs.borrow().iter() {
+            if let Content::Editor(editor) = &tab.content {
+                stamp = stamp.wrapping_mul(1_000_003).wrapping_add(editor.id).wrapping_add(editor.view.version << 20).wrapping_add(editor.view.cursor.line as u64);
+            }
+        }
+        stamp
+    }
+
     fn add(&self, content: Content) {
         let index = {
             let mut tabs = self.tabs.borrow_mut();

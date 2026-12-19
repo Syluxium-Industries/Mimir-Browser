@@ -43,6 +43,8 @@ pub enum Action {
     SiteEngineAutomatic,
     DismissEngineNotice(String),
     FindAllTabs(search::Query),
+    OpenPath(std::path::PathBuf),
+    OpenFolder(std::path::PathBuf),
     OpenHit(usize),
     Page(PageCommand),
     SwitchEngine(bool),
@@ -85,6 +87,8 @@ pub struct UiState {
     pub results_open: bool,
     results_seen: u64,
     find_files: Option<FindFiles>,
+    pub workspace: Option<crate::workspace::Workspace>,
+    quick_open: Option<crate::workspace::QuickOpen>,
 }
 
 pub struct FindFiles {
@@ -97,6 +101,12 @@ pub struct FindFiles {
 }
 
 impl UiState {
+    pub fn quick_open_now(&mut self) {
+        if self.workspace.is_some() {
+            self.quick_open = Some(crate::workspace::QuickOpen::default());
+        }
+    }
+
     pub fn editor_prefs(&self) -> codeview::Prefs {
         codeview::Prefs {
             tab_width: self.settings.tab_width.max(1),
@@ -1128,6 +1138,8 @@ fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<Str
             }
         });
         changed |= ui.checkbox(&mut settings.autosave_leave, "Also save when leaving Mimir's window").changed();
+        changed |= ui.checkbox(&mut settings.remember_files, "Reopen text files and unsaved changes from last time").changed();
+        changed |= ui.checkbox(&mut settings.folder_panel, "Show the folder panel beside text files").changed();
         ui.label(RichText::new("Autosave writes files that already have a name; new files still ask where to save.").small());
 
         ui.add_space(24.0);
@@ -1149,7 +1161,7 @@ fn request_close(browser: &Browser, state: &mut UiState, actions: &mut Vec<Actio
 }
 
 fn request_quit(browser: &Browser, state: &mut UiState, actions: &mut Vec<Action>) {
-    if browser.dirty_editors() > 0 || downloads::running() > 0 {
+    if (browser.dirty_editors() > 0 && !state.settings.remember_files) || downloads::running() > 0 {
         state.confirm = Some(Confirm::Quit);
     } else {
         actions.push(Action::Quit);
@@ -1215,6 +1227,17 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         if save {
             actions.push(Action::Save(active_index));
         }
+    }
+    if shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::E) {
+        if state.workspace.is_some() {
+            state.settings.folder_panel = !state.settings.folder_panel;
+            settings_changed = true;
+        } else if let Some(dir) = rfd::FileDialog::new().set_title("Open Folder").pick_folder() {
+            actions.push(Action::OpenFolder(dir));
+        }
+    }
+    if shortcut(ctx, Modifiers::COMMAND | Modifiers::ALT, Key::O) && state.workspace.is_some() {
+        state.quick_open = Some(crate::workspace::QuickOpen::default());
     }
     if !editor_active && shortcut(ctx, Modifiers::COMMAND | Modifiers::SHIFT, Key::F) {
         state.find_files = Some(find_files_state(browser, search::Query::default()));
@@ -1323,6 +1346,20 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 if item(ui, "New Tab", "Ctrl+T") {
                     actions.push(Action::NewTab);
                 }
+                if item(ui, "Open Folder...", "Ctrl+Shift+E") {
+                    if let Some(dir) = rfd::FileDialog::new().set_title("Open Folder").pick_folder() {
+                        actions.push(Action::OpenFolder(dir));
+                    }
+                }
+                if item_if(ui, state.workspace.is_some(), "Go to File in Folder...", "Ctrl+Alt+O") {
+                    state.quick_open = Some(crate::workspace::QuickOpen::default());
+                }
+                if item_if(ui, state.workspace.is_some(), "Close Folder", "") {
+                    state.workspace = None;
+                    state.settings.workspace.clear();
+                    settings_changed = true;
+                }
+                ui.separator();
                 if item(ui, "New Text File", "Ctrl+Shift+N") {
                     actions.push(Action::NewEditor);
                 }
@@ -1950,6 +1987,46 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         }
     }
 
+    if editor_active && state.settings.folder_panel {
+        let active_path = browser.active_editor().and_then(|editor| editor.path.clone());
+        if let Some(workspace) = state.workspace.as_mut() {
+            let mut requests = Vec::new();
+            let mut close = false;
+            Panel::left("mimir-workspace").resizable(true).default_size(240.0).min_size(150.0).show(root, |ui| {
+                let (found, closing) = workspace.show(ui, active_path.as_deref());
+                requests = found;
+                close = closing;
+                if let Some(error) = workspace.error.clone() {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+            });
+            for request in requests {
+                match request {
+                    crate::workspace::Request::Open(path) => actions.push(Action::OpenPath(path)),
+                    crate::workspace::Request::FindIn(dir) => {
+                        let mut find = find_files_state(browser, search::Query::default());
+                        find.dir = dir.display().to_string();
+                        state.find_files = Some(find);
+                    },
+                }
+            }
+            if close {
+                state.workspace = None;
+                state.settings.workspace.clear();
+                settings_changed = true;
+            }
+        }
+    }
+    if let (Some(quick), Some(workspace)) = (state.quick_open.as_mut(), state.workspace.as_mut()) {
+        let (chosen, close) = crate::workspace::quick_open(ctx, quick, workspace);
+        if let Some(path) = chosen {
+            actions.push(Action::OpenPath(path));
+        }
+        if close {
+            state.quick_open = None;
+        }
+    }
+
     let mut page_visible = false;
     if editor_active {
         egui::CentralPanel::default().show(root, |ui| {
@@ -2067,7 +2144,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 let count = browser.dirty_editors();
                 let running = downloads::running();
                 let mut parts = Vec::new();
-                if count > 0 {
+                if count > 0 && !state.settings.remember_files {
                     parts.push(format!("{count} file{} unsaved.", if count == 1 { " is" } else { "s are" }));
                 }
                 if running > 0 {

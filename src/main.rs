@@ -8,6 +8,7 @@ mod chromium;
 mod codeview;
 mod downloads;
 mod editor;
+mod editor_session;
 mod engine;
 mod highlight;
 mod keys;
@@ -16,6 +17,7 @@ mod search;
 mod settings;
 mod theme;
 mod ui;
+mod workspace;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(code) = chromium::run_subprocess() {

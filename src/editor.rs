@@ -210,6 +210,20 @@ impl Editor {
         }
     }
 
+    pub fn is_label_only(&self) -> bool {
+        self.label.is_some() && self.path.is_none()
+    }
+
+    pub fn restore_unsaved(&mut self, text: &str) {
+        if self.view.text() != text {
+            self.view.replace_all_text(text);
+            self.view.undo_clear();
+            self.saved_version = 0;
+            self.dirty = true;
+            self.message = Some("Restored your unsaved changes from last time".into());
+        }
+    }
+
     pub fn reload(&mut self) -> Result<(), String> {
         let path = self.path.clone().ok_or("this file has not been saved yet")?;
         let fresh = Self::open(self.id, &path)?;

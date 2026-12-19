@@ -77,6 +77,9 @@ pub struct Running {
 impl Drop for Running {
     fn drop(&mut self) {
         settings::save_session(&self.browser.session());
+        if self.ui.settings.remember_files {
+            crate::editor_session::save(&self.browser);
+        }
         let _ = self.browser.offscreen.make_current();
         self.egui.destroy();
         self.browser.shut_down();
@@ -205,6 +208,17 @@ impl ApplicationHandler<Wake> for App {
             }
         }
 
+        if ui.settings.remember_files {
+            let active = browser.active_index();
+            if crate::editor_session::restore(&browser, start_path_for_restore(start.as_deref()).as_deref()) > 0 {
+                browser.activate(active);
+            }
+        }
+        let folder = ui.settings.workspace.trim().to_string();
+        if !folder.is_empty() && std::path::Path::new(&folder).is_dir() {
+            ui.workspace = Some(crate::workspace::Workspace::new(PathBuf::from(folder)));
+        }
+
         *self = App::Running(Box::new(Running {
             browser,
             window_context,
@@ -295,7 +309,7 @@ impl ApplicationHandler<Wake> for App {
 
         match event {
             WindowEvent::CloseRequested => {
-                if running.browser.dirty_editors() > 0 || crate::downloads::running() > 0 {
+                if (running.browser.dirty_editors() > 0 && !running.ui.settings.remember_files) || crate::downloads::running() > 0 {
                     running.ui.confirm = Some(ui::Confirm::Quit);
                     running.browser.window.request_redraw();
                 } else {
@@ -576,6 +590,9 @@ impl Running {
         }
         let Running { browser, window_context, egui, ui: state, top_px, page_visible, title, started, snapshot, mouse, test_steps, .. } = self;
         browser.poll_chromium();
+        if state.settings.remember_files {
+            crate::editor_session::maybe_save(browser);
+        }
         if state.settings.autosave > 0 {
             for problem in browser.autosave(state.settings.autosave, false) {
                 state.notice = Some(problem);
@@ -749,6 +766,8 @@ impl Running {
                         }
                         browser.window.request_redraw();
                     },
+                    Some(("ui", "quickopen")) => state.quick_open_now(),
+                    Some(("ui", "newtext")) => browser.open_editor(Editor::empty(browser.next_id())),
                     Some(("ed", command)) => {
                         if let Some(mut editor) = browser.active_editor() {
                             editor.command(command);
@@ -896,6 +915,22 @@ impl Running {
                 Action::Reload => browser.reload_active(),
                 Action::Stop => browser.stop_active(),
                 Action::OpenDownloads => browser.open_downloads(),
+                Action::OpenPath(path) => {
+                    if !browser.activate_path(&path) {
+                        if let Err(error) = browser.open_path(&path) {
+                            state.notice = Some(error);
+                        }
+                    }
+                },
+                Action::OpenFolder(dir) => {
+                    state.settings.workspace = dir.display().to_string();
+                    state.settings.folder_panel = true;
+                    let _ = state.settings.save();
+                    state.workspace = Some(crate::workspace::Workspace::new(dir));
+                    if browser.active_editor().is_none() {
+                        browser.open_editor(Editor::empty(browser.next_id()));
+                    }
+                },
                 Action::FindAllTabs(query) => match crate::search::set_tab_results(&query, browser.editor_documents()) {
                     Ok(0) => state.notice = Some(format!("\u{201c}{}\u{201d} was not found in the open files", query.text)),
                     Ok(_) => state.results_open = true,
@@ -1088,4 +1123,8 @@ fn state_theme(system: &std::sync::atomic::AtomicU8, state: &mut UiState) {
 
 fn command_wants_completion(text: &str) -> bool {
     text.chars().count() >= 2 && text.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn start_path_for_restore(start: Option<&str>) -> Option<PathBuf> {
+    start.map(PathBuf::from).filter(|path| path.is_file())
 }
