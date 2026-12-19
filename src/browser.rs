@@ -1740,6 +1740,7 @@ impl Browser {
         drop(tabs);
         self.servo.spin_event_loop();
         chromium::stop();
+        crate::torrent::shutdown();
     }
 
     pub fn has_closed(&self) -> bool {

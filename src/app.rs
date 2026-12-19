@@ -207,6 +207,14 @@ impl ApplicationHandler<Wake> for App {
                 let _ = proxy.send_event(Wake::Chromium);
             }
         }));
+        let torrent_proxy = Mutex::new(self_proxy.clone());
+        crate::torrent::init(Arc::new(move || {
+            if let Ok(proxy) = torrent_proxy.lock() {
+                let _ = proxy.send_event(Wake::Chromium);
+            }
+        }));
+        crate::torrent::set_seed_after_finish(loaded_settings.seed_after_finish);
+        crate::torrent::set_enabled(loaded_settings.torrents_enabled);
         let browser = Browser::new(window, servo, offscreen, chromium_wake, pump_due.clone());
         let mut ui = UiState::default();
         ui.bookmarks = Bookmarks::load();
@@ -1200,6 +1208,21 @@ impl Running {
                         actions.push(Action::ClearData(ui::ClearRequest { since, history: true, cookies: true, cache: true, downloads: true }));
                     },
                     Some(("saveto", path)) => crate::downloads::choose_once(PathBuf::from(path)),
+                    Some(("torrent", spec)) => {
+                        let (source, folder) = spec.rsplit_once('|').unwrap_or((spec, ""));
+                        let folder = if folder.is_empty() { crate::downloads::folder() } else { PathBuf::from(folder) };
+                        crate::torrent::set_enabled(true);
+                        let added = match url::Url::parse(source) {
+                            Ok(link) => crate::torrent::add_url(&link, &folder),
+                            Err(_) => crate::torrent::add_file(std::path::Path::new(source), &folder),
+                        };
+                        eprintln!("mimir: torrent added: {added:?}");
+                    },
+                    Some(("torrents", _)) => {
+                        for status in crate::torrent::list() {
+                            eprintln!("mimir: torrent {} {:?} {} of {} bytes, {} peers, {}", status.id, status.state, status.downloaded_bytes, status.total_bytes, status.peers, status.path.display());
+                        }
+                    },
                     Some(("import", path)) => {
                         let text = std::fs::read_to_string(path).unwrap_or_default();
                         state.notice = Some(match state.bookmarks.import_html(&text) {
