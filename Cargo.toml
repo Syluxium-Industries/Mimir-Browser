@@ -44,6 +44,7 @@ rustls-platform-verifier = "0.7"
 jiff = "0.2"
 portable-pty = "0.9"
 serialport = "4.10"
+crc = "3.4"
 
 [profile.release]
 debug = 1
