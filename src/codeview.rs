@@ -57,6 +57,8 @@ pub struct CodeView {
     pub wrap: bool,
     pub font_scale: f32,
     folded: BTreeSet<usize>,
+    pub marks: BTreeSet<usize>,
+    pub show_whitespace: bool,
     fold_ends: Vec<Option<usize>>,
     fold_version: u64,
     visible: Vec<usize>,
@@ -110,6 +112,8 @@ impl CodeView {
             wrap: false,
             font_scale: 1.0,
             folded: BTreeSet::new(),
+            marks: BTreeSet::new(),
+            show_whitespace: false,
             fold_ends: Vec::new(),
             fold_version: 0,
             visible: Vec::new(),
@@ -217,6 +221,20 @@ impl CodeView {
                 })
                 .collect();
             self.folded = moved;
+            let marks: BTreeSet<usize> = self
+                .marks
+                .iter()
+                .map(|&line| {
+                    if line <= start.line {
+                        line
+                    } else if line > end.line {
+                        (line as isize + shift).max(0) as usize
+                    } else {
+                        start.line
+                    }
+                })
+                .collect();
+            self.marks = marks;
         }
         self.version += 1;
         self.edited_from = Some(self.edited_from.map_or(start.line, |line| line.min(start.line)));
@@ -798,6 +816,139 @@ impl CodeView {
             self.anchor = self.cursor;
         }
         self.reveal = true;
+    }
+
+    fn line_span(&self) -> (usize, usize, bool) {
+        if !self.has_selection() {
+            let mut last = self.lines.len() - 1;
+            if last > 0 && self.lines[last].is_empty() {
+                last -= 1;
+            }
+            return (0, last, false);
+        }
+        let (start, end) = self.selection();
+        let last = if end.col == 0 && end.line > start.line { end.line - 1 } else { end.line };
+        (start.line, last, true)
+    }
+
+    pub fn transform_lines(&mut self, change: impl FnOnce(Vec<String>, usize) -> Vec<String>, tab: usize) -> usize {
+        let (first, last, selected) = self.line_span();
+        let before: Vec<String> = self.lines[first..=last].to_vec();
+        let count = before.len();
+        let after = change(before.clone(), tab);
+        if after == before {
+            return 0;
+        }
+        let changed = after.len().abs_diff(count).max(after.iter().zip(before.iter()).filter(|(a, b)| a != b).count());
+        let end_col = self.line_len(last);
+        let joined = after.join("\n");
+        self.edit(Pos::new(first, 0), Pos::new(last, end_col), &joined, Kind::Other);
+        let new_last = first + after.len().saturating_sub(1);
+        if selected {
+            self.anchor = Pos::new(first, 0);
+            self.cursor = Pos::new(new_last, self.line_len(new_last));
+        } else {
+            self.cursor = self.clamp(self.cursor);
+            self.anchor = self.cursor;
+        }
+        changed.max(1)
+    }
+
+    pub fn line_operation(&mut self, name: &str, tab: usize) -> usize {
+        let expand = |line: &str, tab: usize| -> String {
+            let mut out = String::new();
+            let mut col = 0;
+            for c in line.chars() {
+                if c == '\t' {
+                    let next = (col / tab + 1) * tab;
+                    out.extend(std::iter::repeat_n(' ', next - col));
+                    col = next;
+                } else {
+                    out.push(c);
+                    col += 1;
+                }
+            }
+            out
+        };
+        match name {
+            "sort" => self.transform_lines(|mut lines, _| {
+                lines.sort();
+                lines
+            }, tab),
+            "sort_desc" => self.transform_lines(|mut lines, _| {
+                lines.sort_by(|a, b| b.cmp(a));
+                lines
+            }, tab),
+            "sort_nocase" => self.transform_lines(|mut lines, _| {
+                lines.sort_by_key(|line| line.to_lowercase());
+                lines
+            }, tab),
+            "sort_numeric" => self.transform_lines(|mut lines, _| {
+                let number = |line: &str| -> f64 {
+                    let digits: String = line.trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
+                    digits.parse().unwrap_or(f64::MAX)
+                };
+                lines.sort_by(|a, b| number(a).partial_cmp(&number(b)).unwrap_or(std::cmp::Ordering::Equal));
+                lines
+            }, tab),
+            "reverse" => self.transform_lines(|mut lines, _| {
+                lines.reverse();
+                lines
+            }, tab),
+            "unique" => self.transform_lines(|lines, _| {
+                let mut seen = std::collections::HashSet::new();
+                lines.into_iter().filter(|line| seen.insert(line.clone())).collect()
+            }, tab),
+            "remove_empty" => self.transform_lines(|lines, _| lines.into_iter().filter(|line| !line.trim().is_empty()).collect(), tab),
+            "trim_trailing" => self.transform_lines(|lines, _| lines.into_iter().map(|line| line.trim_end().to_string()).collect(), tab),
+            "trim_leading" => self.transform_lines(|lines, _| lines.into_iter().map(|line| line.trim_start().to_string()).collect(), tab),
+            "join" => self.transform_lines(|lines, _| {
+                let mut joined = String::new();
+                for (index, line) in lines.iter().enumerate() {
+                    if index == 0 {
+                        joined.push_str(line.trim_end());
+                    } else if !line.trim().is_empty() {
+                        joined.push(' ');
+                        joined.push_str(line.trim());
+                    }
+                }
+                vec![joined]
+            }, tab),
+            "tabs_to_spaces" => self.transform_lines(move |lines, tab| lines.into_iter().map(|line| expand(&line, tab)).collect(), tab),
+            "spaces_to_tabs" => self.transform_lines(|lines, tab| {
+                lines
+                    .into_iter()
+                    .map(|line| {
+                        let spaces = line.len() - line.trim_start_matches(' ').len();
+                        format!("{}{}{}", "\t".repeat(spaces / tab), " ".repeat(spaces % tab), &line[spaces..])
+                    })
+                    .collect()
+            }, tab),
+            _ => 0,
+        }
+    }
+
+    pub fn toggle_mark(&mut self) {
+        let line = self.cursor.line;
+        if !self.marks.remove(&line) {
+            self.marks.insert(line);
+        }
+    }
+
+    pub fn next_mark(&mut self, forward: bool) -> bool {
+        let line = self.cursor.line;
+        let target = if forward {
+            self.marks.range(line + 1..).next().or_else(|| self.marks.iter().next()).copied()
+        } else {
+            self.marks.range(..line).next_back().or_else(|| self.marks.iter().next_back()).copied()
+        };
+        match target {
+            Some(target) => {
+                self.select(Pos::new(target, 0), Pos::new(target, 0));
+                true
+            },
+            None => false,
+        }
     }
 
     pub fn toggle_comment(&mut self) {
@@ -1681,6 +1832,38 @@ impl CodeView {
                     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
                     painter.galley(Pos2::new(text_x + skip as f32 * char_width, y0 + row as f32 * row_height + 1.5 * self.font_scale), galley, plain);
                 }
+                if self.show_whitespace {
+                    let faint = if prefs.dark { Color32::from_white_alpha(70) } else { Color32::from_black_alpha(80) };
+                    let mut display = 0;
+                    for c in text.chars() {
+                        let width = if c == '\t' { (display / tab + 1) * tab - display } else { 1 };
+                        if c == ' ' {
+                            let p = cell_pos(display);
+                            painter.circle_filled(p + Vec2::new(char_width * 0.5, row_height * 0.55), 1.2 * self.font_scale, faint);
+                        } else if c == '\t' {
+                            let p = cell_pos(display);
+                            let y = p.y + row_height * 0.55;
+                            let x0 = p.x + char_width * 0.2;
+                            let x1 = p.x + char_width * width as f32 - char_width * 0.25;
+                            let stroke = Stroke::new(1.0, faint);
+                            painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], stroke);
+                            painter.line_segment([Pos2::new(x1 - 3.0, y - 3.0), Pos2::new(x1, y)], stroke);
+                            painter.line_segment([Pos2::new(x1 - 3.0, y + 3.0), Pos2::new(x1, y)], stroke);
+                        }
+                        display += width;
+                    }
+                    if line + 1 < self.lines.len() {
+                        let p = cell_pos(cells.len()) + Vec2::new(char_width * 0.3, 0.0);
+                        let stroke = Stroke::new(1.0, faint);
+                        let x = p.x + char_width * 0.7;
+                        let top = p.y + row_height * 0.3;
+                        let bottom = p.y + row_height * 0.7;
+                        painter.line_segment([Pos2::new(x, top), Pos2::new(x, bottom)], stroke);
+                        painter.line_segment([Pos2::new(x, bottom), Pos2::new(p.x, bottom)], stroke);
+                        painter.line_segment([Pos2::new(p.x, bottom), Pos2::new(p.x + 3.0, bottom - 3.0)], stroke);
+                        painter.line_segment([Pos2::new(p.x, bottom), Pos2::new(p.x + 3.0, bottom + 3.0)], stroke);
+                    }
+                }
                 if self.folded.contains(&line) {
                     let end = cell_pos(cells.len());
                     let tag = Rect::from_min_size(end + Vec2::new(char_width, 3.0), Vec2::new(char_width * 3.5, row_height - 6.0));
@@ -1743,6 +1926,10 @@ impl CodeView {
                 let line = self.visible[index];
                 let y0 = origin.y + self.rows[index] as f32 * row_height;
                 let color = if line == self.cursor.line { visuals.text_color() } else { weak };
+                if self.marks.contains(&line) {
+                    let center = Pos2::new(view.min.x + 7.0, y0 + row_height * 0.5);
+                    gutter_painter.circle_filled(center, 4.0 * self.font_scale.max(0.8), visuals.selection.bg_fill);
+                }
                 gutter_painter.text(
                     Pos2::new(view.min.x + gutter - 22.0, y0 + row_height * 0.5),
                     egui::Align2::RIGHT_CENTER,

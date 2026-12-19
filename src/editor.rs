@@ -38,6 +38,15 @@ pub struct Editor {
     language_chosen: bool,
     request: Option<Request>,
     saved_at: Option<Instant>,
+    disk: Option<(std::time::SystemTime, u64)>,
+    disk_checked: Option<Instant>,
+    pub changed_on_disk: bool,
+    tab: usize,
+}
+
+fn disk_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
 }
 
 impl Editor {
@@ -66,6 +75,10 @@ impl Editor {
             language_chosen: false,
             request: None,
             saved_at: None,
+            disk: None,
+            disk_checked: None,
+            changed_on_disk: false,
+            tab: 4,
         }
     }
 
@@ -91,6 +104,7 @@ impl Editor {
         let first = text.lines().next().unwrap_or("");
         let language = languages::detect(Some(path), first);
         let mut editor = Self::build(id, &text, Some(path.to_path_buf()), language);
+        editor.disk = disk_stamp(path);
         editor.crlf = crlf;
         editor.message = message;
         Ok(editor)
@@ -148,6 +162,8 @@ impl Editor {
         self.saved_version = self.view.version;
         self.dirty = false;
         self.saved_at = Some(Instant::now());
+        self.disk = disk_stamp(&path);
+        self.changed_on_disk = false;
         self.message = Some(format!("Saved {}", path.display()));
         Ok(())
     }
@@ -194,6 +210,51 @@ impl Editor {
         }
     }
 
+    pub fn reload(&mut self) -> Result<(), String> {
+        let path = self.path.clone().ok_or("this file has not been saved yet")?;
+        let fresh = Self::open(self.id, &path)?;
+        let cursor = self.view.cursor;
+        let language = self.view.language;
+        let marks = self.view.marks.clone();
+        self.view.replace_all_text(&fresh.view.text());
+        self.view.set_language(language);
+        self.view.marks = marks;
+        self.view.select(cursor, cursor);
+        self.crlf = fresh.crlf;
+        self.saved_version = self.view.version;
+        self.dirty = false;
+        self.disk = disk_stamp(&path);
+        self.changed_on_disk = false;
+        self.message = Some("Reloaded from disk".into());
+        Ok(())
+    }
+
+    fn check_disk(&mut self) {
+        if self.disk_checked.is_some_and(|checked| checked.elapsed() < Duration::from_millis(1500)) {
+            return;
+        }
+        self.disk_checked = Some(Instant::now());
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let now = disk_stamp(&path);
+        if now == self.disk || self.changed_on_disk {
+            return;
+        }
+        match now {
+            None => {
+                self.changed_on_disk = true;
+                self.message = Some("The file was deleted or moved on disk".into());
+            },
+            Some(_) if !self.dirty => {
+                if self.reload().is_ok() {
+                    self.message = Some("Reloaded: the file changed on disk".into());
+                }
+            },
+            Some(_) => self.changed_on_disk = true,
+        }
+    }
+
     pub fn take_request(&mut self) -> Option<Request> {
         self.request.take()
     }
@@ -226,6 +287,18 @@ impl Editor {
         }
         if pressed(Modifiers::ALT | Modifiers::SHIFT, Key::Num0) {
             self.view.fold_all(false);
+        }
+        if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::F2) {
+            self.command("clear_marks");
+        }
+        if pressed(Modifiers::COMMAND, Key::F2) {
+            self.command("mark");
+        }
+        if pressed(Modifiers::SHIFT, Key::F2) {
+            self.command("previous_mark");
+        }
+        if pressed(Modifiers::NONE, Key::F2) {
+            self.command("next_mark");
         }
         if pressed(Modifiers::COMMAND, Key::F) {
             self.open_find(false);
@@ -312,6 +385,28 @@ impl Editor {
                 self.goto.clear();
             },
             "find_files" => self.request = Some(Request::FindInFiles(self.query_from_selection())),
+            "mark" => self.view.toggle_mark(),
+            "next_mark" => {
+                if !self.view.next_mark(true) {
+                    self.message = Some("No bookmarks in this file. Ctrl+F2 adds one.".into());
+                }
+            },
+            "previous_mark" => {
+                if !self.view.next_mark(false) {
+                    self.message = Some("No bookmarks in this file. Ctrl+F2 adds one.".into());
+                }
+            },
+            "clear_marks" => self.view.marks.clear(),
+            "whitespace" => self.view.show_whitespace = !self.view.show_whitespace,
+            "reload" => {
+                if let Err(error) = self.reload() {
+                    self.message = Some(error);
+                }
+            },
+            operation if operation.starts_with("lines:") => {
+                let count = self.view.line_operation(&operation[6..], self.tab);
+                self.message = Some(if count == 0 { "Nothing to change".into() } else { "Lines changed".into() });
+            },
             _ => {},
         }
         self.view.focus = true;
@@ -421,6 +516,40 @@ impl Editor {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, prefs: &Prefs) {
+        self.tab = prefs.tab_width.max(1);
+        self.check_disk();
+        if self.changed_on_disk {
+            let mut reload = false;
+            let mut keep = false;
+            Panel::top(egui::Id::unique(("mimir-editor-disk", self.id))).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let exists = self.path.as_ref().is_some_and(|path| path.exists());
+                    if exists {
+                        ui.label("This file changed on disk while you were editing it.");
+                        if ui.button("Reload From Disk").clicked() {
+                            reload = true;
+                        }
+                        if ui.button("Keep My Version").clicked() {
+                            keep = true;
+                        }
+                    } else {
+                        ui.label("This file was deleted or moved on disk. Saving writes it again.");
+                        if ui.button("OK").clicked() {
+                            keep = true;
+                        }
+                    }
+                });
+            });
+            if reload {
+                if let Err(error) = self.reload() {
+                    self.message = Some(error);
+                }
+            }
+            if keep {
+                self.changed_on_disk = false;
+                self.disk = self.path.as_deref().and_then(disk_stamp);
+            }
+        }
         let (start, end) = self.view.selection();
         let selected = if self.view.has_selection() {
             let chars = self.view.selected_text().chars().count();

@@ -1440,6 +1440,47 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                             }
                         }
                     }
+                    ui.menu_button("Line Operations", |ui| {
+                        let operations: [(&str, &str); 12] = [
+                            ("Sort Lines A to Z", "lines:sort"),
+                            ("Sort Lines Z to A", "lines:sort_desc"),
+                            ("Sort Lines Ignoring Case", "lines:sort_nocase"),
+                            ("Sort Lines as Numbers", "lines:sort_numeric"),
+                            ("Reverse Line Order", "lines:reverse"),
+                            ("Remove Duplicate Lines", "lines:unique"),
+                            ("Remove Empty Lines", "lines:remove_empty"),
+                            ("Trim Trailing Spaces", "lines:trim_trailing"),
+                            ("Trim Leading Spaces", "lines:trim_leading"),
+                            ("Join Lines", "lines:join"),
+                            ("Tabs to Spaces", "lines:tabs_to_spaces"),
+                            ("Leading Spaces to Tabs", "lines:spaces_to_tabs"),
+                        ];
+                        ui.label(RichText::new("Works on the selected lines, or the whole file").small().weak());
+                        for (index, (label, command)) in operations.into_iter().enumerate() {
+                            if index == 5 || index == 10 {
+                                ui.separator();
+                            }
+                            if item(ui, label, "") {
+                                if let Some(mut editor) = browser.active_editor() {
+                                    editor.command(command);
+                                }
+                            }
+                        }
+                    });
+                    ui.menu_button("Bookmarks in File", |ui| {
+                        for (label, keys, command) in [
+                            ("Toggle Bookmark", "Ctrl+F2", "mark"),
+                            ("Next Bookmark", "F2", "next_mark"),
+                            ("Previous Bookmark", "Shift+F2", "previous_mark"),
+                            ("Clear Bookmarks", "Ctrl+Shift+F2", "clear_marks"),
+                        ] {
+                            if item(ui, label, keys) {
+                                if let Some(mut editor) = browser.active_editor() {
+                                    editor.command(command);
+                                }
+                            }
+                        }
+                    });
                     ui.separator();
                 } else {
                     if item_if(ui, active.is_some(), "Find in Page...", "Ctrl+F") {
@@ -1465,6 +1506,17 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     }
                     if item_if(ui, editor_has_path && editor_is_html, "Open in Browser Tab", "") {
                         actions.push(Action::OpenInBrowser);
+                    }
+                    let whitespace = browser.active_editor().is_some_and(|editor| editor.view.show_whitespace);
+                    if item(ui, if whitespace { "Hide Spaces and Tabs" } else { "Show Spaces and Tabs" }, "") {
+                        if let Some(mut editor) = browser.active_editor() {
+                            editor.command("whitespace");
+                        }
+                    }
+                    if item_if(ui, editor_has_path, "Reload From Disk", "") {
+                        if let Some(mut editor) = browser.active_editor() {
+                            editor.command("reload");
+                        }
                     }
                     let current_language = browser.active_editor().map(|editor| editor.language_name()).unwrap_or("Normal text");
                     ui.menu_button("Language", |ui| {

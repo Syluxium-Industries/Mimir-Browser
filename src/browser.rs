@@ -1381,6 +1381,15 @@ pub fn address_to_url(text: &str, search: &str) -> Option<Url> {
     if text.is_empty() {
         return None;
     }
+    if text.starts_with('/') || text.starts_with("~/") {
+        let expanded = match text.strip_prefix("~/") {
+            Some(rest) => std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(rest)).unwrap_or_else(|| text.into()),
+            None => std::path::PathBuf::from(text),
+        };
+        if let Ok(url) = Url::from_file_path(&expanded) {
+            return Some(url);
+        }
+    }
     if let Ok(url) = Url::parse(text) {
         if matches!(url.scheme(), "http" | "https" | "file" | "about" | "data") {
             return Some(url);
