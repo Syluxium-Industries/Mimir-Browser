@@ -46,6 +46,9 @@ portable-pty = "0.9"
 serialport = "4.10"
 librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
 crc = "3.4"
+keyring = "4"
+rand = { version = "0.10", features = ["thread_rng"] }
+roxmltree = "0.21"
 
 [profile.release]
 debug = 1

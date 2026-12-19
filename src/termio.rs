@@ -3,11 +3,12 @@
 
 use std::io::{Read, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use russh::{ChannelMsg, Disconnect};
+use russh::ChannelMsg;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
@@ -61,6 +62,7 @@ pub struct Link {
     stop: Arc<AtomicBool>,
     killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     control: Option<UnboundedSender<crate::commlink::Control>>,
+    pub ssh: Option<Arc<SshState>>,
 }
 
 impl Link {
@@ -98,15 +100,18 @@ pub fn start(profile: &Profile, password: Option<String>, size: Size) -> Link {
     let stop = Arc::new(AtomicBool::new(false));
     let profile = profile.clone();
     let mut killer = None;
+    let mut ssh_state = None;
     match profile.protocol {
         Protocol::Ssh | Protocol::Sftp => {
-            remote::runtime().spawn(run_ssh(profile, password, size, input_rx, out));
+            let state = Arc::new(SshState::new());
+            ssh_state = Some(state.clone());
+            remote::runtime().spawn(run_ssh(profile, password, size, input_rx, out, state));
         },
         Protocol::Telnet | Protocol::Raw | Protocol::Serial => return start_comm(&profile, size, crate::commlink::Setup::default()),
         Protocol::Local => killer = run_local(size, input_rx, out),
         Protocol::Ftp | Protocol::Ftps => out.send(Output::Closed(Some("FTP is a file transfer protocol. Open it in a File Transfer tab.".into()))),
     }
-    Link { input, output, stop, killer, control: None }
+    Link { input, output, stop, killer, control: None, ssh: ssh_state }
 }
 
 pub fn start_comm(profile: &Profile, size: Size, setup: crate::commlink::Setup) -> Link {
@@ -121,50 +126,213 @@ pub fn start_comm(profile: &Profile, size: Size, setup: crate::commlink::Setup) 
     } else {
         remote::runtime().spawn(crate::commlink::run_tcp(profile, size, setup, input_rx, control_rx, out));
     }
-    Link { input, output, stop, killer: None, control: Some(control) }
+    Link { input, output, stop, killer: None, control: Some(control), ssh: None }
 }
 
-async fn run_ssh(profile: Profile, password: Option<String>, size: Size, mut input: UnboundedReceiver<Input>, out: Out) {
-    let status_out = out.clone();
-    let status = move |text: String| status_out.send(Output::Status(text));
-    let handle = match ssh::connect(&profile, password, out.asker(), &status).await {
-        Ok(handle) => handle,
-        Err(error) => {
-            out.send(Output::Closed(Some(error)));
-            return;
-        },
-    };
-    let result = ssh_shell(&handle, size, &mut input, &out).await;
-    let _ = tokio::time::timeout(Duration::from_millis(500), handle.disconnect(Disconnect::ByApplication, "", "en")).await;
-    out.send(Output::Closed(result.err()));
+pub struct SshState {
+    pub conn: Mutex<Option<Arc<ssh::Conn>>>,
+    pub tunnels: crate::tunnels::Tunnels,
+    pub notes: Mutex<Vec<String>>,
+    pub reconnects: AtomicUsize,
 }
 
-async fn ssh_shell(handle: &russh::client::Handle<ssh::Client>, size: Size, input: &mut UnboundedReceiver<Input>, out: &Out) -> Result<(), String> {
+impl SshState {
+    fn new() -> Self {
+        Self { conn: Mutex::new(None), tunnels: crate::tunnels::Tunnels::default(), notes: Mutex::new(Vec::new()), reconnects: AtomicUsize::new(0) }
+    }
+
+    pub fn conn(&self) -> Option<Arc<ssh::Conn>> {
+        self.conn.lock().ok().and_then(|conn| conn.clone())
+    }
+
+    fn note(&self, text: String) {
+        if let Ok(mut notes) = self.notes.lock() {
+            notes.retain(|note| *note != text);
+            notes.push(text);
+        }
+        remote::wake();
+    }
+}
+
+enum Ended {
+    User,
+    Exited,
+    Failed(String),
+    Lost(String),
+}
+
+async fn wait_or_quit(seconds: u64, input: &mut UnboundedReceiver<Input>, size: &mut Size) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return true,
+            message = input.recv() => match message {
+                Some(Input::Resize(new_size)) => *size = new_size,
+                Some(_) => {},
+                None => return false,
+            },
+        }
+    }
+}
+
+async fn run_ssh(profile: Profile, password: Option<String>, size: Size, mut input: UnboundedReceiver<Input>, out: Out, state: Arc<SshState>) {
+    let mut password = password;
+    let mut size = size;
+    let mut attempt = 0u32;
+    let mut first = true;
+    loop {
+        let status_out = out.clone();
+        let status = move |text: String| status_out.send(Output::Status(text));
+        let conn = match ssh::connect_shared(&profile, password.clone(), out.asker(), &status).await {
+            Ok(conn) => conn,
+            Err(error) => {
+                if !first && profile.extra.reconnect && attempt < 30 {
+                    attempt += 1;
+                    let wait = (1u64 << attempt.min(5)).min(30);
+                    out.send(Output::Status(format!("Reconnecting failed ({error}). Next try in {wait} s...")));
+                    if wait_or_quit(wait, &mut input, &mut size).await {
+                        continue;
+                    }
+                    out.send(Output::Closed(None));
+                    return;
+                }
+                out.send(Output::Closed(Some(error)));
+                return;
+            },
+        };
+        if conn.password.is_some() {
+            password = conn.password.clone();
+        }
+        if let Ok(mut slot) = state.conn.lock() {
+            *slot = Some(conn.clone());
+        }
+        if first {
+            for forward in &profile.extra.forwards {
+                state.tunnels.start(&conn, forward.clone());
+            }
+        } else {
+            state.tunnels.restart_all(&conn);
+            state.reconnects.fetch_add(1, Ordering::SeqCst);
+        }
+        let ended = ssh_shell(&conn, &profile, &mut size, &mut input, &out, &state, !first).await;
+        drop(conn);
+        match ended {
+            Ended::User => {
+                state.tunnels.close_all(None);
+                if let Ok(mut slot) = state.conn.lock() {
+                    *slot = None;
+                }
+                return;
+            },
+            Ended::Exited | Ended::Failed(_) => {
+                state.tunnels.close_all(None);
+                if let Ok(mut slot) = state.conn.lock() {
+                    *slot = None;
+                }
+                out.send(Output::Closed(match ended {
+                    Ended::Failed(error) => Some(error),
+                    _ => None,
+                }));
+                return;
+            },
+            Ended::Lost(error) => {
+                if let Ok(mut slot) = state.conn.lock() {
+                    *slot = None;
+                }
+                if !profile.extra.reconnect {
+                    state.tunnels.close_all(None);
+                    out.send(Output::Closed(Some(error)));
+                    return;
+                }
+                first = false;
+                attempt = 1;
+                out.send(Output::Data(format!("\r\n\x1b[33m[Mimir] The connection was lost ({error}). Reconnecting...\x1b[0m\r\n").into_bytes()));
+                out.send(Output::Status("Connection lost. Reconnecting in 2 s...".into()));
+                if !wait_or_quit(2, &mut input, &mut size).await {
+                    out.send(Output::Closed(None));
+                    return;
+                }
+            },
+        }
+    }
+}
+
+async fn ssh_shell(conn: &Arc<ssh::Conn>, profile: &Profile, size: &mut Size, input: &mut UnboundedReceiver<Input>, out: &Out, state: &SshState, again: bool) -> Ended {
     let describe = |error: russh::Error| ssh::describe(&error);
-    let mut channel = handle.channel_open_session().await.map_err(describe)?;
-    channel
-        .request_pty(false, "xterm-256color", size.cols as u32, size.rows as u32, size.width as u32, size.height as u32, &[])
-        .await
-        .map_err(describe)?;
-    channel.set_env(false, "COLORTERM", "truecolor").await.map_err(describe)?;
-    channel.request_shell(true).await.map_err(describe)?;
+    let handle = conn.handle();
+    let lost = |error: String| if conn.closed() { Ended::Lost(error) } else { Ended::Failed(error) };
+    let mut channel = match handle.channel_open_session().await {
+        Ok(channel) => channel,
+        Err(error) => return lost(describe(error)),
+    };
+    if profile.extra.agent_forward {
+        if std::env::var_os("SSH_AUTH_SOCK").is_none() {
+            state.note("Agent forwarding is on, but no ssh-agent is running here (SSH_AUTH_SOCK is not set).".into());
+        } else if channel.agent_forward(false).await.is_err() {
+            state.note("The server did not accept agent forwarding.".into());
+        }
+    }
+    if profile.extra.x11 {
+        match crate::x11::local() {
+            Ok(display) => {
+                let fake = display.fake_hex();
+                let screen = display.screen;
+                if display.cookie.is_none() {
+                    state.note("No X11 cookie was found for this display, so forwarded programs connect without one.".into());
+                }
+                if let Ok(mut slot) = conn.shared.x11.lock() {
+                    *slot = Some(display);
+                }
+                if channel.request_x11(false, false, "MIT-MAGIC-COOKIE-1", fake, screen).await.is_err() {
+                    state.note("The server did not accept X11 forwarding.".into());
+                }
+            },
+            Err(error) => state.note(error),
+        }
+    }
+    if let Err(error) = channel.request_pty(false, "xterm-256color", size.cols as u32, size.rows as u32, size.width as u32, size.height as u32, &[]).await {
+        return lost(describe(error));
+    }
+    let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
+    if let Err(error) = channel.request_shell(true).await {
+        return lost(describe(error));
+    }
     out.send(Output::Connected);
+    if again {
+        out.send(Output::Data(b"\x1b[33m[Mimir] Reconnected. This is a new shell; programs from the old one did not survive (use tmux or screen on the server to keep them).\x1b[0m\r\n".to_vec()));
+    }
+    let mut exited = false;
     loop {
         tokio::select! {
             message = channel.wait() => match message {
                 Some(ChannelMsg::Data { data }) => out.send(Output::Data(data.to_vec())),
                 Some(ChannelMsg::ExtendedData { data, .. }) => out.send(Output::Data(data.to_vec())),
-                Some(ChannelMsg::Close) | None => return Ok(()),
+                Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::ExitSignal { .. }) => exited = true,
+                Some(ChannelMsg::Close) | None => {
+                    if exited {
+                        return Ended::Exited;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if conn.closed() {
+                        return Ended::Lost("the server stopped answering".into());
+                    }
+                    return Ended::Exited;
+                },
                 _ => {},
             },
             message = input.recv() => match message {
-                Some(Input::Bytes(bytes)) => channel.data(&bytes[..]).await.map_err(describe)?,
-                Some(Input::Resize(size)) => {
-                    channel.window_change(size.cols as u32, size.rows as u32, size.width as u32, size.height as u32).await.map_err(describe)?;
+                Some(Input::Bytes(bytes)) => {
+                    if let Err(error) = channel.data(&bytes[..]).await {
+                        return lost(describe(error));
+                    }
+                },
+                Some(Input::Resize(new_size)) => {
+                    *size = new_size;
+                    let _ = channel.window_change(size.cols as u32, size.rows as u32, size.width as u32, size.height as u32).await;
                 },
                 None => {
                     let _ = channel.close().await;
-                    return Ok(());
+                    return Ended::User;
                 },
             },
         }

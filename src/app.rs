@@ -395,8 +395,11 @@ impl ApplicationHandler<Wake> for App {
             },
             WindowEvent::DroppedFile(path) => {
                 running.ui.drop_hover = false;
-                if let Err(error) = running.browser.open_path(&path) {
-                    running.ui.notice = Some(error);
+                let uploaded = running.browser.active_files().is_some_and(|mut files| files.drop_files(vec![path.clone()]));
+                if !uploaded {
+                    if let Err(error) = running.browser.open_path(&path) {
+                        running.ui.notice = Some(error);
+                    }
                 }
                 running.browser.window.request_redraw();
             },
@@ -1025,6 +1028,16 @@ impl Running {
                             }
                         }
                     },
+                    Some(("files", command)) => {
+                        if let Some(mut files) = browser.active_files() {
+                            files.test(command);
+                        }
+                    },
+                    Some(("term", page)) => {
+                        if let Some(mut terminal) = browser.active_terminal() {
+                            terminal.ssh_test(page);
+                        }
+                    },
                     Some(("dl", "pauseall")) => crate::downloads::pause_all(true),
                     Some(("dl", "resumeall")) => crate::downloads::pause_all(false),
                     Some(("towindow", index)) => {
@@ -1053,6 +1066,8 @@ impl Running {
                     Some(("ui", "about")) => state.about_open = true,
                     Some(("ui", "compare")) => state.compare_with_first_other(browser),
                     Some(("ui", "newtext")) => browser.open_editor(Editor::empty(browser.next_id())),
+                    Some(("ui", "files")) => browser.open_files(None, None),
+                    Some(("ui", "terminal")) => browser.open_terminal(None, None),
                     Some(("sleep", millis)) => {
                         *test_pause = millis.parse().ok().map(|millis| Instant::now() + Duration::from_millis(millis));
                     },

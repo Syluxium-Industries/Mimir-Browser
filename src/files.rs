@@ -1,17 +1,18 @@
 // Copyright (c) 2026 Syluxium Industries
 // SPDX-License-Identifier: MPL-2.0
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 
 use egui::{Align2, Color32, FontId, Panel, RichText, Sense, Stroke, Vec2};
 
 use crate::downloads;
 use crate::remote::{self, Form, FormAction, Profile, Question};
-use crate::remotefs::{self, Entry, Job, Note, Session, Transfer};
+use crate::remotefs::{self, Entry, Job, Note, Session};
+use crate::transferq::{NewItem, Queue, Rule, State};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Side {
@@ -26,6 +27,15 @@ enum Sort {
     Modified,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Compare {
+    OnlyHere,
+    Newer,
+    Older,
+    Larger,
+    Same,
+}
+
 #[derive(Clone)]
 struct DragFiles {
     side: Side,
@@ -36,13 +46,16 @@ struct Pane {
     side: Side,
     path: String,
     edit: String,
+    all: Vec<Entry>,
     entries: Vec<Entry>,
+    filter: String,
     selected: BTreeSet<String>,
     anchor: Option<usize>,
     sort: Sort,
     ascending: bool,
     loading: bool,
     error: Option<String>,
+    scroll_to: Option<String>,
 }
 
 impl Pane {
@@ -51,17 +64,20 @@ impl Pane {
             side,
             edit: path.clone(),
             path,
+            all: Vec::new(),
             entries: Vec::new(),
+            filter: String::new(),
             selected: BTreeSet::new(),
             anchor: None,
             sort: Sort::Name,
             ascending: true,
             loading: false,
             error: None,
+            scroll_to: None,
         }
     }
 
-    fn set_entries(&mut self, path: String, mut entries: Vec<Entry>) {
+    fn set_entries(&mut self, path: String, entries: Vec<Entry>) {
         if path != self.path {
             self.selected.clear();
             self.anchor = None;
@@ -70,10 +86,16 @@ impl Pane {
         self.edit = path;
         let names: BTreeSet<String> = entries.iter().map(|entry| entry.name.clone()).collect();
         self.selected.retain(|name| names.contains(name));
-        self.sort_entries(&mut entries);
-        self.entries = entries;
+        self.all = entries;
         self.loading = false;
         self.error = None;
+        self.refilter();
+    }
+
+    fn refilter(&mut self) {
+        let mut entries: Vec<Entry> = self.all.iter().filter(|entry| entry.dir || remotefs::matches_filter(&self.filter, &entry.name)).cloned().collect();
+        self.sort_entries(&mut entries);
+        self.entries = entries;
     }
 
     fn sort_entries(&self, entries: &mut [Entry]) {
@@ -118,34 +140,17 @@ impl Pane {
 
 enum PaneEvent {
     Navigate(String),
+    Up,
     Open(Entry),
     Transfer(Vec<Entry>),
     Dropped(DragFiles),
     Edit(Entry),
     Rename(Entry),
     Delete(Vec<Entry>),
+    Permissions(Vec<Entry>),
     Mkdir,
     Refresh,
-}
-
-#[derive(PartialEq)]
-enum TransferState {
-    Running,
-    Done,
-    Failed(String),
-}
-
-struct TransferView {
-    id: u64,
-    name: String,
-    upload: bool,
-    done: u64,
-    total: u64,
-    state: TransferState,
-    cancel: Arc<AtomicBool>,
-    started: Instant,
-    local_dir: String,
-    remote_dir: String,
+    Find,
 }
 
 struct Watched {
@@ -158,6 +163,7 @@ enum Dialog {
     Rename { side: Side, old: String, name: String, focused: bool },
     Mkdir { side: Side, name: String, focused: bool },
     Delete { side: Side, items: Vec<Entry> },
+    Permissions { side: Side, items: Vec<Entry>, mode: u32, octal: String, recursive: bool },
 }
 
 enum Stage {
@@ -165,6 +171,16 @@ enum Stage {
     Connecting(String),
     Ready,
     Closed(Option<String>),
+}
+
+struct Search {
+    pattern: String,
+    root: String,
+    results: Vec<remotefs::Found>,
+    running: bool,
+    stop: Arc<AtomicBool>,
+    status: String,
+    focused: bool,
 }
 
 pub struct Files {
@@ -177,14 +193,18 @@ pub struct Files {
     question: Option<Question>,
     local: Pane,
     remote: Pane,
-    transfers: Vec<TransferView>,
-    next_transfer: u64,
+    queue: Queue,
+    queue_open: bool,
     watched: Vec<Watched>,
     dialog: Option<Dialog>,
     message: Option<(String, bool)>,
     opens: Vec<PathBuf>,
     temp: PathBuf,
     edits: u64,
+    compare: bool,
+    synced: bool,
+    search: Option<Search>,
+    apply_all: bool,
 }
 
 fn read_local(path: &Path) -> Result<Vec<Entry>, String> {
@@ -196,8 +216,12 @@ fn read_local(path: &Path) -> Result<Vec<Entry>, String> {
         let metadata = entry.path().metadata().ok();
         let dir = metadata.as_ref().is_some_and(|metadata| metadata.is_dir());
         let size = metadata.as_ref().map(|metadata| metadata.len()).unwrap_or(0);
+        #[cfg(unix)]
+        let mode = metadata.as_ref().map(|metadata| std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()));
+        #[cfg(not(unix))]
+        let mode = None;
         let modified = metadata.and_then(|metadata| metadata.modified().ok());
-        out.push(Entry::new(name, dir, link, size, modified));
+        out.push(Entry::new(name, dir, link, size, modified).with_mode(mode));
     }
     Ok(out)
 }
@@ -205,6 +229,47 @@ fn read_local(path: &Path) -> Result<Vec<Entry>, String> {
 fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
 }
+
+fn compare_map(this: &Pane, other: &Pane, tolerance: u64) -> HashMap<String, Compare> {
+    let others: HashMap<&str, &Entry> = other.all.iter().map(|entry| (entry.name.as_str(), entry)).collect();
+    let mut out = HashMap::new();
+    for entry in &this.all {
+        let state = match others.get(entry.name.as_str()) {
+            None => Compare::OnlyHere,
+            Some(found) if entry.dir || found.dir => Compare::Same,
+            Some(found) => {
+                let gap = match (entry.modified, found.modified) {
+                    (Some(mine), Some(theirs)) => match mine.duration_since(theirs) {
+                        Ok(ahead) if ahead.as_secs() > tolerance => Some(true),
+                        Err(behind) if behind.duration().as_secs() > tolerance => Some(false),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match gap {
+                    Some(true) => Compare::Newer,
+                    Some(false) => Compare::Older,
+                    None if entry.size > found.size => Compare::Larger,
+                    None => Compare::Same,
+                }
+            },
+        };
+        out.insert(entry.name.clone(), state);
+    }
+    out
+}
+
+fn compare_color(state: Compare) -> Option<Color32> {
+    match state {
+        Compare::OnlyHere => Some(Color32::from_rgb(0x4a, 0x90, 0xe2)),
+        Compare::Newer => Some(Color32::from_rgb(0x3c, 0xb3, 0x71)),
+        Compare::Older => Some(Color32::from_rgb(0x9a, 0x9a, 0x9a)),
+        Compare::Larger => Some(Color32::from_rgb(0xe8, 0x8a, 0x2e)),
+        Compare::Same => None,
+    }
+}
+
+const LIMITS: [(u64, &str); 7] = [(0, "No limit"), (64 * 1024, "64 KB/s"), (256 * 1024, "256 KB/s"), (1024 * 1024, "1 MB/s"), (5 * 1024 * 1024, "5 MB/s"), (10 * 1024 * 1024, "10 MB/s"), (50 * 1024 * 1024, "50 MB/s")];
 
 impl Files {
     pub fn new(id: u64, profile: Option<Profile>, password: Option<String>) -> Self {
@@ -220,14 +285,18 @@ impl Files {
             question: None,
             local: Pane::new(Side::Local, start.clone()),
             remote: Pane::new(Side::Remote, "/".into()),
-            transfers: Vec::new(),
-            next_transfer: 1,
+            queue: Queue::new(),
+            queue_open: false,
             watched: Vec::new(),
             dialog: None,
             message: None,
             opens: Vec::new(),
             temp: std::env::temp_dir().join(format!("mimir-remote-{}", std::process::id())).join(id.to_string()),
             edits: 0,
+            compare: false,
+            synced: false,
+            search: None,
+            apply_all: false,
         };
         files.reload_local(start);
         if let Some(password) = password {
@@ -244,11 +313,23 @@ impl Files {
         let password = Some(std::mem::take(&mut self.form.password)).filter(|password| !password.is_empty()).or_else(|| self.password.clone());
         self.password = password.clone();
         self.stage = Stage::Connecting(format!("Connecting to {}...", profile.label()));
-        self.session = Some(remotefs::start(profile.clone(), password));
+        self.queue.reopen();
+        self.session = Some(remotefs::start(profile.clone(), password, self.queue.clone()));
+        let local = profile.extra.local_path.trim();
+        if !local.is_empty() {
+            self.reload_local(remote::expand_home(local).display().to_string());
+        }
         self.profile = Some(profile);
         self.question = None;
         self.message = None;
+        self.remote.all.clear();
         self.remote.entries.clear();
+    }
+
+    fn disconnect(&mut self) {
+        self.queue.shutdown();
+        self.session = None;
+        self.question = None;
     }
 
     pub fn label(&self) -> String {
@@ -269,6 +350,118 @@ impl Files {
 
     pub fn take_opens(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.opens)
+    }
+
+    pub fn drop_files(&mut self, paths: Vec<PathBuf>) -> bool {
+        if !matches!(self.stage, Stage::Ready) || self.session.is_none() {
+            return false;
+        }
+        for path in paths {
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let name = remote::file_name(&path);
+            self.queue.add(NewItem { upload: true, local: path, remote: remotefs::join(&self.remote.path, &name), dir: metadata.is_dir(), size: metadata.len(), modified: metadata.modified().ok() });
+        }
+        self.queue_open = true;
+        true
+    }
+
+    pub fn test(&mut self, command: &str) {
+        let (name, argument) = command.split_once('=').unwrap_or((command, ""));
+        match name {
+            "session" => {
+                if let Some(profile) = remote::load_sessions().into_iter().find(|profile| profile.name == argument) {
+                    self.form.profile = profile;
+                    self.connect();
+                }
+            },
+            "compare" => self.compare = true,
+            "keys" => self.form.open_keys(),
+            "sync" => self.synced = true,
+            "queue" => self.queue_open = true,
+            "pause" | "resume" => {
+                let id = self.queue.lock().items.iter().find(|item| item.name() == argument).map(|item| item.id);
+                if let Some(id) = id {
+                    if name == "pause" {
+                        self.queue.pause(id);
+                    } else {
+                        self.queue.resume(id);
+                    }
+                }
+            },
+            "pauseall" => self.queue.pause_all(true),
+            "resumeall" => self.queue.pause_all(false),
+            "filter" => {
+                self.remote.filter = argument.to_string();
+                self.remote.refilter();
+                self.local.filter = argument.to_string();
+                self.local.refilter();
+            },
+            "local" => self.reload_local(argument.to_string()),
+            "remote" => self.list_remote(argument.to_string()),
+            "enter" => {
+                if let Some(entry) = self.local.entries.iter().find(|entry| entry.name == argument).cloned() {
+                    self.handle(Side::Local, PaneEvent::Open(entry));
+                }
+            },
+            "upload" | "download" => {
+                let side = if name == "upload" { Side::Local } else { Side::Remote };
+                let pane = if side == Side::Local { &self.local } else { &self.remote };
+                let entries: Vec<Entry> = pane.entries.iter().filter(|entry| argument.split(',').any(|wanted| wanted == entry.name)).cloned().collect();
+                self.handle(side, PaneEvent::Transfer(entries));
+            },
+            "rule" => {
+                if let Some(rule) = Rule::ALL.into_iter().find(|rule| format!("{rule:?}").eq_ignore_ascii_case(argument)) {
+                    self.queue.lock().rule = rule;
+                }
+            },
+            "limit" => self.queue.lock().limit = argument.parse().unwrap_or(0),
+            "parallel" => {
+                self.queue.lock().max_parallel = argument.parse().unwrap_or(2);
+                self.queue.notify();
+            },
+            "find" => {
+                self.open_search();
+                if let Some(search) = self.search.as_mut() {
+                    search.pattern = argument.to_string();
+                }
+                self.start_search();
+            },
+            "chmod" => {
+                let items: Vec<Entry> = self.remote.entries.iter().filter(|entry| entry.name == argument).cloned().collect();
+                self.handle(Side::Remote, PaneEvent::Permissions(items));
+            },
+            "edit" => {
+                if let Some(entry) = self.remote.entries.iter().find(|entry| entry.name == argument).cloned() {
+                    self.handle(Side::Remote, PaneEvent::Edit(entry));
+                }
+            },
+            "chmodset" => {
+                if let Some((name, mode)) = argument.split_once(':') {
+                    if let Ok(mode) = u32::from_str_radix(mode, 8) {
+                        let paths = vec![self.remote.child(name)];
+                        self.job(Job::Chmod { paths, mode, recursive: false });
+                    }
+                }
+            },
+            "export" => {
+                let site = self.profile.as_ref().map(|profile| profile.address()).unwrap_or_default();
+                let _ = std::fs::write(argument, self.queue.export_xml(&site));
+            },
+            "import" => {
+                if let Ok(text) = std::fs::read_to_string(argument) {
+                    if let Err(error) = self.queue.import_xml(&text) {
+                        self.message = Some((error, true));
+                    }
+                }
+                self.queue_open = true;
+            },
+            "drop" => {
+                self.drop_files(vec![PathBuf::from(argument)]);
+            },
+            _ => {},
+        }
     }
 
     fn reload_local(&mut self, path: String) {
@@ -292,37 +485,43 @@ impl Files {
         self.job(Job::List(path));
     }
 
-    fn queue(&mut self, upload: bool, entries: Vec<Entry>) {
-        let Some(session) = self.session.as_ref() else {
+    fn queue_entries(&mut self, upload: bool, entries: Vec<Entry>) {
+        if self.session.is_none() {
             return;
-        };
+        }
         for entry in entries {
-            let id = self.next_transfer;
-            self.next_transfer += 1;
-            let cancel = Arc::new(AtomicBool::new(false));
-            let transfer = Transfer {
-                id,
+            self.queue.add(NewItem {
                 upload,
                 local: Path::new(&self.local.path).join(&entry.name),
                 remote: remotefs::join(&self.remote.path, &entry.name),
                 dir: entry.dir,
-                cancel: cancel.clone(),
-            };
-            if session.transfers.send(transfer).is_ok() {
-                self.transfers.push(TransferView {
-                    id,
-                    name: entry.name.clone(),
-                    upload,
-                    done: 0,
-                    total: if entry.dir { 0 } else { entry.size },
-                    state: TransferState::Running,
-                    cancel,
-                    started: Instant::now(),
-                    local_dir: self.local.path.clone(),
-                    remote_dir: self.remote.path.clone(),
-                });
-            }
+                size: if entry.dir { 0 } else { entry.size },
+                modified: entry.modified,
+            });
         }
+        self.queue_open = true;
+    }
+
+    fn open_search(&mut self) {
+        if self.search.is_none() {
+            self.search = Some(Search { pattern: String::new(), root: self.remote.path.clone(), results: Vec::new(), running: false, stop: Arc::new(AtomicBool::new(false)), status: String::new(), focused: false });
+        }
+    }
+
+    fn start_search(&mut self) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        if search.pattern.trim().is_empty() {
+            return;
+        }
+        search.stop.store(true, Ordering::SeqCst);
+        search.stop = Arc::new(AtomicBool::new(false));
+        search.results.clear();
+        search.running = true;
+        search.status = format!("Searching {}...", search.root);
+        let job = Job::Find { root: search.root.clone(), pattern: search.pattern.trim().to_string(), stop: search.stop.clone() };
+        self.job(job);
     }
 
     pub fn poll(&mut self) -> bool {
@@ -341,10 +540,20 @@ impl Files {
                 Note::Status(text) => self.stage = Stage::Connecting(text),
                 Note::Connected { home } => {
                     self.stage = Stage::Ready;
+                    let filter = std::mem::take(&mut self.remote.filter);
                     self.remote = Pane::new(Side::Remote, home.clone());
+                    self.remote.filter = filter;
                     self.list_remote(home);
                 },
-                Note::Listing { path, entries } => self.remote.set_entries(path, entries),
+                Note::Listing { path, entries } => {
+                    self.remote.set_entries(path, entries);
+                    if let Some(name) = self.remote.scroll_to.clone() {
+                        if self.remote.entries.iter().any(|entry| entry.name == name) {
+                            self.remote.selected.clear();
+                            self.remote.selected.insert(name);
+                        }
+                    }
+                },
                 Note::ListFailed { path, error } => {
                     self.remote.loading = false;
                     self.remote.edit = self.remote.path.clone();
@@ -363,41 +572,35 @@ impl Files {
                 Note::Closed(error) => {
                     self.stage = Stage::Closed(error);
                     self.question = None;
+                    self.queue.shutdown();
                     self.session = None;
-                    for transfer in &mut self.transfers {
-                        if transfer.state == TransferState::Running {
-                            transfer.state = TransferState::Failed("Disconnected".into());
-                        }
+                },
+                Note::Found(found) => {
+                    if let Some(search) = self.search.as_mut() {
+                        search.results.extend(found);
                     }
                 },
-                Note::Progress { id, done, total } => {
-                    if let Some(transfer) = self.transfers.iter_mut().find(|transfer| transfer.id == id) {
-                        transfer.done = done;
-                        if total > 0 {
-                            transfer.total = total;
-                        }
-                    }
-                },
-                Note::Finished { id, error } => {
-                    if let Some(transfer) = self.transfers.iter_mut().find(|transfer| transfer.id == id) {
-                        transfer.state = match error {
-                            None => {
-                                transfer.done = transfer.total.max(transfer.done);
-                                TransferState::Done
-                            },
-                            Some(error) => TransferState::Failed(error),
+                Note::FindDone { error, scanned } => {
+                    if let Some(search) = self.search.as_mut() {
+                        search.running = false;
+                        search.status = match error {
+                            Some(error) => format!("{error} {} matches in {scanned} folders.", search.results.len()),
+                            None => format!("{} matches in {scanned} folders.", search.results.len()),
                         };
-                        if transfer.upload && transfer.remote_dir == self.remote.path {
-                            refresh_remote = true;
-                        }
-                        if !transfer.upload && transfer.local_dir == self.local.path {
-                            refresh_local = true;
-                        }
+                    }
+                },
+                Note::Transferred { upload, local_dir, remote_dir } => {
+                    if upload && (remote_dir == self.remote.path || remotefs::parent(&remote_dir) == self.remote.path) {
+                        refresh_remote = true;
+                    }
+                    let here = PathBuf::from(&self.local.path);
+                    if !upload && (local_dir == here || local_dir.parent() == Some(here.as_path())) {
+                        refresh_local = true;
                     }
                 },
             }
         }
-        if refresh_remote && matches!(self.stage, Stage::Ready) {
+        if refresh_remote && matches!(self.stage, Stage::Ready) && !self.remote.loading {
             let path = self.remote.path.clone();
             self.list_remote(path);
         }
@@ -426,22 +629,47 @@ impl Files {
                 Side::Local => self.reload_local(path),
                 Side::Remote => self.list_remote(path),
             },
+            PaneEvent::Up => {
+                match side {
+                    Side::Local => self.reload_local(self.local.parent()),
+                    Side::Remote => self.list_remote(self.remote.parent()),
+                }
+                if self.synced && matches!(self.stage, Stage::Ready) {
+                    match side {
+                        Side::Local => self.list_remote(self.remote.parent()),
+                        Side::Remote => self.reload_local(self.local.parent()),
+                    }
+                }
+            },
             PaneEvent::Refresh => match side {
                 Side::Local => self.reload_local(self.local.path.clone()),
                 Side::Remote => self.list_remote(self.remote.path.clone()),
             },
-            PaneEvent::Open(entry) => match side {
-                Side::Local if entry.dir => self.reload_local(self.local.child(&entry.name)),
-                Side::Local => downloads::open(&Path::new(&self.local.path).join(&entry.name)),
-                Side::Remote if entry.dir => self.list_remote(self.remote.child(&entry.name)),
-                Side::Remote => self.queue(false, vec![entry]),
+            PaneEvent::Open(entry) => {
+                match side {
+                    Side::Local if entry.dir => self.reload_local(self.local.child(&entry.name)),
+                    Side::Local => downloads::open(&Path::new(&self.local.path).join(&entry.name)),
+                    Side::Remote if entry.dir => self.list_remote(self.remote.child(&entry.name)),
+                    Side::Remote => self.queue_entries(false, vec![entry.clone()]),
+                }
+                if entry.dir && self.synced && matches!(self.stage, Stage::Ready) {
+                    let other = if side == Side::Local { &self.remote } else { &self.local };
+                    if other.all.iter().any(|found| found.dir && found.name == entry.name) {
+                        match side {
+                            Side::Local => self.list_remote(self.remote.child(&entry.name)),
+                            Side::Remote => self.reload_local(self.local.child(&entry.name)),
+                        }
+                    } else {
+                        self.message = Some((format!("Synchronized browsing: \u{201c}{}\u{201d} does not exist on the other side.", entry.name), true));
+                    }
+                }
             },
-            PaneEvent::Transfer(entries) => self.queue(side == Side::Local, entries),
+            PaneEvent::Transfer(entries) => self.queue_entries(side == Side::Local, entries),
             PaneEvent::Dropped(drag) => {
                 if drag.side != side {
                     let pane = if drag.side == Side::Local { &self.local } else { &self.remote };
                     let entries: Vec<Entry> = pane.entries.iter().filter(|entry| drag.names.contains(&entry.name)).cloned().collect();
-                    self.queue(drag.side == Side::Local, entries);
+                    self.queue_entries(drag.side == Side::Local, entries);
                 }
             },
             PaneEvent::Edit(entry) => match side {
@@ -464,7 +692,14 @@ impl Files {
                     self.dialog = Some(Dialog::Delete { side, items });
                 }
             },
+            PaneEvent::Permissions(items) => {
+                if let Some(first) = items.first() {
+                    let mode = first.mode.unwrap_or(if first.dir { 0o755 } else { 0o644 });
+                    self.dialog = Some(Dialog::Permissions { side, items, mode, octal: format!("{mode:03o}"), recursive: false });
+                }
+            },
             PaneEvent::Mkdir => self.dialog = Some(Dialog::Mkdir { side, name: String::new(), focused: false }),
+            PaneEvent::Find => self.open_search(),
         }
     }
 
@@ -524,6 +759,26 @@ impl Files {
                     self.job(Job::Delete(list));
                 },
             },
+            Dialog::Permissions { side, items, mode, recursive, .. } => match side {
+                Side::Local => {
+                    #[cfg(unix)]
+                    for item in items {
+                        use std::os::unix::fs::PermissionsExt;
+                        let path = Path::new(&self.local.path).join(&item.name);
+                        if let Err(error) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)) {
+                            self.message = Some((format!("Could not change {}: {error}", item.name), true));
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    let _ = (items, mode);
+                    let _ = recursive;
+                    self.reload_local(self.local.path.clone());
+                },
+                Side::Remote => {
+                    let paths = items.iter().map(|item| self.remote.child(&item.name)).collect();
+                    self.job(Job::Chmod { paths, mode, recursive });
+                },
+            },
         }
     }
 
@@ -558,28 +813,52 @@ impl Files {
                     let color = if *error { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() };
                     ui.label(RichText::new(message.as_str()).color(color));
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match self.stage {
-                    Stage::Closed(_) => {
-                        if ui.button("Change Connection...").clicked() {
-                            action = 3;
-                        }
-                        if ui.button("Reconnect").clicked() {
-                            action = 2;
-                        }
-                    },
-                    _ => {
-                        if ui.button("Disconnect").clicked() {
-                            action = 1;
-                        }
-                    },
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    match self.stage {
+                        Stage::Closed(_) => {
+                            if ui.button("Change Connection...").clicked() {
+                                action = 3;
+                            }
+                            if ui.button("Reconnect").clicked() {
+                                action = 2;
+                            }
+                        },
+                        _ => {
+                            if ui.button("Disconnect").clicked() {
+                                action = 1;
+                            }
+                        },
+                    }
+                    ui.separator();
+                    let count = self.queue.lock().items.len();
+                    let label = if count > 0 { format!("Queue ({count})") } else { "Queue".into() };
+                    ui.toggle_value(&mut self.queue_open, label);
+                    ui.toggle_value(&mut self.synced, "Synchronized Browsing").on_hover_text("Entering a folder on one side enters the folder with the same name on the other side");
+                    ui.toggle_value(&mut self.compare, "Compare").on_hover_text("Colour files by how they differ between the two sides");
                 });
             });
+            if self.compare {
+                ui.horizontal(|ui| {
+                    for (state, label) in [(Compare::OnlyHere, "only on this side"), (Compare::Newer, "newer"), (Compare::Older, "older"), (Compare::Larger, "same time, larger"), (Compare::Same, "same")] {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), Sense::hover());
+                        match compare_color(state) {
+                            Some(color) => {
+                                ui.painter().rect_filled(rect, 2.0, color);
+                            },
+                            None => {
+                                ui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0, ui.visuals().weak_text_color()), egui::StrokeKind::Inside);
+                            },
+                        }
+                        ui.label(RichText::new(label).small());
+                        ui.add_space(8.0);
+                    }
+                });
+            }
             ui.add_space(2.0);
         });
         match action {
             1 => {
-                self.session = None;
-                self.question = None;
+                self.disconnect();
                 self.stage = Stage::Closed(None);
             },
             2 => {
@@ -608,17 +887,23 @@ impl Files {
             }
             return;
         }
-        if !self.transfers.is_empty() {
-            self.transfers_panel(ui);
+        let bottom = if self.queue_open { self.queue_panel(ui) } else { f32::INFINITY };
+        if self.search.is_some() {
+            self.search_panel(ui);
         }
         let ready = matches!(self.stage, Stage::Ready);
+        let tolerance = match self.profile.as_ref().map(|profile| profile.protocol) {
+            Some(remote::Protocol::Ftp | remote::Protocol::Ftps) => 60,
+            _ => 2,
+        };
+        let (local_marks, remote_marks) = if self.compare && ready { (Some(compare_map(&self.local, &self.remote, tolerance)), Some(compare_map(&self.remote, &self.local, tolerance))) } else { (None, None) };
         let mut events = Vec::new();
         ui.columns(2, |columns| {
-            for event in pane_ui(&mut columns[0], &mut self.local, ready, self.id) {
+            for event in pane_ui(&mut columns[0], &mut self.local, ready, self.id, local_marks.as_ref(), bottom) {
                 events.push((Side::Local, event));
             }
             if ready {
-                for event in pane_ui(&mut columns[1], &mut self.remote, true, self.id) {
+                for event in pane_ui(&mut columns[1], &mut self.remote, true, self.id, remote_marks.as_ref(), bottom) {
                     events.push((Side::Remote, event));
                 }
             } else {
@@ -632,61 +917,331 @@ impl Files {
             self.handle(side, event);
         }
         self.dialogs(ui.ctx());
+        self.conflict_dialog(ui.ctx());
     }
 
-    fn transfers_panel(&mut self, ui: &mut egui::Ui) {
-        let mut clear = false;
-        let mut remove = None;
-        Panel::bottom(egui::Id::unique(("mimir-files-transfers", self.id))).resizable(true).default_size(150.0).show(ui, |ui| {
+    fn search_panel(&mut self, ui: &mut egui::Ui) {
+        let mut close = false;
+        let mut start = false;
+        let mut go: Option<String> = None;
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        Panel::right(egui::Id::unique(("mimir-files-search", self.id))).resizable(true).default_size(340.0).show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let running = self.transfers.iter().filter(|transfer| transfer.state == TransferState::Running).count();
-                ui.label(RichText::new(if running > 0 { format!("Transfers ({running} running)") } else { "Transfers".into() }).strong());
+                ui.label(RichText::new("Find on the server").strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Clear Finished").clicked() {
-                        clear = true;
+                    if ui.button("Close").clicked() {
+                        close = true;
                     }
                 });
             });
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                let field = ui.add(egui::TextEdit::singleline(&mut search.pattern).hint_text("*.log or part of a name").desired_width(180.0));
+                if !search.focused {
+                    field.request_focus();
+                    search.focused = true;
+                }
+                if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    start = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("In");
+                ui.add(egui::TextEdit::singleline(&mut search.root).desired_width(180.0).font(egui::TextStyle::Monospace));
+            });
+            ui.horizontal(|ui| {
+                if search.running {
+                    ui.spinner();
+                    if ui.button("Stop").clicked() {
+                        search.stop.store(true, Ordering::SeqCst);
+                    }
+                } else if ui.button("Search").clicked() {
+                    start = true;
+                }
+                ui.label(RichText::new(search.status.as_str()).weak());
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 20.0, search.results.len(), |ui, range| {
+                for index in range {
+                    let found = &search.results[index];
+                    let text = if found.entry.dir { format!("{}/", found.path) } else { format!("{}  ({})", found.path, downloads::size(found.entry.size)) };
+                    let response = ui.add(egui::Label::new(RichText::new(text).monospace().small()).truncate().sense(Sense::click()));
+                    if response.double_clicked() || response.clicked() {
+                        go = Some(found.path.clone());
+                    }
+                    response.on_hover_text("Click to show it in the server pane");
+                }
+            });
+        });
+        if close {
+            search.stop.store(true, Ordering::SeqCst);
+            self.search = None;
+        }
+        if start {
+            self.start_search();
+        }
+        if let Some(path) = go {
+            let name = remote::file_name(Path::new(&path));
+            self.remote.scroll_to = Some(name);
+            self.list_remote(remotefs::parent(&path));
+        }
+    }
+
+    fn queue_panel(&mut self, ui: &mut egui::Ui) -> f32 {
+        let mut import = false;
+        let mut export = false;
+        let mut save = false;
+        let top = Panel::bottom(egui::Id::unique(("mimir-files-queue", self.id))).resizable(true).default_size(190.0).show(ui, |ui| {
+            ui.add_space(4.0);
+            let mut inner = self.queue.lock();
+            let running = inner.items.iter().filter(|item| item.state == State::Running).count();
+            let waiting = inner.items.iter().filter(|item| item.state == State::Queued).count();
+            let speed: f64 = inner.items.iter().filter(|item| item.state == State::Running).map(|item| item.speed).sum();
+            ui.horizontal(|ui| {
+                let mut title = "Transfer queue".to_string();
+                if running > 0 || waiting > 0 {
+                    title = format!("Transfer queue ({running} running, {waiting} waiting, {}/s)", downloads::size(speed as u64));
+                }
+                ui.label(RichText::new(title).strong());
+                ui.separator();
+                let paused = inner.paused;
+                if ui.button(if paused { "Resume Queue" } else { "Pause Queue" }).clicked() {
+                    inner.paused = !paused;
+                    save = true;
+                }
+                ui.label("At once");
+                if ui.add(egui::DragValue::new(&mut inner.max_parallel).range(1..=crate::transferq::MAX_WORKERS)).changed() {
+                    save = true;
+                }
+                ui.label("Speed limit");
+                let mut kilobytes = inner.limit / 1024;
+                if ui.add(egui::DragValue::new(&mut kilobytes).range(0..=10_000_000).suffix(" KB/s")).on_hover_text("For all transfers together; 0 means no limit").changed() {
+                    inner.limit = kilobytes * 1024;
+                    save = true;
+                }
+                ui.label("If the file exists");
+                let rule = inner.rule;
+                egui::ComboBox::from_id_salt(("mimir-queue-rule", self.id)).selected_text(rule.label()).width(220.0).show_ui(ui, |ui| {
+                    for choice in Rule::ALL {
+                        if ui.selectable_label(rule == choice, choice.label()).clicked() {
+                            inner.rule = choice;
+                            save = true;
+                        }
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Clear Finished").clicked() {
+                        inner.items.retain(|item| !item.state.finished());
+                    }
+                    if ui.button("Import...").clicked() {
+                        import = true;
+                    }
+                    if ui.button("Export...").clicked() {
+                        export = true;
+                    }
+                });
+            });
+            let items = inner.items.clone();
+            drop(inner);
+            let mut commands: Vec<(u64, &'static str, u64)> = Vec::new();
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Grid::new(egui::Id::unique(("mimir-transfer-grid", self.id))).num_columns(5).spacing([14.0, 6.0]).show(ui, |ui| {
-                    for transfer in self.transfers.iter().rev() {
-                        ui.label(if transfer.upload { "Upload" } else { "Download" });
-                        ui.add(egui::Label::new(transfer.name.as_str()).truncate());
-                        let fraction = if transfer.total > 0 { (transfer.done as f32 / transfer.total as f32).min(1.0) } else if transfer.state == TransferState::Done { 1.0 } else { 0.0 };
-                        ui.add(egui::ProgressBar::new(fraction).desired_width(180.0));
-                        let status = match &transfer.state {
-                            TransferState::Running => {
-                                let seconds = transfer.started.elapsed().as_secs_f64().max(0.1);
-                                let speed = (transfer.done as f64 / seconds) as u64;
-                                if transfer.total > 0 {
-                                    format!("{} of {}, {}/s", downloads::size(transfer.done), downloads::size(transfer.total), downloads::size(speed))
+                egui::Grid::new(egui::Id::unique(("mimir-queue-grid", self.id))).num_columns(5).spacing([12.0, 5.0]).striped(true).show(ui, |ui| {
+                    for item in &items {
+                        let direction = match (item.upload, item.dir) {
+                            (true, true) => "Upload folder",
+                            (true, false) => "Upload",
+                            (false, true) => "Download folder",
+                            (false, false) => "Download",
+                        };
+                        ui.label(direction);
+                        let path = if item.upload { item.remote.clone() } else { item.local.display().to_string() };
+                        let name = ui
+                            .allocate_ui_with_layout(Vec2::new(220.0, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.set_width(220.0);
+                                ui.add(egui::Label::new(item.name()).truncate())
+                            })
+                            .inner
+                            .on_hover_text(format!("{}\n{}", item.local.display(), item.remote));
+                        name.context_menu(|ui| {
+                            if ui.button("Move to Top").clicked() {
+                                commands.push((item.id, "top", 0));
+                                ui.close();
+                            }
+                            if ui.button("Move to Bottom").clicked() {
+                                commands.push((item.id, "bottom", 0));
+                                ui.close();
+                            }
+                            ui.separator();
+                            ui.label(RichText::new("Speed limit for this transfer").weak());
+                            for (limit, label) in LIMITS {
+                                if ui.selectable_label(item.limit == limit, label).clicked() {
+                                    commands.push((item.id, "limit", limit));
+                                    ui.close();
+                                }
+                            }
+                        });
+                        let _ = path;
+                        let fraction = if item.size > 0 { (item.done as f32 / item.size as f32).min(1.0) } else if item.state == State::Done { 1.0 } else { 0.0 };
+                        ui.add(egui::ProgressBar::new(fraction).desired_width(160.0));
+                        let mut status = match &item.state {
+                            State::Queued => if item.partial && item.done > 0 { format!("Waiting to resume at {}", downloads::size(item.done)) } else { "Waiting".to_string() },
+                            State::Running => {
+                                if item.dir {
+                                    "Reading the folder...".to_string()
+                                } else if item.size > 0 {
+                                    format!("{} of {}, {}/s", downloads::size(item.done), downloads::size(item.size), downloads::size(item.speed as u64))
                                 } else {
-                                    format!("{}, {}/s", downloads::size(transfer.done), downloads::size(speed))
+                                    format!("{}, {}/s", downloads::size(item.done), downloads::size(item.speed as u64))
                                 }
                             },
-                            TransferState::Done => format!("Done, {}", downloads::size(transfer.done.max(transfer.total))),
-                            TransferState::Failed(error) => error.clone(),
+                            State::Paused => format!("Paused at {}", downloads::size(item.done)),
+                            State::Asking => "The target exists".to_string(),
+                            State::Done => if item.dir { "Folder read".to_string() } else { format!("Done, {}", downloads::size(item.size.max(item.done))) },
+                            State::Skipped(reason) => format!("Skipped: {reason}"),
+                            State::Failed(error) => error.clone(),
                         };
-                        let color = if matches!(transfer.state, TransferState::Failed(_)) { ui.visuals().error_fg_color } else { ui.visuals().text_color() };
-                        ui.label(RichText::new(status).color(color));
-                        if transfer.state == TransferState::Running {
-                            if ui.small_button("Cancel").clicked() {
-                                transfer.cancel.store(true, Ordering::SeqCst);
-                            }
-                        } else if ui.small_button("Remove").clicked() {
-                            remove = Some(transfer.id);
+                        if item.limit > 0 {
+                            status.push_str(&format!(" (limit {}/s)", downloads::size(item.limit)));
                         }
+                        let color = if matches!(item.state, State::Failed(_)) { ui.visuals().error_fg_color } else { ui.visuals().text_color() };
+                        ui.label(RichText::new(status).color(color));
+                        ui.horizontal(|ui| {
+                            match item.state {
+                                State::Running | State::Queued => {
+                                    if ui.small_button("Pause").clicked() {
+                                        commands.push((item.id, "pause", 0));
+                                    }
+                                },
+                                State::Paused | State::Failed(_) => {
+                                    if ui.small_button(if matches!(item.state, State::Failed(_)) { "Retry" } else { "Resume" }).clicked() {
+                                        commands.push((item.id, "resume", 0));
+                                    }
+                                },
+                                _ => {},
+                            }
+                            if item.state.finished() {
+                                if ui.small_button("Remove").clicked() {
+                                    commands.push((item.id, "remove", 0));
+                                }
+                            } else if ui.small_button("Cancel").clicked() {
+                                commands.push((item.id, "cancel", 0));
+                            }
+                            if !item.state.finished() {
+                                if ui.small_button("Up").clicked() {
+                                    commands.push((item.id, "up", 0));
+                                }
+                                if ui.small_button("Down").clicked() {
+                                    commands.push((item.id, "down", 0));
+                                }
+                            }
+                        });
                         ui.end_row();
                     }
                 });
             });
-        });
-        if clear {
-            self.transfers.retain(|transfer| transfer.state == TransferState::Running);
+            for (id, command, value) in commands {
+                match command {
+                    "pause" => self.queue.pause(id),
+                    "resume" => self.queue.resume(id),
+                    "cancel" => self.queue.cancel(id),
+                    "remove" => self.queue.remove(id),
+                    "up" => self.queue.move_item(id, -1),
+                    "down" => self.queue.move_item(id, 1),
+                    "top" => self.queue.move_item(id, isize::MIN),
+                    "bottom" => self.queue.move_item(id, isize::MAX),
+                    "limit" => self.queue.set_limit(id, value),
+                    _ => {},
+                }
+            }
+        })
+        .response
+        .rect
+        .min
+        .y;
+        if save {
+            self.queue.notify();
+            self.queue.save_settings();
         }
-        if let Some(id) = remove {
-            self.transfers.retain(|transfer| transfer.id != id);
+        if export {
+            if let Some(path) = rfd::FileDialog::new().set_title("Export the Transfer Queue").add_filter("XML", &["xml"]).set_file_name("mimir-queue.xml").save_file() {
+                let site = self.profile.as_ref().map(|profile| profile.address()).unwrap_or_default();
+                self.message = Some(match std::fs::write(&path, self.queue.export_xml(&site)) {
+                    Ok(()) => (format!("Saved the queue to {}.", path.display()), false),
+                    Err(error) => (format!("Could not save the queue: {error}"), true),
+                });
+            }
+        }
+        if import {
+            if let Some(path) = rfd::FileDialog::new().set_title("Import a Transfer Queue").add_filter("XML", &["xml"]).pick_file() {
+                self.message = Some(match std::fs::read_to_string(&path).map_err(|error| error.to_string()).and_then(|text| self.queue.import_xml(&text)) {
+                    Ok(count) => (format!("Added {count} transfers from {}.", path.display()), false),
+                    Err(error) => (format!("Could not import the queue: {error}"), true),
+                });
+            }
+        }
+        top
+    }
+
+    fn conflict_dialog(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let asking = {
+            let inner = self.queue.lock();
+            inner.items.iter().find(|item| item.state == State::Asking).cloned()
+        };
+        let Some(item) = asking else {
+            return;
+        };
+        let Some(conflict) = item.conflict.clone() else {
+            return;
+        };
+        let mut answer = None;
+        egui::Window::new("The target already exists")
+            .id(egui::Id::unique(("mimir-files-conflict", self.id)))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                let (source, target) = if item.upload { ("on this computer", "on the server") } else { ("on the server", "on this computer") };
+                ui.label(format!("\u{201c}{}\u{201d} already exists {target}.", item.name()));
+                ui.add_space(6.0);
+                let time = |value: Option<SystemTime>| value.map(remotefs::format_time).unwrap_or_else(|| "unknown time".into());
+                egui::Grid::new(egui::Id::unique(("mimir-conflict-grid", self.id))).num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
+                    ui.label(RichText::new(format!("New file ({source})")).weak());
+                    ui.label(downloads::size(conflict.source_size));
+                    ui.label(time(conflict.source_time));
+                    ui.end_row();
+                    ui.label(RichText::new(format!("Existing file ({target})")).weak());
+                    ui.label(downloads::size(conflict.target_size));
+                    ui.label(time(conflict.target_time));
+                    ui.end_row();
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    for rule in [Rule::Overwrite, Rule::Newer, Rule::SizeDiffers, Rule::Resume, Rule::Rename, Rule::Skip] {
+                        let label = match rule {
+                            Rule::Overwrite => "Overwrite",
+                            Rule::Newer => "Overwrite If Newer",
+                            Rule::SizeDiffers => "Overwrite If Size Differs",
+                            Rule::Resume => "Resume",
+                            Rule::Rename => "Keep Both",
+                            _ => "Skip",
+                        };
+                        let button = ui.add_enabled(rule != Rule::Resume || conflict.target_size < conflict.source_size, egui::Button::new(label));
+                        if button.clicked() {
+                            answer = Some(rule);
+                        }
+                    }
+                });
+                ui.checkbox(&mut self.apply_all, "Do this for all files from now on");
+            });
+        if let Some(rule) = answer {
+            self.queue.answer(item.id, rule, self.apply_all);
+            self.apply_all = false;
         }
     }
 
@@ -699,6 +1254,7 @@ impl Files {
             Dialog::Rename { .. } => "Rename",
             Dialog::Mkdir { .. } => "New Folder",
             Dialog::Delete { .. } => "Delete",
+            Dialog::Permissions { .. } => "Permissions",
         };
         egui::Window::new(title)
             .id(egui::Id::unique(("mimir-files-dialog", self.id)))
@@ -741,6 +1297,60 @@ impl Files {
                         }
                     });
                 },
+                Dialog::Permissions { side, items, mode, octal, recursive } => {
+                    let what = if items.len() == 1 { format!("\u{201c}{}\u{201d}", items[0].name) } else { format!("{} items", items.len()) };
+                    ui.label(format!("Permissions of {what}"));
+                    ui.add_space(6.0);
+                    let before = *mode;
+                    egui::Grid::new(egui::Id::unique(("mimir-chmod-grid", self.id))).num_columns(4).spacing([14.0, 4.0]).show(ui, |ui| {
+                        ui.label("");
+                        ui.label("Read");
+                        ui.label("Write");
+                        ui.label("Execute");
+                        ui.end_row();
+                        for (label, shift) in [("Owner", 6u32), ("Group", 3), ("Others", 0)] {
+                            ui.label(label);
+                            for bit in [4u32, 2, 1] {
+                                let mask = bit << shift;
+                                let mut on = *mode & mask != 0;
+                                if ui.checkbox(&mut on, "").changed() {
+                                    if on {
+                                        *mode |= mask;
+                                    } else {
+                                        *mode &= !mask;
+                                    }
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    if *mode != before {
+                        *octal = format!("{:03o}", *mode & 0o7777);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Numeric");
+                        if ui.add(egui::TextEdit::singleline(octal).desired_width(60.0).font(egui::TextStyle::Monospace)).changed() {
+                            if let Ok(value) = u32::from_str_radix(octal.trim(), 8) {
+                                if value <= 0o7777 {
+                                    *mode = value;
+                                }
+                            }
+                        }
+                        ui.monospace(remotefs::mode_text(*mode));
+                    });
+                    if *side == Side::Remote && items.iter().any(|item| item.dir) {
+                        ui.checkbox(recursive, "Also change everything inside the folders");
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Apply").clicked() {
+                            result = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                            result = Some(false);
+                        }
+                    });
+                },
             });
         if let Some(confirmed) = result {
             if let Some(dialog) = self.dialog.take() {
@@ -754,8 +1364,9 @@ impl Files {
 
 impl Drop for Files {
     fn drop(&mut self) {
-        for transfer in &self.transfers {
-            transfer.cancel.store(true, Ordering::SeqCst);
+        self.queue.shutdown();
+        if let Some(search) = &self.search {
+            search.stop.store(true, Ordering::SeqCst);
         }
         let _ = std::fs::remove_dir_all(&self.temp);
     }
@@ -774,7 +1385,7 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, dir: bool, color: Color
     }
 }
 
-fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64) -> Vec<PaneEvent> {
+fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64, marks: Option<&HashMap<String, Compare>>, bottom: f32) -> Vec<PaneEvent> {
     let mut events = Vec::new();
     let side_id = (tab, pane.side == Side::Local);
     ui.vertical(|ui| {
@@ -789,6 +1400,9 @@ fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64) -> Vec
                 if ui.add_enabled(enabled && !chosen.is_empty(), egui::Button::new(label)).clicked() {
                     events.push(PaneEvent::Transfer(chosen));
                 }
+                if pane.side == Side::Remote && ui.button("Find...").clicked() {
+                    events.push(PaneEvent::Find);
+                }
                 if ui.button("New Folder").clicked() {
                     events.push(PaneEvent::Mkdir);
                 }
@@ -796,18 +1410,30 @@ fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64) -> Vec
                     events.push(PaneEvent::Refresh);
                 }
                 if ui.button("Up").clicked() {
-                    events.push(PaneEvent::Navigate(pane.parent()));
+                    events.push(PaneEvent::Up);
                 }
             });
         });
-        let field = ui.add(egui::TextEdit::singleline(&mut pane.edit).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
-        if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-            let target = pane.edit.trim().to_string();
-            let target = if pane.side == Side::Local { remote::expand_home(&target).display().to_string() } else { target };
-            events.push(PaneEvent::Navigate(target));
-        }
+        ui.horizontal(|ui| {
+            let filter_width = 130.0;
+            let field = ui.add(egui::TextEdit::singleline(&mut pane.edit).desired_width(ui.available_width() - filter_width - 8.0).font(egui::TextStyle::Monospace));
+            if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                let target = pane.edit.trim().to_string();
+                let target = if pane.side == Side::Local { remote::expand_home(&target).display().to_string() } else { target };
+                events.push(PaneEvent::Navigate(target));
+            }
+            if ui.add(egui::TextEdit::singleline(&mut pane.filter).hint_text("Filter: *.txt;!*.tmp").desired_width(filter_width)).changed() {
+                pane.refilter();
+            }
+        });
         if let Some(error) = &pane.error {
             ui.label(RichText::new(error.as_str()).color(ui.visuals().error_fg_color));
+        }
+        if !pane.filter.trim().is_empty() {
+            let hidden = pane.all.len() - pane.entries.len();
+            if hidden > 0 {
+                ui.label(RichText::new(format!("{hidden} files hidden by the filter")).small().weak());
+            }
         }
         ui.add_space(2.0);
         let width = ui.available_width();
@@ -853,7 +1479,8 @@ fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64) -> Vec
         }
         ui.separator();
         let row_height = 22.0;
-        let available = ui.available_rect_before_wrap();
+        let mut available = ui.available_rect_before_wrap();
+        available.max.y = available.max.y.min(bottom - 4.0).max(available.min.y);
         let background = ui.interact(available, egui::Id::unique(("mimir-pane", side_id)), Sense::click());
         if let Some(drag) = background.dnd_release_payload::<DragFiles>() {
             events.push(PaneEvent::Dropped((*drag).clone()));
@@ -881,21 +1508,30 @@ fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64) -> Vec
         let text_color = visuals.text_color();
         let font = FontId::proportional(13.5);
         let small = FontId::proportional(12.5);
-        egui::ScrollArea::vertical().id_salt(("mimir-pane-scroll", side_id)).auto_shrink([false, false]).show_rows(ui, row_height, count, |ui, range| {
+        let scroll_target = pane.scroll_to.take().and_then(|name| pane.entries.iter().position(|entry| entry.name == name));
+        let mut area = egui::ScrollArea::vertical().id_salt(("mimir-pane-scroll", side_id)).auto_shrink([false, false]).max_height(available.height());
+        if let Some(index) = scroll_target {
+            area = area.vertical_scroll_offset((index as f32 * (row_height + ui.spacing().item_spacing.y) - 60.0).max(0.0));
+        }
+        area.show_rows(ui, row_height, count, |ui, range| {
             for index in range {
                 let Some(entry) = pane.entries.get(index).cloned() else {
                     continue;
                 };
                 let (rect, response) = ui.allocate_exact_size(Vec2::new(width, row_height), Sense::click_and_drag());
                 let selected = pane.selected.contains(&entry.name);
-                let painter = ui.painter();
+                let painter = ui.painter().with_clip_rect(available);
                 if selected {
                     painter.rect_filled(rect, 3.0, visuals.selection.bg_fill);
                 } else if response.hovered() {
                     painter.rect_filled(rect, 3.0, visuals.widgets.hovered.weak_bg_fill);
                 }
-                let color = if selected { visuals.selection.stroke.color } else { text_color };
-                paint_icon(painter, egui::Rect::from_min_size(rect.min + Vec2::new(4.0, 0.0), Vec2::new(18.0, row_height)), entry.dir, folder_color, weak);
+                let mark = marks.and_then(|marks| marks.get(&entry.name)).copied().and_then(compare_color);
+                if let Some(color) = mark {
+                    painter.rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(3.0, row_height)), 1.0, color);
+                }
+                let color = if selected { visuals.selection.stroke.color } else { mark.unwrap_or(text_color) };
+                paint_icon(&painter, egui::Rect::from_min_size(rect.min + Vec2::new(4.0, 0.0), Vec2::new(18.0, row_height)), entry.dir, folder_color, weak);
                 let name_rect = egui::Rect::from_min_size(rect.min + Vec2::new(26.0, 0.0), Vec2::new(name_width - 30.0, row_height));
                 let name = if entry.link { format!("{}@", entry.name) } else { entry.name.clone() };
                 painter.with_clip_rect(name_rect).text(name_rect.left_center(), Align2::LEFT_CENTER, name, font.clone(), color);
@@ -942,6 +1578,7 @@ fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64) -> Vec
                 if let Some(drag) = response.dnd_release_payload::<DragFiles>() {
                     events.push(PaneEvent::Dropped((*drag).clone()));
                 }
+                let response = if let Some(mode) = entry.mode { response.on_hover_text(format!("{}  {:03o}", remotefs::mode_text(mode), mode)) } else { response };
                 response.context_menu(|ui| {
                     let chosen = pane.chosen();
                     let chosen = if chosen.is_empty() { vec![entry.clone()] } else { chosen };
@@ -968,6 +1605,10 @@ fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64) -> Vec
                     ui.separator();
                     if ui.button("Rename...").clicked() {
                         events.push(PaneEvent::Rename(entry.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Permissions...").clicked() {
+                        events.push(PaneEvent::Permissions(chosen.clone()));
                         ui.close();
                     }
                     if ui.button("Delete...").clicked() {

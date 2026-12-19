@@ -164,6 +164,7 @@ pub struct Profile {
     pub enter: Enter,
     pub echo: bool,
     pub hex: bool,
+    pub extra: crate::sitecfg::Extra,
 }
 
 impl Profile {
@@ -186,7 +187,12 @@ impl Profile {
             enter: Enter::Cr,
             echo: false,
             hex: false,
+            extra: crate::sitecfg::Extra::default(),
         }
+    }
+
+    pub fn protocol_key(&self) -> &'static str {
+        self.protocol.key()
     }
 
     pub fn label(&self) -> String {
@@ -333,7 +339,9 @@ pub fn load_sessions() -> Vec<Profile> {
                 },
                 "echo" => profile.echo = value == "1",
                 "hex" => profile.hex = value == "1",
-                _ => {},
+                other => {
+                    profile.extra.read(other, &value);
+                },
             }
         }
         if valid && !profile.name.trim().is_empty() {
@@ -359,7 +367,7 @@ pub fn save_sessions(sessions: &[Profile]) -> Result<(), String> {
             Flow::Hardware => "hardware",
         };
         out.push_str(&format!(
-            "name={}\nprotocol={}\nhost={}\nport={}\nuser={}\nkey={}\npath={}\nactive={}\ndevice={}\nbaud={}\ndata_bits={}\nparity={parity}\nstop_bits={}\nflow={flow}\nenter={}\necho={}\nhex={}\n\n",
+            "name={}\nprotocol={}\nhost={}\nport={}\nuser={}\nkey={}\npath={}\nactive={}\ndevice={}\nbaud={}\ndata_bits={}\nparity={parity}\nstop_bits={}\nflow={flow}\nenter={}\necho={}\nhex={}\n{}\n",
             clean(&profile.name),
             profile.protocol.key(),
             clean(&profile.host),
@@ -375,6 +383,7 @@ pub fn save_sessions(sessions: &[Profile]) -> Result<(), String> {
             profile.enter.key(),
             u8::from(profile.echo),
             u8::from(profile.hex),
+            profile.extra.write(),
         ));
     }
     crate::settings::write_atomic(&path, &out)
@@ -400,6 +409,11 @@ pub struct HostConfig {
     pub user: Option<String>,
     pub port: Option<u16>,
     pub identity_files: Vec<PathBuf>,
+    pub proxy_jump: Option<String>,
+    pub alive_interval: Option<u32>,
+    pub forward_agent: Option<bool>,
+    pub forward_x11: Option<bool>,
+    pub certificate_files: Vec<PathBuf>,
 }
 
 fn pattern_matches(pattern: &str, text: &str) -> bool {
@@ -453,6 +467,11 @@ pub fn ssh_config(alias: &str) -> HostConfig {
             "user" if config.user.is_none() => config.user = Some(value),
             "port" if config.port.is_none() => config.port = value.parse().ok(),
             "identityfile" => config.identity_files.push(expand_home(&value)),
+            "certificatefile" => config.certificate_files.push(expand_home(&value)),
+            "proxyjump" if config.proxy_jump.is_none() => config.proxy_jump = Some(value),
+            "serveraliveinterval" if config.alive_interval.is_none() => config.alive_interval = value.parse().ok(),
+            "forwardagent" if config.forward_agent.is_none() => config.forward_agent = Some(value.eq_ignore_ascii_case("yes")),
+            "forwardx11" if config.forward_x11.is_none() => config.forward_x11 = Some(value.eq_ignore_ascii_case("yes")),
             _ => {},
         }
     }
@@ -594,6 +613,9 @@ pub struct Form {
     message: Option<String>,
     files: bool,
     custom_baud: bool,
+    options: crate::sitecfg::OptionsState,
+    keys: Option<crate::sshkeys::Manager>,
+    collapsed: std::collections::HashSet<String>,
 }
 
 pub enum FormAction {
@@ -616,9 +638,16 @@ impl Form {
             message: None,
             files,
             custom_baud,
+            options: crate::sitecfg::OptionsState::new(),
+            keys: None,
+            collapsed: std::collections::HashSet::new(),
         };
         form.refresh_ports();
         form
+    }
+
+    pub fn open_keys(&mut self) {
+        self.keys = Some(crate::sshkeys::Manager::new());
     }
 
     fn refresh_ports(&mut self) {
@@ -640,11 +669,18 @@ impl Form {
             Some(index) => all[index] = self.profile.clone(),
             None => all.push(self.profile.clone()),
         }
-        all.sort_by_key(|session| session.name.to_lowercase());
+        all.sort_by_key(|session| (session.extra.folder.to_lowercase(), session.name.to_lowercase()));
         self.message = Some(match save_sessions(&all) {
             Ok(()) => format!("Saved \u{201c}{}\u{201d}.", self.profile.name),
             Err(error) => format!("Could not save the session: {error}"),
         });
+        if self.profile.extra.remember && !self.password.is_empty() {
+            if let Err(error) = crate::secrets::save(&crate::secrets::account(&self.profile), &self.password) {
+                self.message = Some(error);
+            }
+        } else if !self.profile.extra.remember {
+            crate::secrets::forget(&crate::secrets::account(&self.profile));
+        }
         self.sessions = all.into_iter().filter(|session| session.protocol.is_files() == self.files).collect();
         self.selected = self.sessions.iter().position(|session| session.name == self.profile.name);
     }
@@ -707,26 +743,101 @@ impl Form {
                         let mut chosen = None;
                         let mut connect = false;
                         let mut delete = None;
-                        for (index, session) in self.sessions.iter().enumerate() {
-                            let response = ui.selectable_label(self.selected == Some(index), &session.name).on_hover_text(session.address());
-                            if response.clicked() {
-                                chosen = Some(index);
+                        let mut duplicate = None;
+                        let mut folders: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+                        for session in &self.sessions {
+                            let folder = session.extra.folder.trim().trim_matches('/');
+                            let mut path = String::new();
+                            for part in folder.split('/').map(str::trim).filter(|part| !part.is_empty()) {
+                                if !path.is_empty() {
+                                    path.push('/');
+                                }
+                                path.push_str(part);
+                                folders.insert(path.clone());
                             }
-                            if response.double_clicked() {
-                                chosen = Some(index);
-                                connect = true;
+                        }
+                        let mut rows: Vec<(usize, Option<String>, Option<usize>)> = Vec::new();
+                        fn walk(prefix: &str, depth: usize, folders: &std::collections::BTreeSet<String>, sessions: &[Profile], collapsed: &std::collections::HashSet<String>, rows: &mut Vec<(usize, Option<String>, Option<usize>)>) {
+                            for folder in folders.iter().filter(|folder| folder.rsplit_once('/').map(|(head, _)| head).unwrap_or("") == prefix && !folder.is_empty()) {
+                                rows.push((depth, Some(folder.clone()), None));
+                                if !collapsed.contains(folder) {
+                                    walk(folder, depth + 1, folders, sessions, collapsed, rows);
+                                }
                             }
-                            response.context_menu(|ui| {
-                                if ui.button("Connect").clicked() {
+                            for (index, session) in sessions.iter().enumerate() {
+                                let folder: Vec<&str> = session.extra.folder.trim().trim_matches('/').split('/').map(str::trim).filter(|part| !part.is_empty()).collect();
+                                if folder.join("/") == prefix {
+                                    rows.push((depth, None, Some(index)));
+                                }
+                            }
+                        }
+                        walk("", 0, &folders, &self.sessions, &self.collapsed, &mut rows);
+                        let selected = self.selected;
+                        let mut toggle = None;
+                        for (depth, folder, index) in rows {
+                            ui.horizontal(|ui| {
+                                ui.add_space(depth as f32 * 14.0);
+                                if let Some(folder) = folder {
+                                    let open = !self.collapsed.contains(&folder);
+                                    let name = folder.rsplit('/').next().unwrap_or(&folder).to_string();
+                                    let response = ui.add(egui::Button::new(RichText::new(format!("      {name}")).strong()).frame(false));
+                                    let center = egui::pos2(response.rect.min.x + 8.0, response.rect.center().y);
+                                    let color = ui.visuals().text_color();
+                                    let points = if open {
+                                        vec![center + egui::vec2(-4.0, -2.5), center + egui::vec2(4.0, -2.5), center + egui::vec2(0.0, 3.0)]
+                                    } else {
+                                        vec![center + egui::vec2(-2.5, -4.0), center + egui::vec2(3.0, 0.0), center + egui::vec2(-2.5, 4.0)]
+                                    };
+                                    ui.painter().add(egui::Shape::convex_polygon(points, color, egui::Stroke::NONE));
+                                    if response.clicked() {
+                                        toggle = Some(folder);
+                                    }
+                                    return;
+                                }
+                                let Some(index) = index else {
+                                    return;
+                                };
+                                let session = &self.sessions[index];
+                                let response = ui.selectable_label(selected == Some(index), &session.name).on_hover_text(session.address());
+                                if response.clicked() {
+                                    chosen = Some(index);
+                                }
+                                if response.double_clicked() {
                                     chosen = Some(index);
                                     connect = true;
-                                    ui.close();
                                 }
-                                if ui.button("Delete").clicked() {
-                                    delete = Some(session.name.clone());
-                                    ui.close();
-                                }
+                                response.context_menu(|ui| {
+                                    if ui.button("Connect").clicked() {
+                                        chosen = Some(index);
+                                        connect = true;
+                                        ui.close();
+                                    }
+                                    if ui.button("Duplicate").clicked() {
+                                        duplicate = Some(index);
+                                        ui.close();
+                                    }
+                                    if ui.button("Delete").clicked() {
+                                        delete = Some(session.name.clone());
+                                        ui.close();
+                                    }
+                                });
                             });
+                        }
+                        if let Some(folder) = toggle {
+                            if !self.collapsed.remove(&folder) {
+                                self.collapsed.insert(folder);
+                            }
+                        }
+                        if let Some(index) = duplicate {
+                            let mut copy = self.sessions[index].clone();
+                            let base = copy.name.clone();
+                            let mut number = 2;
+                            while self.sessions.iter().any(|session| session.name == format!("{base} ({number})")) {
+                                number += 1;
+                            }
+                            copy.name = format!("{base} ({number})");
+                            self.profile = copy;
+                            self.save_session();
                         }
                         if let Some(index) = chosen {
                             self.selected = Some(index);
@@ -748,6 +859,11 @@ impl Form {
                     if self.fields(ui) {
                         action = Some(FormAction::Connect);
                     }
+                    let protocol = self.profile.protocol;
+                    if protocol.uses_ssh() || protocol.is_files() {
+                        ui.add_space(8.0);
+                        crate::sitecfg::options_ui(ui, &mut self.profile.extra, protocol.uses_ssh(), matches!(protocol, Protocol::Ftp | Protocol::Ftps), self.files, &mut self.options);
+                    }
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         if ui.add(egui::Button::new(RichText::new("Connect").strong()).min_size(egui::vec2(110.0, 28.0))).clicked() {
@@ -766,7 +882,16 @@ impl Form {
                         ui.label(RichText::new(message).weak());
                     }
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Passwords are never saved. Mimir asks for them when it connects.").small().weak());
+                    if self.profile.protocol.has_user() {
+                        ui.checkbox(&mut self.profile.extra.remember, "Remember the password in the system keyring");
+                    }
+                    ui.label(RichText::new("Passwords are only kept in the system keyring, never in Mimir's files. Otherwise Mimir asks for them when it connects.").small().weak());
+                    if self.profile.protocol.uses_ssh() {
+                        ui.add_space(6.0);
+                        if ui.button("SSH Keys...").clicked() {
+                            self.keys = Some(crate::sshkeys::Manager::new());
+                        }
+                    }
                     if !self.files {
                         ui.add_space(14.0);
                         ui.horizontal_wrapped(|ui| {
@@ -783,6 +908,15 @@ impl Form {
         });
         if matches!(action, Some(FormAction::Tool(_))) {
             return action;
+        }
+        if let Some(keys) = self.keys.as_mut() {
+            let mut open = true;
+            if let Some(path) = keys.window(ui.ctx(), &mut open) {
+                self.profile.key = path;
+            }
+            if !open {
+                self.keys = None;
+            }
         }
         if action.is_some() && self.profile.protocol.networked() && self.profile.host.trim().is_empty() {
             self.message = Some("Enter a host name or address first.".into());

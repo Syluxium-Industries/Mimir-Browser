@@ -31,6 +31,8 @@ pub struct Terminal {
     comm: Option<Box<Comm>>,
     page: Option<Box<Page>>,
     pub opens: Vec<Profile>,
+    ssh_panel: crate::sshpanel::Panel,
+    open_files: Option<Profile>,
 }
 
 impl Terminal {
@@ -52,6 +54,8 @@ impl Terminal {
             comm: None,
             page: None,
             opens: Vec::new(),
+            ssh_panel: crate::sshpanel::Panel::new(),
+            open_files: None,
         };
         if let Some(password) = password {
             terminal.form.password = password;
@@ -118,6 +122,35 @@ impl Terminal {
             return page.address();
         }
         self.profile.as_ref().map(|profile| profile.address()).unwrap_or_default()
+    }
+
+    pub fn take_open_files(&mut self) -> Option<Profile> {
+        self.open_files.take()
+    }
+
+    pub fn ssh_test(&mut self, command: &str) {
+        match command.split_once('=') {
+            Some(("session", name)) => {
+                if let Some(profile) = crate::remote::load_sessions().into_iter().find(|profile| profile.name == name) {
+                    self.form.profile = profile;
+                    self.connect();
+                }
+            },
+            Some(("send", text)) => {
+                if let Some(link) = self.link.as_ref() {
+                    link.send(text.replace("\\n", "\r").into_bytes());
+                }
+            },
+            _ if command == "openfiles" => {
+                if let Some(profile) = self.profile.as_ref() {
+                    let mut files = profile.clone();
+                    files.protocol = Protocol::Sftp;
+                    files.path.clear();
+                    self.open_files = Some(files);
+                }
+            },
+            _ => self.ssh_panel.show_page(command),
+        }
     }
 
     pub fn zoom(&mut self, step: i32) {
@@ -302,6 +335,16 @@ impl Terminal {
                 self.screen.focus_request = true;
             }
             return;
+        }
+        if let Some(state) = self.link.as_ref().and_then(|link| link.ssh.clone()) {
+            if let Some(crate::sshpanel::PanelAction::OpenFiles) = self.ssh_panel.show(ui, self.id, &state) {
+                if let Some(profile) = self.profile.as_ref() {
+                    let mut files = profile.clone();
+                    files.protocol = Protocol::Sftp;
+                    files.path.clear();
+                    self.open_files = Some(files);
+                }
+            }
         }
         let output = match self.comm.as_mut() {
             Some(comm) => comm.show(ui, &mut self.screen, dark),
