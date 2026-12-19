@@ -234,6 +234,8 @@ pub struct Browser {
     handoffs: RefCell<Vec<(WebViewId, Url)>>,
     pub page_menu: RefCell<Option<PendingMenu>>,
     pub docks: RefCell<Vec<Docked>>,
+    pub devtools_panel: RefCell<Option<crate::devtools::DevTools>>,
+    console_logs: RefCell<std::collections::HashMap<servo::WebViewId, Vec<crate::devtools::LogLine>>>,
     pub dock_shown: Cell<Option<Side>>,
     pub web_focus: Cell<Option<Side>>,
     fullscreen_request: Cell<Option<bool>>,
@@ -279,6 +281,8 @@ impl Browser {
             handoffs: RefCell::new(Vec::new()),
             page_menu: RefCell::new(None),
             docks: RefCell::new(Vec::new()),
+            devtools_panel: RefCell::new(None),
+            console_logs: RefCell::new(std::collections::HashMap::new()),
             dock_shown: Cell::new(None),
             web_focus: Cell::new(None),
             fullscreen_request: Cell::new(None),
@@ -1045,14 +1049,46 @@ impl Browser {
         }
     }
 
+    pub fn focused_web(&self) -> Option<WebView> {
+        if let Some(side) = self.focus_side() {
+            if let Some((webview, _)) = self.dock_web(side) {
+                return Some(webview);
+            }
+            if self.dock_chromium(side).is_some() {
+                return None;
+            }
+        }
+        self.active()
+    }
+
+    pub fn console_for(&self, webview: &WebView) -> Vec<crate::devtools::LogLine> {
+        self.console_logs.borrow().get(&webview.id()).cloned().unwrap_or_default()
+    }
+
     pub fn open_devtools(&self) -> Outcome {
-        match self.active_chromium().map(|page| page.show_devtools()) {
-            Some(true) => Outcome::Done,
+        let chromium = match self.focus_side() {
+            Some(side) => self.dock_chromium(side).map(|page| page.show_devtools()),
+            None => None,
+        }
+        .or_else(|| self.active_chromium().map(|page| page.show_devtools()));
+        match chromium {
+            Some(true) => return Outcome::Done,
             Some(false) => {
                 self.notices.borrow_mut().push("Chromium could not open its developer tools for this tab.".into());
-                Outcome::Nothing
+                return Outcome::Nothing;
             },
-            None if self.active().is_some() => Outcome::NeedsChromium,
+            None => {},
+        }
+        let mut panel = self.devtools_panel.borrow_mut();
+        if let Some(tools) = panel.take() {
+            tools.close();
+            return Outcome::Done;
+        }
+        match self.focused_web() {
+            Some(webview) => {
+                *panel = Some(crate::devtools::DevTools::new(webview));
+                Outcome::Done
+            },
             None => Outcome::Nothing,
         }
     }
@@ -2008,6 +2044,23 @@ impl WebViewDelegate for Browser {
     }
 
     fn show_console_message(&self, webview: WebView, level: ConsoleLogLevel, message: String) {
+        {
+            let mut logs = self.console_logs.borrow_mut();
+            let lines = logs.entry(webview.id()).or_default();
+            let level_name = match level {
+                ConsoleLogLevel::Error => "error",
+                ConsoleLogLevel::Warn => "warn",
+                ConsoleLogLevel::Debug | ConsoleLogLevel::Trace => "debug",
+                _ => "log",
+            };
+            lines.push(crate::devtools::LogLine { level: level_name.into(), text: message.clone() });
+            if lines.len() > 3000 {
+                lines.drain(..1000);
+            }
+        }
+        if self.devtools_panel.borrow().is_some() {
+            self.window.request_redraw();
+        }
         if std::env::var_os("MIMIR_CONSOLE").is_some() || matches!(level, ConsoleLogLevel::Error) {
             let page = webview.url().map(|url| url.to_string()).unwrap_or_default();
             eprintln!("mimir console {level:?} [{page}]: {message}");

@@ -11,6 +11,7 @@ mod codeview;
 mod codepage;
 mod comm;
 mod commlink;
+mod devtools;
 mod downloads;
 mod editor;
 mod editor_session;

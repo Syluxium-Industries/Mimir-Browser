@@ -147,7 +147,7 @@ impl ApplicationHandler<Wake> for App {
         let self_proxy = waker.0.clone();
         let loaded_settings = Settings::load();
         let mut builder = ServoBuilder::default().event_loop_waker(Box::new(waker));
-        if loaded_settings.servo_devtools {
+        if std::env::var_os("MIMIR_REMOTE_DEVTOOLS").is_some() {
             let mut preferences = servo::Preferences::default();
             preferences.devtools_server_enabled = true;
             preferences.devtools_server_listen_address = format!("127.0.0.1:{}", crate::instance::devtools_port());
@@ -345,6 +345,13 @@ impl ApplicationHandler<Wake> for App {
             } else {
                 wait_until = Some(wait_until.map_or(due, |current| current.min(due)));
             }
+        }
+        if !running.test_steps.is_empty() {
+            let step_due = running.test_pause.unwrap_or(now + Duration::from_millis(100)).max(now + Duration::from_millis(20));
+            if step_due <= now + Duration::from_millis(25) {
+                running.browser.window.request_redraw();
+            }
+            wait_until = Some(wait_until.map_or(step_due, |current| current.min(step_due)));
         }
         match wait_until {
             Some(due) => event_loop.set_control_flow(ControlFlow::WaitUntil(due)),
@@ -1103,6 +1110,16 @@ impl Running {
                     Some(("line", number)) => {
                         if let (Some(mut editor), Ok(number)) = (browser.active_editor(), number.parse::<usize>()) {
                             editor.go_to(number.saturating_sub(1), 0, 0);
+                        }
+                    },
+                    Some(("sclick", place)) => {
+                        if let (Some((x, y)), Some(webview)) = (place.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))), browser.active()) {
+                            let point = DevicePoint::new(x - page_rect.min.x, y - page_rect.min.y);
+                            webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(point.into())));
+                            for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+                                webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(action, MouseButton::Primary, point.into())));
+                            }
+                            browser.window.request_redraw();
                         }
                     },
                     Some(("rclick", place)) => {

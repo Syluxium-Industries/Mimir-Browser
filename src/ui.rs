@@ -2143,7 +2143,6 @@ fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<Str
         ui.add_space(18.0);
         ui.label(RichText::new("Developer Tools").strong().size(16.0));
         ui.add_space(4.0);
-        changed |= ui.checkbox(&mut settings.servo_devtools, "Let Firefox's developer tools connect to Servo tabs").changed();
         ui.label(RichText::new(format!("Takes effect after restarting Mimir. Servo then listens on localhost port {} and asks before a connection is allowed. Chromium tabs always have developer tools (F12).", crate::instance::devtools_port())).small());
 
         ui.add_space(18.0);
@@ -3361,6 +3360,44 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         }
     }
 
+    let devtools_target = browser.focused_web();
+    let mut devtools_close = false;
+    let mut devtools_sources = Vec::new();
+    if browser.devtools_panel.borrow().is_some() {
+        if let Some(target) = devtools_target.as_ref() {
+            let mut panel = browser.devtools_panel.borrow_mut();
+            if panel.as_ref().is_some_and(|tools| tools.webview.id() != target.id()) {
+                if let Some(old) = panel.take() {
+                    old.close();
+                }
+                *panel = Some(crate::devtools::DevTools::new(target.clone()));
+            }
+            drop(panel);
+            let console = browser.console_for(target);
+            Panel::bottom("mimir-devtools").resizable(true).default_size(320.0).min_size(140.0).show(root, |ui| {
+                ui.set_min_height(ui.available_height());
+                let mut panel = browser.devtools_panel.borrow_mut();
+                if let Some(tools) = panel.as_mut() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(truncate(&tools.label(), 90)).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Close").on_hover_text("Close developer tools (F12)").clicked() {
+                                devtools_close = true;
+                            }
+                        });
+                    });
+                    tools.show(ui, &console);
+                    devtools_sources.extend(tools.open_requests.drain(..));
+                }
+            });
+        }
+    }
+    if devtools_close {
+        actions.push(Action::DevTools);
+    }
+    for (name, text, kind) in devtools_sources {
+        browser.open_editor(crate::editor::Editor::from_text(browser.next_id(), text, kind, name));
+    }
     state.dock_rects.clear();
     state.dock_web_rects.clear();
     let dock_prefs = state.editor_prefs();
