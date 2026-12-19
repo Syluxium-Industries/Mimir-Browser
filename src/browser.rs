@@ -131,6 +131,7 @@ impl Side {
 pub struct Docked {
     pub side: Side,
     pub content: Content,
+    pub surface: Option<Rc<OffscreenRenderingContext>>,
 }
 
 pub enum Control {
@@ -177,6 +178,7 @@ pub struct PageHit {
 pub struct PendingMenu {
     pub hit: PageHit,
     servo: Option<ContextMenu>,
+    pub dock: Option<Side>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -307,7 +309,11 @@ impl Browser {
     }
 
     fn build_webview(&self, url: Url) -> WebView {
-        let webview = WebViewBuilder::new(&self.servo, self.rendering_context())
+        self.build_webview_on(url, self.rendering_context())
+    }
+
+    fn build_webview_on(&self, url: Url, surface: Rc<dyn RenderingContext>) -> WebView {
+        let webview = WebViewBuilder::new(&self.servo, surface)
             .url(url)
             .user_content_manager(self.user_content.clone())
             .hidpi_scale_factor(self.scale())
@@ -530,6 +536,7 @@ impl Browser {
 
     pub fn page_command(&self, command: PageCommand) {
         let pending = self.page_menu.borrow_mut().take();
+        let dock = pending.as_ref().and_then(|pending| pending.dock);
         let servo_menu = pending.and_then(|pending| pending.servo);
         if let Some(menu) = servo_menu {
             let wanted = match command {
@@ -548,10 +555,23 @@ impl Browser {
             }
         }
         let edit = |name: &str| {
-            if let Some(page) = self.active_chromium() {
+            if let Some(side) = dock {
+                if let Some(page) = self.dock_chromium(side) {
+                    page.edit(name);
+                }
+            } else if let Some(page) = self.active_chromium() {
                 page.edit(name);
             }
         };
+        if let Some(side) = dock {
+            match command {
+                PageCommand::Back => return self.dock_navigate(side, -1),
+                PageCommand::Forward => return self.dock_navigate(side, 1),
+                PageCommand::Reload => return self.dock_navigate(side, 0),
+                PageCommand::SavePage | PageCommand::Print | PageCommand::ViewSource | PageCommand::OtherEngine => return,
+                _ => {},
+            }
+        }
         match command {
             PageCommand::OpenTab(url) => self.open_tab(url),
             PageCommand::OpenBackground(url) => self.open_tab_background(url),
@@ -791,7 +811,13 @@ impl Browser {
         }
         let hit = self.active_chromium().and_then(|page| page.shared.hit.borrow_mut().take());
         if let Some(hit) = hit {
-            *self.page_menu.borrow_mut() = Some(PendingMenu { hit, servo: None });
+            *self.page_menu.borrow_mut() = Some(PendingMenu { hit, servo: None, dock: None });
+        }
+        for side in self.dock_sides() {
+            let hit = self.dock_chromium(side).and_then(|page| page.shared.hit.borrow_mut().take());
+            if let Some(hit) = hit {
+                *self.page_menu.borrow_mut() = Some(PendingMenu { hit, servo: None, dock: Some(side) });
+            }
         }
         for (url, background) in opened {
             if background {
@@ -1282,7 +1308,14 @@ impl Browser {
     }
 
     pub fn dockable(&self, index: usize) -> bool {
-        matches!(self.tabs.borrow().get(index).map(|tab| &tab.content), Some(Content::Editor(_) | Content::Terminal(_) | Content::Files(_)))
+        matches!(
+            self.tabs.borrow().get(index).map(|tab| &tab.content),
+            Some(Content::Editor(_) | Content::Terminal(_) | Content::Files(_) | Content::Web(_) | Content::Chromium(_))
+        )
+    }
+
+    pub fn is_servo_tab(&self, index: usize) -> bool {
+        matches!(self.tabs.borrow().get(index).map(|tab| &tab.content), Some(Content::Web(_)))
     }
 
     fn take_tab(&self, index: usize) -> Option<Content> {
@@ -1304,7 +1337,7 @@ impl Browser {
         Some(content)
     }
 
-    pub fn dock(&self, index: usize, side: Side) {
+    pub fn dock(&self, index: usize, side: Side, surface: Option<Rc<OffscreenRenderingContext>>) {
         if !self.dockable(index) {
             return;
         }
@@ -1313,7 +1346,22 @@ impl Browser {
         }
         let index = index.min(self.tabs.borrow().len().saturating_sub(1));
         if let Some(content) = self.take_tab(index) {
-            self.docks.borrow_mut().push(Docked { side, content });
+            let (content, surface) = match content {
+                Content::Web(webview) => match (surface, webview.url()) {
+                    (Some(surface), Some(url)) => {
+                        let docked = self.build_webview_on(url, surface.clone());
+                        docked.show();
+                        (Content::Web(docked), Some(surface))
+                    },
+                    _ => (Content::Web(webview), None),
+                },
+                Content::Chromium(page) => {
+                    page.set_visible(true);
+                    (Content::Chromium(page), None)
+                },
+                other => (other, None),
+            };
+            self.docks.borrow_mut().push(Docked { side, content, surface });
             self.dock_shown.set(Some(side));
         }
         self.window.request_redraw();
@@ -1323,7 +1371,14 @@ impl Browser {
         let position = self.docks.borrow().iter().position(|dock| dock.side == side);
         if let Some(position) = position {
             let dock = self.docks.borrow_mut().remove(position);
-            self.add(dock.content);
+            let content = match dock.content {
+                Content::Web(webview) if dock.surface.is_some() => match webview.url() {
+                    Some(url) => Content::Web(self.build_webview(url)),
+                    None => Content::Web(webview),
+                },
+                other => other,
+            };
+            self.add(content);
         }
     }
 
@@ -1363,12 +1418,59 @@ impl Browser {
             .iter()
             .find(|dock| dock.side == side)
             .map(|dock| match &dock.content {
+                Content::Web(webview) => web_label(webview),
+                Content::Chromium(page) => {
+                    let title = page.title();
+                    if title.trim().is_empty() { page.url().map(|url| display_url(&url)).unwrap_or_default() } else { title }
+                },
                 Content::Editor(editor) => editor.title(),
                 Content::Terminal(terminal) => terminal.label(),
                 Content::Files(files) => files.label(),
                 _ => String::new(),
             })
             .unwrap_or_default()
+    }
+
+    pub fn dock_web(&self, side: Side) -> Option<(WebView, Rc<OffscreenRenderingContext>)> {
+        self.docks.borrow().iter().find(|dock| dock.side == side).and_then(|dock| match (&dock.content, &dock.surface) {
+            (Content::Web(webview), Some(surface)) => Some((webview.clone(), surface.clone())),
+            _ => None,
+        })
+    }
+
+    pub fn dock_chromium(&self, side: Side) -> Option<Ref<'_, Page>> {
+        Ref::filter_map(self.docks.borrow(), |docks| {
+            docks.iter().find(|dock| dock.side == side).and_then(|dock| match &dock.content {
+                Content::Chromium(page) => Some(page.as_ref()),
+                _ => None,
+            })
+        })
+        .ok()
+    }
+
+    pub fn dock_is_web(&self, side: Side) -> bool {
+        self.docks.borrow().iter().any(|dock| dock.side == side && matches!(dock.content, Content::Web(_) | Content::Chromium(_)))
+    }
+
+    pub fn dock_navigate(&self, side: Side, step: i8) {
+        if let Some((webview, _)) = self.dock_web(side) {
+            match step {
+                -1 => {
+                    webview.go_back(1);
+                },
+                1 => {
+                    webview.go_forward(1);
+                },
+                _ => webview.reload(),
+            }
+        } else if let Some(page) = self.dock_chromium(side) {
+            match step {
+                -1 => page.back(),
+                1 => page.forward(),
+                _ => page.reload(),
+            }
+        }
+        self.window.request_redraw();
     }
 
     pub fn dock_editor(&self, side: Side) -> Option<RefMut<'_, Editor>> {
@@ -1829,7 +1931,8 @@ impl WebViewDelegate for Browser {
                     chromium: false,
                 };
                 let wants_selection = flags.contains(servo::ContextMenuElementInformationFlags::Selection);
-                if let Some(old) = self.page_menu.borrow_mut().replace(PendingMenu { hit, servo: Some(menu) }) {
+                let dock = self.docks.borrow().iter().find(|dock| matches!(&dock.content, Content::Web(view) if view.id() == _webview.id())).map(|dock| dock.side);
+                if let Some(old) = self.page_menu.borrow_mut().replace(PendingMenu { hit, servo: Some(menu), dock }) {
                     if let Some(menu) = old.servo {
                         menu.dismiss();
                     }

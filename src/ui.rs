@@ -24,6 +24,7 @@ pub enum Action {
     MoveDock(browser::Side, browser::Side),
     CloseDock(browser::Side),
     SaveDock(browser::Side),
+    DockNav(browser::Side, i8),
     SaveAndClose(usize),
     OpenInBrowser,
     Activate(usize),
@@ -126,6 +127,7 @@ pub struct UiState {
     pub dock_focus: Option<browser::Side>,
     pub page_origin: Option<egui::Pos2>,
     dock_rects: Vec<(browser::Side, egui::Rect)>,
+    pub dock_web_rects: Vec<(browser::Side, egui::Rect)>,
     pub pages: crate::pages::Pages,
     suggestions: Option<Suggestions>,
     suggest_index: Option<usize>,
@@ -481,13 +483,17 @@ fn short(text: &str, max: usize) -> String {
 }
 
 fn draw_page_menu(ctx: &Context, browser: &Browser, top: f32, state: &UiState, actions: &mut Vec<Action>, active_index: usize) {
-    let Some(hit) = browser.page_menu.borrow().as_ref().map(|pending| pending.hit.clone()) else {
+    let Some((hit, dock)) = browser.page_menu.borrow().as_ref().map(|pending| (pending.hit.clone(), pending.dock)) else {
         return;
     };
+    let dock_origin = dock.and_then(|side| state.dock_web_rects.iter().find(|(other, _)| *other == side).map(|(_, rect)| rect.min));
     let page = browser.page_state();
     let pixels_per_point = ctx.pixels_per_point();
     let left = state.page_origin.map(|origin| origin.x).unwrap_or(0.0);
-    let at = egui::pos2(left + hit.x / pixels_per_point, top + hit.y / pixels_per_point);
+    let at = match dock_origin {
+        Some(origin) => origin + egui::vec2(hit.x / pixels_per_point, hit.y / pixels_per_point),
+        None => egui::pos2(left + hit.x / pixels_per_point, top + hit.y / pixels_per_point),
+    };
     let mut command: Option<PageCommand> = None;
     let engine = if state.settings.engine == "Custom" { "the web".to_string() } else { state.settings.engine.clone() };
     let marked = page.url.as_ref().is_some_and(|url| state.bookmarks.contains(url));
@@ -616,10 +622,10 @@ fn draw_page_menu(ctx: &Context, browser: &Browser, top: f32, state: &UiState, a
                             actions.push(Action::ToggleBookmark(active_index));
                             command = Some(PageCommand::Dismiss);
                         }
-                        if item_if(ui, page.url.is_some(), "Save Page As...", "Ctrl+S") {
+                        if dock.is_none() && item_if(ui, page.url.is_some(), "Save Page As...", "Ctrl+S") {
                             command = Some(PageCommand::SavePage);
                         }
-                        if item(ui, "Print...", "Ctrl+P") {
+                        if dock.is_none() && item(ui, "Print...", "Ctrl+P") {
                             if hit.chromium {
                                 command = Some(PageCommand::Print);
                             } else {
@@ -637,10 +643,10 @@ fn draw_page_menu(ctx: &Context, browser: &Browser, top: f32, state: &UiState, a
                         if item(ui, "Select All", "Ctrl+A") {
                             command = Some(PageCommand::SelectAll);
                         }
-                        if item(ui, "View Page Source", "Ctrl+U") {
+                        if dock.is_none() && item(ui, "View Page Source", "Ctrl+U") {
                             command = Some(PageCommand::ViewSource);
                         }
-                        if item(ui, if hit.chromium { "Open This Site in Servo" } else { "Open This Site in Chromium" }, "") {
+                        if dock.is_none() && item(ui, if hit.chromium { "Open This Site in Servo" } else { "Open This Site in Chromium" }, "") {
                             command = Some(PageCommand::OtherEngine);
                         }
                     }
@@ -2830,6 +2836,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     }
 
     state.dock_rects.clear();
+    state.dock_web_rects.clear();
     let dock_prefs = state.editor_prefs();
     for side in browser.dock_sides() {
         let label = browser.dock_label(side);
@@ -2842,6 +2849,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             browser::Side::Left => Panel::left(id).resizable(true).default_size((width * 0.42).max(320.0)).min_size(240.0),
         };
         let mut request = None;
+        let mut web_rect = None;
         let shown = panel.show(root, |ui| {
             let header = ui.horizontal(|ui| {
                 ui.label(RichText::new(label.trim_start_matches("● ")).small().strong());
@@ -2851,6 +2859,17 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     }
                     if ui.small_button("To Tabs").on_hover_text("Move back into the tab bar").clicked() {
                         actions.push(Action::Undock(side));
+                    }
+                    if browser.dock_is_web(side) {
+                        if ui.small_button("Reload").clicked() {
+                            actions.push(Action::DockNav(side, 0));
+                        }
+                        if ui.small_button("Forward").clicked() {
+                            actions.push(Action::DockNav(side, 1));
+                        }
+                        if ui.small_button("Back").clicked() {
+                            actions.push(Action::DockNav(side, -1));
+                        }
                     }
                     for other in [browser::Side::Left, browser::Side::Right, browser::Side::Bottom] {
                         if other != side && ui.small_button(other.name()).on_hover_text(format!("Move this pane to the {}", other.name().to_lowercase())).clicked() {
@@ -2863,7 +2882,24 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 let rect = header.response.rect;
                 ui.painter().line_segment([rect.left_top(), rect.right_top()], egui::Stroke::new(2.0, ui.visuals().selection.bg_fill));
             }
-            if let Some(mut terminal) = browser.dock_terminal(side) {
+            if browser.dock_is_web(side) {
+                let rect = ui.available_rect_before_wrap();
+                ui.allocate_rect(rect, egui::Sense::hover());
+                web_rect = Some(rect);
+                if let Some(page) = browser.dock_chromium(side) {
+                    let scale = browser.window.scale_factor() as f32;
+                    let physical = rect.size() * ui.ctx().pixels_per_point();
+                    page.resize((physical.x / scale).round() as i32, (physical.y / scale).round() as i32, scale);
+                    match page.texture(ui.ctx()) {
+                        Some(texture) => {
+                            ui.painter().image(texture.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                        },
+                        None => {
+                            ui.painter().rect_filled(rect, 0.0, egui::Color32::WHITE);
+                        },
+                    }
+                }
+            } else if let Some(mut terminal) = browser.dock_terminal(side) {
                 terminal.show(ui, dark);
             } else if let Some(mut editor) = browser.dock_editor(side) {
                 editor.show(ui, &dock_prefs);
@@ -2873,6 +2909,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             }
         });
         state.dock_rects.push((side, shown.response.rect));
+        if let Some(rect) = web_rect {
+            state.dock_web_rects.push((side, rect));
+        }
         match request {
             Some(crate::editor::Request::FindAllTabs(query)) => actions.push(Action::FindAllTabs(query)),
             Some(crate::editor::Request::FindInFiles(query)) => state.find_files = Some(find_files_state(browser, query)),

@@ -400,6 +400,15 @@ impl ApplicationHandler<Wake> for App {
             },
             WindowEvent::CursorMoved { position, .. } => {
                 running.mouse = position;
+                if let Some((side, x, y)) = running.dock_point() {
+                    if let Some(page) = running.browser.dock_chromium(side) {
+                        let scale = page.scale();
+                        page.mouse_move(x / scale, y / scale, chromium::modifiers(running.modifiers));
+                    } else if let Some((webview, _)) = running.browser.dock_web(side) {
+                        webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(DevicePoint::new(x, y).into())));
+                    }
+                    return;
+                }
                 if let Some(page) = running.browser.active_chromium() {
                     match running.page_point() {
                         Some(point) => {
@@ -441,6 +450,41 @@ impl ApplicationHandler<Wake> for App {
                 }
             },
             WindowEvent::MouseInput { state, button, .. } => {
+                if let Some((side, x, y)) = running.dock_point() {
+                    let down = state == ElementState::Pressed;
+                    if let Some(page) = running.browser.dock_chromium(side) {
+                        let scale = page.scale();
+                        let code = match button {
+                            winit::event::MouseButton::Middle => Some(1),
+                            winit::event::MouseButton::Right => Some(2),
+                            winit::event::MouseButton::Left => Some(0),
+                            _ => None,
+                        };
+                        if let Some(code) = code {
+                            page.mouse_button(x / scale, y / scale, code, down, 1, chromium::modifiers(running.modifiers));
+                        }
+                    } else if let Some((webview, _)) = running.browser.dock_web(side) {
+                        let button = match button {
+                            winit::event::MouseButton::Left => MouseButton::Primary,
+                            winit::event::MouseButton::Right => MouseButton::Secondary,
+                            winit::event::MouseButton::Middle => MouseButton::Auxiliary,
+                            winit::event::MouseButton::Back => MouseButton::Back,
+                            winit::event::MouseButton::Forward => MouseButton::Forward,
+                            winit::event::MouseButton::Other(value) => MouseButton::Other(value),
+                        };
+                        if down {
+                            running.egui.egui_ctx.memory_mut(|memory| {
+                                if let Some(id) = memory.focused() {
+                                    memory.surrender_focus(id);
+                                }
+                            });
+                            webview.set_focused(true);
+                        }
+                        let action = if down { MouseButtonAction::Down } else { MouseButtonAction::Up };
+                        webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(action, button, DevicePoint::new(x, y).into())));
+                    }
+                    return;
+                }
                 if response.consumed {
                     return;
                 }
@@ -541,6 +585,27 @@ impl ApplicationHandler<Wake> for App {
                 webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(action, button, point.into())));
             },
             WindowEvent::MouseWheel { delta, .. } => {
+                if let Some((side, x, y)) = running.dock_point() {
+                    if let Some(page) = running.browser.dock_chromium(side) {
+                        let scale = page.scale();
+                        let (dx, dy) = match delta {
+                            MouseScrollDelta::LineDelta(dx, dy) => ((dx * 120.0) as f64, (dy * 120.0) as f64),
+                            MouseScrollDelta::PixelDelta(delta) => (delta.x, delta.y),
+                        };
+                        page.wheel(x / scale, y / scale, dx, dy, chromium::modifiers(running.modifiers));
+                    } else if let Some((webview, _)) = running.browser.dock_web(side) {
+                        let (dx, dy) = match delta {
+                            MouseScrollDelta::LineDelta(dx, dy) => ((dx * 76.0) as f64, (dy * 76.0) as f64),
+                            MouseScrollDelta::PixelDelta(delta) => (delta.x, delta.y),
+                        };
+                        webview.notify_input_event(InputEvent::Wheel(WheelEvent::new(
+                            WheelDelta { x: dx, y: dy, z: 0.0, mode: WheelMode::DeltaPixel },
+                            DevicePoint::new(x, y).into(),
+                            keys::modifiers(running.modifiers),
+                        )));
+                    }
+                    return;
+                }
                 let Some(point) = running.page_point() else {
                     return;
                 };
@@ -590,6 +655,17 @@ impl ApplicationHandler<Wake> for App {
                     running.browser.window.request_redraw();
                     return;
                 }
+                if let Some(side) = running.ui.dock_focus.filter(|side| running.browser.dock_is_web(*side)) {
+                    if running.egui.egui_ctx.egui_wants_keyboard_input() || is_browser_shortcut(&event, running.modifiers) {
+                        return;
+                    }
+                    if let Some(page) = running.browser.dock_chromium(side) {
+                        page.key(&event, chromium::modifiers(running.modifiers));
+                    } else if let (Some((webview, _)), Some(key_event)) = (running.browser.dock_web(side), keys::to_servo(&event, running.modifiers)) {
+                        webview.notify_input_event(InputEvent::Keyboard(key_event));
+                    }
+                    return;
+                }
                 if !running.page_visible
                     || running.egui.egui_ctx.egui_wants_keyboard_input()
                     || is_browser_shortcut(&event, running.modifiers)
@@ -610,6 +686,15 @@ impl ApplicationHandler<Wake> for App {
 }
 
 impl Running {
+    fn dock_point(&self) -> Option<(crate::browser::Side, f32, f32)> {
+        let ppp = self.egui.egui_ctx.pixels_per_point();
+        let point = egui::pos2(self.mouse.x as f32, self.mouse.y as f32);
+        self.ui.dock_web_rects.iter().find_map(|(side, rect)| {
+            let physical = egui::Rect::from_min_max((rect.min.to_vec2() * ppp).to_pos2(), (rect.max.to_vec2() * ppp).to_pos2());
+            physical.contains(point).then(|| (*side, point.x - physical.min.x, point.y - physical.min.y))
+        })
+    }
+
     fn page_point(&self) -> Option<DevicePoint> {
         if !self.page_visible {
             return None;
@@ -709,6 +794,27 @@ impl Running {
                     });
                 }
             }
+            for (side, rect) in state.dock_web_rects.clone() {
+                let Some((webview, surface)) = browser.dock_web(side) else {
+                    continue;
+                };
+                let wanted = Size2D::new(rect.width(), rect.height()) * pixels_per_point;
+                if wanted.width >= 1.0 && wanted.height >= 1.0 && wanted != webview.size() {
+                    webview.resize(PhysicalSize::new(wanted.width as u32, wanted.height as u32));
+                }
+                let _ = surface.make_current();
+                webview.paint();
+                if let Some(blit) = surface.render_to_parent_callback() {
+                    ctx.layer_painter(egui::LayerId::background()).add(egui::PaintCallback {
+                        rect,
+                        callback: Arc::new(CallbackFn::new(move |info, painter| {
+                            let clip = info.viewport_in_pixels();
+                            blit(painter.gl(), Rect::new(Point2D::new(clip.left_px, clip.from_bottom_px), Size2D::new(clip.width_px, clip.height_px)));
+                        })),
+                    });
+                }
+            }
+            let _ = browser.offscreen.make_current();
             frame = Some(drawn.actions);
         });
         let _ = browser.offscreen.make_current();
@@ -868,6 +974,24 @@ impl Running {
                             }
                         }
                         browser.window.request_redraw();
+                    },
+                    Some((kind @ ("dockclick" | "dockrclick"), place)) => {
+                        let button = if kind == "dockrclick" { MouseButton::Secondary } else { MouseButton::Primary };
+                        if let Some((x, y)) = place.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))) {
+                            let ppp = egui.egui_ctx.pixels_per_point();
+                            for (side, rect) in state.dock_web_rects.clone() {
+                                let physical = egui::Rect::from_min_max((rect.min.to_vec2() * ppp).to_pos2(), (rect.max.to_vec2() * ppp).to_pos2());
+                                if physical.contains(egui::pos2(x, y)) {
+                                    let point = DevicePoint::new(x - physical.min.x, y - physical.min.y);
+                                    if let Some((webview, _)) = browser.dock_web(side) {
+                                        webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(point.into())));
+                                        for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+                                            webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(action, button, point.into())));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     },
                     Some(("dock", side)) => {
                         let side = match side {
@@ -1206,7 +1330,11 @@ impl Running {
                 Action::Reload => browser.reload_active(),
                 Action::Stop => browser.stop_active(),
                 Action::OpenDownloads => browser.open_downloads(),
-                Action::Dock(index, side) => browser.dock(index, side),
+                Action::Dock(index, side) => {
+                    let surface = browser.is_servo_tab(index).then(|| Rc::new(window_context.offscreen_context(browser.window.inner_size())));
+                    browser.dock(index, side, surface);
+                },
+                Action::DockNav(side, step) => browser.dock_navigate(side, step),
                 Action::Undock(side) => {
                     browser.undock(side);
                     state.dock_focus = None;
