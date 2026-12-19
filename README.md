@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icons/mimir-128.png" width="128" height="128" alt="Mimir"></p>
+
 # Mimir
 
 A plain, fast web browser for Linux and Windows. Tabs, a full menu bar, and nothing bolted on: no accounts, no telemetry, no built-in assistants, no sponsored content.

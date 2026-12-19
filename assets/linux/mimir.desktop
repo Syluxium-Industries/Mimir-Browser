@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Mimir
+GenericName=Web Browser
+Comment=Browse the web, edit code, and use terminals and file transfer
+Exec=mimir %U
+Icon=mimir
+Terminal=false
+StartupWMClass=mimir
+Categories=Network;WebBrowser;Development;TextEditor;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/ftp;x-scheme-handler/sftp;x-scheme-handler/ssh;text/plain;
+Keywords=browser;web;internet;editor;terminal;ssh;ftp;

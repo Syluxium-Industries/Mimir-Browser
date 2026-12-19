@@ -103,6 +103,7 @@ pub struct UiState {
     pub editing: bool,
     pub focus_location: bool,
     pub about_open: bool,
+    about_icon: Option<egui::TextureHandle>,
     pub confirm: Option<Confirm>,
     pub notice: Option<String>,
     pub bookmarks: Bookmarks,
@@ -2982,16 +2983,25 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         let mut web_rect = None;
         let mut header_drag = false;
         let shown = panel.show(root, |ui| {
+            let header_rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), 22.0));
+            let handle = ui
+                .interact(header_rect, egui::Id::unique(("mimir-dock-handle", side as u8)), egui::Sense::drag())
+                .on_hover_text("Drag to another side of the window, or onto the tab bar to make it a tab again");
+            if handle.hovered() || handle.dragged() {
+                ui.ctx().set_cursor_icon(if handle.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+            }
+            if handle.drag_started() {
+                header_drag = true;
+            }
             let header = ui.horizontal(|ui| {
-                let handle = ui
-                    .add(egui::Label::new(RichText::new(format!("{}   ", label.trim_start_matches("● "))).small().strong()).sense(egui::Sense::drag()))
-                    .on_hover_text("Drag to another side, or onto the tab bar to make it a tab again");
-                if handle.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                let (grip, _) = ui.allocate_exact_size(egui::vec2(12.0, 18.0), egui::Sense::hover());
+                let dot = ui.visuals().weak_text_color();
+                for row in 0..3 {
+                    for column in 0..2 {
+                        ui.painter().circle_filled(grip.min + egui::vec2(3.5 + column as f32 * 4.5, 5.0 + row as f32 * 4.5), 1.1, dot);
+                    }
                 }
-                if handle.drag_started() {
-                    header_drag = true;
-                }
+                ui.label(RichText::new(label.trim_start_matches("● ")).small().strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Close").on_hover_text("Close this pane").clicked() {
                         actions.push(Action::CloseDock(side));
@@ -3334,8 +3344,20 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
+            let icon = state.about_icon.get_or_insert_with(|| {
+                let decoded = image::load_from_memory(include_bytes!("../assets/icons/mimir-256.png")).map(|image| image.to_rgba8()).ok();
+                let image = match decoded {
+                    Some(rgba) => egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()),
+                    None => egui::ColorImage::filled([1, 1], egui::Color32::TRANSPARENT),
+                };
+                ctx.load_texture("mimir-about-icon", image, egui::TextureOptions::LINEAR)
+            });
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Image::new((icon.id(), egui::vec2(112.0, 112.0))));
+            });
+            ui.add_space(4.0);
             ui.heading(format!("Mimir {}", env!("CARGO_PKG_VERSION")));
-            ui.label("A plain, fast web browser.");
+            ui.label("A plain, fast web browser with a code editor, terminal and file transfer built in.");
             ui.add_space(8.0);
             ui.label(
                 "In Norse myth, Odin gave up an eye to drink from Mimir's well of wisdom. \

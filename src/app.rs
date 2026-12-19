@@ -115,9 +115,15 @@ impl ApplicationHandler<Wake> for App {
             return;
         };
         let mut attributes = Window::default_attributes()
+            .with_window_icon(window_icon())
             .with_title(if crate::instance::private() { "Mimir Private Browsing" } else { "Mimir" })
             .with_inner_size(LogicalSize::new(1280.0, 800.0))
             .with_min_inner_size(LogicalSize::new(480.0, 320.0));
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            attributes = attributes.with_name("mimir", "mimir");
+        }
         if let Some((x, y)) = std::env::var("MIMIR_POSITION")
             .ok()
             .and_then(|value| value.split_once(',').map(|(x, y)| (x.trim().parse::<i32>(), y.trim().parse::<i32>())))
@@ -1002,6 +1008,7 @@ impl Running {
                         actions.push(Action::Dock(browser.active_index(), side));
                     },
                     Some(("ui", "quickopen")) => state.quick_open_now(),
+                    Some(("ui", "about")) => state.about_open = true,
                     Some(("ui", "compare")) => state.compare_with_first_other(browser),
                     Some(("ui", "newtext")) => browser.open_editor(Editor::empty(browser.next_id())),
                     Some(("sleep", millis)) => {
@@ -1602,4 +1609,10 @@ fn command_wants_completion(text: &str) -> bool {
 
 fn start_path_for_restore(start: Option<&str>) -> Option<PathBuf> {
     start.map(PathBuf::from).filter(|path| path.is_file())
+}
+
+fn window_icon() -> Option<winit::window::Icon> {
+    let rgba = image::load_from_memory(include_bytes!("../assets/icons/mimir-256.png")).ok()?.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    winit::window::Icon::from_rgba(rgba.into_raw(), width, height).ok()
 }
