@@ -3,6 +3,7 @@
 
 use egui::RichText;
 
+use crate::comm::{Comm, Page};
 use crate::remote::{Form, FormAction, Profile, Protocol, Question};
 use crate::termio::{self, Link, Output};
 use crate::termview::Screen;
@@ -24,10 +25,12 @@ pub struct Terminal {
     screen: Screen,
     status: Status,
     question: Option<Question>,
-    hex_column: usize,
     setup_error: Option<String>,
     copy: Option<String>,
     pending: bool,
+    comm: Option<Box<Comm>>,
+    page: Option<Box<Page>>,
+    pub opens: Vec<Profile>,
 }
 
 impl Terminal {
@@ -43,10 +46,12 @@ impl Terminal {
             screen: Screen::new(id),
             status: Status::Setup,
             question: None,
-            hex_column: 0,
             setup_error: None,
             copy: None,
             pending: false,
+            comm: None,
+            page: None,
+            opens: Vec::new(),
         };
         if let Some(password) = password {
             terminal.form.password = password;
@@ -66,8 +71,18 @@ impl Terminal {
         let password = Some(std::mem::take(&mut self.form.password)).filter(|password| !password.is_empty()).or_else(|| self.password.clone());
         self.password = password.clone();
         self.screen = Screen::new(self.id);
-        self.hex_column = 0;
         self.question = None;
+        if Comm::applies(profile.protocol) {
+            let key = crate::comm::host_key(&profile);
+            if self.comm.as_ref().is_none_or(|comm| comm.key != key) {
+                self.comm = Some(Box::new(Comm::new(self.id, &profile, password.clone())));
+            }
+            if let Some(comm) = self.comm.as_mut() {
+                comm.connecting();
+            }
+        } else {
+            self.comm = None;
+        }
         self.status = Status::Connecting(format!("Connecting to {}...", profile.label()));
         self.link = None;
         self.pending = true;
@@ -83,6 +98,9 @@ impl Terminal {
     }
 
     pub fn label(&self) -> String {
+        if let Some(page) = &self.page {
+            return page.label();
+        }
         match (&self.status, &self.profile) {
             (Status::Setup, _) | (_, None) => "New Terminal".into(),
             (_, Some(profile)) => {
@@ -96,6 +114,9 @@ impl Terminal {
     }
 
     pub fn address(&self) -> String {
+        if let Some(page) = &self.page {
+            return page.address();
+        }
         self.profile.as_ref().map(|profile| profile.address()).unwrap_or_default()
     }
 
@@ -113,28 +134,22 @@ impl Terminal {
     }
 
     pub fn claim_keys(&mut self, ctx: &egui::Context) {
-        if matches!(self.status, Status::Connected | Status::Connecting(_)) && self.question.is_none() {
+        let hex_view = self.comm.as_ref().is_some_and(|comm| comm.view == crate::comm::View::Hex);
+        if self.page.is_none() && !hex_view && matches!(self.status, Status::Connected | Status::Connecting(_)) && self.question.is_none() {
             self.screen.claim_keys(ctx);
         }
-    }
-
-    fn hex(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(bytes.len() * 3);
-        for byte in bytes {
-            out.extend_from_slice(format!("{byte:02X} ").as_bytes());
-            self.hex_column += 1;
-            if self.hex_column == 16 {
-                out.extend_from_slice(b"\r\n");
-                self.hex_column = 0;
-            }
-        }
-        out
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
         let mut changed = false;
         let mut budget = 8 * 1024 * 1024usize;
-        let hex = self.profile.as_ref().is_some_and(|profile| profile.hex && matches!(profile.protocol, Protocol::Serial | Protocol::Raw));
+        if let Some(page) = self.page.as_mut() {
+            for device in page.take_opens() {
+                let mut profile = Profile::new(Protocol::Serial);
+                profile.device = device;
+                self.opens.push(profile);
+            }
+        }
         loop {
             let Some(link) = self.link.as_ref() else {
                 break;
@@ -146,14 +161,22 @@ impl Terminal {
             changed = true;
             match message {
                 Output::Status(text) => self.status = Status::Connecting(text),
-                Output::Connected => self.status = Status::Connected,
+                Output::Connected => {
+                    self.status = Status::Connected;
+                    if let Some(comm) = self.comm.as_mut() {
+                        comm.connected = true;
+                    }
+                },
                 Output::Data(bytes) => {
                     budget = budget.saturating_sub(bytes.len());
-                    if hex {
-                        let text = self.hex(&bytes);
-                        self.screen.feed(&text);
-                    } else {
-                        self.screen.feed(&bytes);
+                    self.screen.feed(&bytes);
+                },
+                Output::Comm(event) => {
+                    if let crate::commlink::Event::Rx(bytes, _) = &event {
+                        budget = budget.saturating_sub(bytes.len());
+                    }
+                    if let Some(comm) = self.comm.as_mut() {
+                        comm.event(event, &mut self.screen);
                     }
                 },
                 Output::Ask(question) => self.question = Some(question),
@@ -165,6 +188,9 @@ impl Terminal {
                     self.status = Status::Closed(error);
                     self.question = None;
                     self.link = None;
+                    if let Some(comm) = self.comm.as_mut() {
+                        comm.connected = false;
+                    }
                 },
             }
             if budget == 0 {
@@ -175,6 +201,9 @@ impl Terminal {
         let (writes, copy) = self.screen.take_writes();
         if let Some(link) = self.link.as_ref() {
             link.send(writes);
+        }
+        if let Some(comm) = self.comm.as_mut() {
+            comm.pump(self.link.as_ref(), ctx);
         }
         if copy.is_some() {
             self.copy = copy;
@@ -187,11 +216,19 @@ impl Terminal {
         if let Some(text) = self.copy.take() {
             ui.ctx().copy_text(text);
         }
+        if let Some(page) = self.page.as_mut() {
+            page.show(ui);
+            return;
+        }
         if matches!(self.status, Status::Setup) {
             let error = self.setup_error.clone();
-            if let Some(FormAction::Connect) = self.form.show(ui, error.as_deref()) {
-                self.setup_error = None;
-                self.connect();
+            match self.form.show(ui, error.as_deref()) {
+                Some(FormAction::Connect) => {
+                    self.setup_error = None;
+                    self.connect();
+                },
+                Some(FormAction::Tool(name)) => self.open_page(&name),
+                None => {},
             }
             return;
         }
@@ -266,19 +303,59 @@ impl Terminal {
             }
             return;
         }
-        let output = self.screen.show(ui, dark);
+        let output = match self.comm.as_mut() {
+            Some(comm) => comm.show(ui, &mut self.screen, dark),
+            None => Some(self.screen.show(ui, dark)),
+        };
         if self.pending {
             self.pending = false;
             if let Some(profile) = self.profile.as_ref() {
-                self.link = Some(termio::start(profile, self.password.clone(), self.screen.size()));
+                self.link = Some(match self.comm.as_ref() {
+                    Some(comm) => termio::start_comm(profile, self.screen.size(), comm.setup()),
+                    None => termio::start(profile, self.password.clone(), self.screen.size()),
+                });
             }
             return;
         }
+        let Some(output) = output else {
+            return;
+        };
         if let Some(link) = self.link.as_ref() {
             if let Some(size) = output.resize {
                 link.resize(size);
             }
-            link.send(output.bytes);
+            let bytes = match self.comm.as_mut() {
+                Some(comm) => comm.typed(&output.bytes, &mut self.screen),
+                None => output.bytes,
+            };
+            link.send(bytes);
+        }
+    }
+
+    pub fn open_page(&mut self, name: &str) {
+        let (kind, argument) = name.split_once(' ').unwrap_or((name, ""));
+        self.page = match kind {
+            "usb" => Some(Box::new(Page::Usb(crate::usbmap::UsbMap::default()))),
+            "ports" => Some(Box::new(Page::Ports(crate::vport::Ports::default()))),
+            "hex" => {
+                let path = if argument.is_empty() { rfd::FileDialog::new().set_title("Open in Hex Editor").pick_file() } else { Some(std::path::PathBuf::from(argument)) };
+                path.map(|path| Box::new(Page::Hex(Box::new(crate::hexedit::HexEditor::open(self.id, &path)))))
+            },
+            _ => None,
+        };
+    }
+
+    pub fn test(&mut self, command: &str) -> Result<String, String> {
+        if let Some(page) = command.strip_prefix("page ") {
+            self.open_page(page);
+            return Ok(String::new());
+        }
+        if command == "status" {
+            return Ok(self.comm.as_ref().map(|comm| comm.status_line()).unwrap_or_default());
+        }
+        match self.comm.as_mut() {
+            Some(comm) => comm.test(command).map(|_| String::new()),
+            None => Err("this tab has no serial or Telnet connection".into()),
         }
     }
 }

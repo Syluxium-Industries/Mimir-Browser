@@ -8,13 +8,11 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use russh::{ChannelMsg, Disconnect};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
-use crate::remote::{self, Ask, Asker, Flow, Parity, Profile, Protocol, Question};
+use crate::remote::{self, Ask, Asker, Profile, Protocol, Question};
 use crate::ssh;
-use crate::telnet::Telnet;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Size {
@@ -35,13 +33,14 @@ pub enum Output {
     Data(Vec<u8>),
     Ask(Question),
     Closed(Option<String>),
+    Comm(crate::commlink::Event),
 }
 
 #[derive(Clone)]
-struct Out(mpsc::Sender<Output>);
+pub struct Out(mpsc::Sender<Output>);
 
 impl Out {
-    fn send(&self, output: Output) {
+    pub fn send(&self, output: Output) {
         let _ = self.0.send(output);
         remote::wake();
     }
@@ -61,6 +60,7 @@ pub struct Link {
     pub output: mpsc::Receiver<Output>,
     stop: Arc<AtomicBool>,
     killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
+    control: Option<UnboundedSender<crate::commlink::Control>>,
 }
 
 impl Link {
@@ -72,6 +72,13 @@ impl Link {
 
     pub fn resize(&self, size: Size) {
         let _ = self.input.send(Input::Resize(size));
+    }
+
+    pub fn control(&self, command: crate::commlink::Control) {
+        if let Some(control) = self.control.as_ref() {
+            let _ = control.send(command);
+            let _ = self.input.send(Input::Bytes(Vec::new()));
+        }
     }
 }
 
@@ -95,14 +102,26 @@ pub fn start(profile: &Profile, password: Option<String>, size: Size) -> Link {
         Protocol::Ssh | Protocol::Sftp => {
             remote::runtime().spawn(run_ssh(profile, password, size, input_rx, out));
         },
-        Protocol::Telnet | Protocol::Raw => {
-            remote::runtime().spawn(run_tcp(profile, size, input_rx, out));
-        },
-        Protocol::Serial => run_serial(profile, input_rx, out, stop.clone()),
+        Protocol::Telnet | Protocol::Raw | Protocol::Serial => return start_comm(&profile, size, crate::commlink::Setup::default()),
         Protocol::Local => killer = run_local(size, input_rx, out),
         Protocol::Ftp | Protocol::Ftps => out.send(Output::Closed(Some("FTP is a file transfer protocol. Open it in a File Transfer tab.".into()))),
     }
-    Link { input, output, stop, killer }
+    Link { input, output, stop, killer, control: None }
+}
+
+pub fn start_comm(profile: &Profile, size: Size, setup: crate::commlink::Setup) -> Link {
+    let (input, input_rx) = unbounded_channel();
+    let (control, control_rx) = unbounded_channel();
+    let (output_tx, output) = mpsc::channel();
+    let out = Out(output_tx);
+    let stop = Arc::new(AtomicBool::new(false));
+    let profile = profile.clone();
+    if profile.protocol == Protocol::Serial {
+        crate::commlink::run_serial(profile, setup, input_rx, control_rx, out, stop.clone());
+    } else {
+        remote::runtime().spawn(crate::commlink::run_tcp(profile, size, setup, input_rx, control_rx, out));
+    }
+    Link { input, output, stop, killer: None, control: Some(control) }
 }
 
 async fn run_ssh(profile: Profile, password: Option<String>, size: Size, mut input: UnboundedReceiver<Input>, out: Out) {
@@ -150,205 +169,6 @@ async fn ssh_shell(handle: &russh::client::Handle<ssh::Client>, size: Size, inpu
             },
         }
     }
-}
-
-fn translate_enter(bytes: &[u8], enter: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for &byte in bytes {
-        if byte == b'\r' {
-            out.extend_from_slice(enter);
-        } else {
-            out.push(byte);
-        }
-    }
-    out
-}
-
-fn echo_of(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for &byte in bytes {
-        match byte {
-            b'\r' => out.extend_from_slice(b"\r\n"),
-            0x7f | 0x08 => out.extend_from_slice(b"\x08 \x08"),
-            _ => out.push(byte),
-        }
-    }
-    out
-}
-
-async fn run_tcp(profile: Profile, size: Size, mut input: UnboundedReceiver<Input>, out: Out) {
-    let host = profile.host.trim().to_string();
-    let label = format!("{host}:{}", profile.port);
-    out.send(Output::Status(format!("Connecting to {label}...")));
-    let stream = match tokio::time::timeout(Duration::from_secs(30), tokio::net::TcpStream::connect((host.as_str(), profile.port))).await {
-        Err(_) => {
-            out.send(Output::Closed(Some(format!("{label} did not answer in time."))));
-            return;
-        },
-        Ok(Err(error)) => {
-            let text = if error.kind() == std::io::ErrorKind::ConnectionRefused {
-                format!("{label} refused the connection.")
-            } else {
-                format!("Could not connect to {label}: {error}")
-            };
-            out.send(Output::Closed(Some(text)));
-            return;
-        },
-        Ok(Ok(stream)) => stream,
-    };
-    let _ = stream.set_nodelay(true);
-    let (mut reader, mut writer) = stream.into_split();
-    let telnet_mode = profile.protocol == Protocol::Telnet;
-    let mut telnet = Telnet::new(size.cols, size.rows);
-    if telnet_mode {
-        let hello = telnet.start();
-        if writer.write_all(&hello).await.is_err() {
-            out.send(Output::Closed(Some("The connection closed right away.".into())));
-            return;
-        }
-    }
-    out.send(Output::Connected);
-    let mut buffer = vec![0u8; 16384];
-    let result: Result<(), String> = loop {
-        tokio::select! {
-            read = reader.read(&mut buffer) => match read {
-                Ok(0) => break Ok(()),
-                Ok(count) => {
-                    if telnet_mode {
-                        let mut data = Vec::new();
-                        let mut reply = Vec::new();
-                        telnet.receive(&buffer[..count], &mut data, &mut reply);
-                        if !reply.is_empty() && writer.write_all(&reply).await.is_err() {
-                            break Ok(());
-                        }
-                        if !data.is_empty() {
-                            out.send(Output::Data(data));
-                        }
-                    } else {
-                        out.send(Output::Data(buffer[..count].to_vec()));
-                    }
-                },
-                Err(error) => break Err(error.to_string()),
-            },
-            message = input.recv() => match message {
-                Some(Input::Bytes(bytes)) => {
-                    let (wire, echo) = if telnet_mode {
-                        (telnet.encode(&bytes), !telnet.remote_echoes())
-                    } else {
-                        (translate_enter(&bytes, profile.enter.bytes()), profile.echo)
-                    };
-                    if echo {
-                        out.send(Output::Data(echo_of(&bytes)));
-                    }
-                    if let Err(error) = writer.write_all(&wire).await {
-                        break Err(error.to_string());
-                    }
-                },
-                Some(Input::Resize(size)) => {
-                    if telnet_mode {
-                        let message = telnet.resize(size.cols, size.rows);
-                        if !message.is_empty() && writer.write_all(&message).await.is_err() {
-                            break Ok(());
-                        }
-                    }
-                },
-                None => {
-                    let _ = writer.shutdown().await;
-                    return;
-                },
-            },
-        }
-    };
-    out.send(Output::Closed(result.err()));
-}
-
-fn run_serial(profile: Profile, mut input: UnboundedReceiver<Input>, out: Out, stop: Arc<AtomicBool>) {
-    let data_bits = match profile.data_bits {
-        5 => serialport::DataBits::Five,
-        6 => serialport::DataBits::Six,
-        7 => serialport::DataBits::Seven,
-        _ => serialport::DataBits::Eight,
-    };
-    let parity = match profile.parity {
-        Parity::None => serialport::Parity::None,
-        Parity::Even => serialport::Parity::Even,
-        Parity::Odd => serialport::Parity::Odd,
-    };
-    let flow = match profile.flow {
-        Flow::None => serialport::FlowControl::None,
-        Flow::Software => serialport::FlowControl::Software,
-        Flow::Hardware => serialport::FlowControl::Hardware,
-    };
-    let device = profile.device.trim().to_string();
-    let opened = serialport::new(device.clone(), profile.baud)
-        .data_bits(data_bits)
-        .parity(parity)
-        .stop_bits(if profile.stop_bits == 2 { serialport::StopBits::Two } else { serialport::StopBits::One })
-        .flow_control(flow)
-        .timeout(Duration::from_millis(50))
-        .open();
-    let mut port = match opened {
-        Ok(port) => port,
-        Err(error) => {
-            let hint = if matches!(error.kind(), serialport::ErrorKind::Io(std::io::ErrorKind::PermissionDenied)) || error.to_string().contains("ermission") {
-                " Your user may need to be in the dialout or uucp group."
-            } else {
-                ""
-            };
-            out.send(Output::Closed(Some(format!("Could not open {device}: {error}.{hint}"))));
-            return;
-        },
-    };
-    let mut writer = match port.try_clone() {
-        Ok(writer) => writer,
-        Err(error) => {
-            out.send(Output::Closed(Some(format!("Could not use {device}: {error}"))));
-            return;
-        },
-    };
-    out.send(Output::Connected);
-    let reader_out = out.clone();
-    let reader_stop = stop.clone();
-    let _ = std::thread::Builder::new().name("mimir-serial-read".into()).spawn(move || {
-        let mut buffer = vec![0u8; 4096];
-        loop {
-            if reader_stop.load(Ordering::SeqCst) {
-                return;
-            }
-            match port.read(&mut buffer) {
-                Ok(0) => {},
-                Ok(count) => reader_out.send(Output::Data(buffer[..count].to_vec())),
-                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {},
-                Err(error) => {
-                    if !reader_stop.swap(true, Ordering::SeqCst) {
-                        reader_out.send(Output::Closed(Some(format!("The serial port stopped working: {error}"))));
-                    }
-                    return;
-                },
-            }
-        }
-    });
-    let enter = profile.enter.bytes().to_vec();
-    let echo = profile.echo;
-    let _ = std::thread::Builder::new().name("mimir-serial-write".into()).spawn(move || {
-        while let Some(message) = input.blocking_recv() {
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            if let Input::Bytes(bytes) = message {
-                if echo {
-                    out.send(Output::Data(echo_of(&bytes)));
-                }
-                if let Err(error) = writer.write_all(&translate_enter(&bytes, &enter)) {
-                    if !stop.swap(true, Ordering::SeqCst) {
-                        out.send(Output::Closed(Some(format!("Could not write to the serial port: {error}"))));
-                    }
-                    return;
-                }
-            }
-        }
-        stop.store(true, Ordering::SeqCst);
-    });
 }
 
 fn run_local(size: Size, mut input: UnboundedReceiver<Input>, out: Out) -> Option<Box<dyn portable_pty::ChildKiller + Send + Sync>> {

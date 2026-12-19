@@ -598,6 +598,7 @@ pub struct Form {
 
 pub enum FormAction {
     Connect,
+    Tool(String),
 }
 
 const BAUDS: [u32; 15] = [300, 1200, 2400, 4800, 9600, 14_400, 19_200, 38_400, 57_600, 115_200, 230_400, 460_800, 921_600, 1_000_000, 2_000_000];
@@ -766,9 +767,23 @@ impl Form {
                     }
                     ui.add_space(6.0);
                     ui.label(RichText::new("Passwords are never saved. Mimir asks for them when it connects.").small().weak());
+                    if !self.files {
+                        ui.add_space(14.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Tools").weak());
+                            for (label, name) in [("Hex Editor...", "hex"), ("USB Map", "usb"), ("Virtual Serial Ports", "ports")] {
+                                if ui.button(label).clicked() {
+                                    action = Some(FormAction::Tool(name.into()));
+                                }
+                            }
+                        });
+                    }
                 });
             });
         });
+        if matches!(action, Some(FormAction::Tool(_))) {
+            return action;
+        }
         if action.is_some() && self.profile.protocol.networked() && self.profile.host.trim().is_empty() {
             self.message = Some("Enter a host name or address first.".into());
             return None;
@@ -941,7 +956,7 @@ impl Form {
                 ui.label("");
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut profile.echo, "Local echo");
-                    ui.checkbox(&mut profile.hex, "Show received bytes as hex");
+                    ui.checkbox(&mut profile.hex, "Start in the hex view");
                 });
                 ui.end_row();
             }

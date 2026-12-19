@@ -1025,6 +1025,15 @@ impl Running {
                         };
                         actions.push(Action::Dock(browser.active_index(), side));
                     },
+                    Some(("comm", command)) => {
+                        if let Some(mut terminal) = browser.active_terminal() {
+                            match terminal.test(command) {
+                                Ok(text) if !text.is_empty() => eprintln!("comm: {text}"),
+                                Ok(_) => {},
+                                Err(error) => eprintln!("comm error: {error}"),
+                            }
+                        }
+                    },
                     Some(("ui", "quickopen")) => state.quick_open_now(),
                     Some(("ui", "about")) => state.about_open = true,
                     Some(("ui", "compare")) => state.compare_with_first_other(browser),
