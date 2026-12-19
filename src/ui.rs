@@ -25,6 +25,7 @@ pub enum Action {
     CloseDock(browser::Side),
     SaveDock(browser::Side),
     DockNav(browser::Side, i8),
+    MoveTab(usize, usize),
     SaveAndClose(usize),
     OpenInBrowser,
     Activate(usize),
@@ -125,6 +126,9 @@ pub struct UiState {
     quick_open: Option<crate::workspace::QuickOpen>,
     split: Option<Split>,
     pub dock_focus: Option<browser::Side>,
+    dragging: Option<Dragged>,
+    tab_strip: Option<egui::Rect>,
+    tab_rects: Vec<egui::Rect>,
     pub page_origin: Option<egui::Pos2>,
     dock_rects: Vec<(browser::Side, egui::Rect)>,
     pub dock_web_rects: Vec<(browser::Side, egui::Rect)>,
@@ -133,6 +137,111 @@ pub struct UiState {
     suggest_index: Option<usize>,
     suggest_rect: Option<egui::Rect>,
     private_styled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Dragged {
+    Tab(usize),
+    Dock(browser::Side),
+}
+
+fn drop_zone(area: egui::Rect, pointer: egui::Pos2) -> Option<browser::Side> {
+    if !area.contains(pointer) {
+        return None;
+    }
+    let width = area.width();
+    let height = area.height();
+    if pointer.x < area.left() + width * 0.28 {
+        Some(browser::Side::Left)
+    } else if pointer.x > area.right() - width * 0.28 {
+        Some(browser::Side::Right)
+    } else if pointer.y > area.bottom() - height * 0.38 {
+        Some(browser::Side::Bottom)
+    } else {
+        None
+    }
+}
+
+fn zone_rect(area: egui::Rect, side: browser::Side) -> egui::Rect {
+    let width = area.width();
+    let height = area.height();
+    match side {
+        browser::Side::Left => egui::Rect::from_min_max(area.min, egui::pos2(area.left() + width * 0.42, area.bottom())),
+        browser::Side::Right => egui::Rect::from_min_max(egui::pos2(area.right() - width * 0.42, area.top()), area.max),
+        browser::Side::Bottom => egui::Rect::from_min_max(egui::pos2(area.left(), area.bottom() - height * 0.38), area.max),
+    }
+}
+
+fn handle_drag(ctx: &Context, browser: &Browser, state: &mut UiState, actions: &mut Vec<Action>, labels: &[browser::TabInfo]) {
+    let Some(dragged) = state.dragging else {
+        return;
+    };
+    let (pointer, down) = ctx.input(|input| (input.pointer.latest_pos(), input.pointer.any_down()));
+    let Some(pointer) = pointer else {
+        state.dragging = None;
+        return;
+    };
+    let screen = ctx.content_rect();
+    let top = state.tab_strip.map(|strip| strip.bottom()).unwrap_or(screen.top()).max(state.page_origin.map(|origin| origin.y).unwrap_or(screen.top()));
+    let area = egui::Rect::from_min_max(egui::pos2(screen.left(), top), screen.max);
+    let dockable = match dragged {
+        Dragged::Tab(index) => browser.dockable(index),
+        Dragged::Dock(_) => true,
+    };
+    let over_strip = state.tab_strip.is_some_and(|strip| strip.expand2(egui::vec2(0.0, 12.0)).contains(pointer));
+    let zone = if dockable && !over_strip { drop_zone(area, pointer) } else { None };
+    let target = state.tab_rects.iter().filter(|rect| rect.center().x < pointer.x).count();
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("mimir-drag")));
+    let accent = ctx.global_style().visuals.selection.bg_fill;
+    if dockable && !over_strip {
+        for side in [browser::Side::Left, browser::Side::Right, browser::Side::Bottom] {
+            let rect = zone_rect(area, side).shrink(6.0);
+            let hot = zone == Some(side);
+            painter.rect_filled(rect, 8.0, accent.gamma_multiply(if hot { 0.32 } else { 0.08 }));
+            painter.rect_stroke(rect, 8.0, egui::Stroke::new(if hot { 2.0 } else { 1.0 }, accent.gamma_multiply(if hot { 1.0 } else { 0.5 })), egui::StrokeKind::Inside);
+            if hot {
+                painter.text(rect.center(), egui::Align2::CENTER_CENTER, format!("Dock {}", side.name().to_lowercase()), egui::FontId::proportional(18.0), egui::Color32::WHITE);
+            }
+        }
+    }
+    if over_strip {
+        let x = state.tab_rects.get(target).map(|rect| rect.left() - 1.0).or_else(|| state.tab_rects.last().map(|rect| rect.right() + 1.0));
+        if let (Some(x), Some(strip)) = (x, state.tab_strip) {
+            painter.line_segment([egui::pos2(x, strip.top() + 4.0), egui::pos2(x, strip.bottom() - 4.0)], egui::Stroke::new(3.0, accent));
+        }
+    }
+    let label = match dragged {
+        Dragged::Tab(index) => labels.get(index).map(|info| info.label.trim_start_matches("● ").to_string()).unwrap_or_default(),
+        Dragged::Dock(side) => browser.dock_label(side).trim_start_matches("● ").to_string(),
+    };
+    let ghost = egui::Rect::from_min_size(pointer + egui::vec2(12.0, 10.0), egui::vec2(190.0, 26.0));
+    painter.rect_filled(ghost, 6.0, ctx.global_style().visuals.window_fill.gamma_multiply(0.95));
+    painter.rect_stroke(ghost, 6.0, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+    painter.text(ghost.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, truncate(&label, 24), egui::FontId::proportional(13.0), ctx.global_style().visuals.text_color());
+    ctx.request_repaint();
+    if down {
+        return;
+    }
+    state.dragging = None;
+    match dragged {
+        Dragged::Tab(index) => {
+            if over_strip {
+                let to = if index < target { target - 1 } else { target };
+                if to != index {
+                    actions.push(Action::MoveTab(index, to));
+                }
+            } else if let Some(side) = zone {
+                actions.push(Action::Dock(index, side));
+            }
+        },
+        Dragged::Dock(side) => {
+            if over_strip {
+                actions.push(Action::Undock(side));
+            } else if let Some(zone) = zone.filter(|zone| *zone != side) {
+                actions.push(Action::MoveDock(side, zone));
+            }
+        },
+    }
 }
 
 struct Split {
@@ -408,7 +517,7 @@ enum TabClick {
 }
 
 fn tab_widget(ui: &mut egui::Ui, label: &str, loading: bool, selected: bool, chromium: bool) -> (TabClick, egui::Response) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(200.0, 30.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(200.0, 30.0), egui::Sense::click_and_drag());
     let close_rect = egui::Rect::from_center_size(rect.right_center() - egui::vec2(16.0, 0.0), egui::vec2(20.0, 20.0));
     let over_close = ui.input(|input| input.pointer.hover_pos()).is_some_and(|pos| close_rect.contains(pos));
     let visuals = ui.style().visuals.clone();
@@ -1749,6 +1858,24 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         (!state.settings.download_dir.trim().is_empty()).then(|| std::path::PathBuf::from(state.settings.download_dir.trim())),
         state.settings.ask_downloads,
     );
+    if let Some(side) = browser.dock_shown.take() {
+        state.dock_focus = Some(side);
+    }
+    if let Some(pos) = ctx.input(|input| input.pointer.any_pressed().then(|| input.pointer.interact_pos()).flatten()) {
+        let in_dock = state.dock_rects.iter().find(|(_, rect)| rect.contains(pos)).map(|(side, _)| *side);
+        let content_top = state.page_origin.map(|origin| origin.y).unwrap_or(f32::MAX);
+        if in_dock.is_some() || pos.y >= content_top {
+            state.dock_focus = in_dock;
+        }
+    }
+    if state.dock_focus.is_some_and(|side| !browser.dock_sides().contains(&side)) {
+        state.dock_focus = None;
+    }
+    let previous_focus = browser.web_focus.get();
+    browser.web_focus.set(state.dock_focus.filter(|side| browser.dock_is_web(*side)));
+    if previous_focus != browser.web_focus.get() {
+        state.editing = false;
+    }
     let page = browser.page_state();
     if let Some(url) = page.url.clone() {
         state.last_page = Some(url.to_string());
@@ -1762,15 +1889,6 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         .unwrap_or((false, false));
     let can_back = page.can_back;
     let can_forward = page.can_forward;
-    if let Some(side) = browser.dock_shown.take() {
-        state.dock_focus = Some(side);
-    }
-    if let Some(pos) = ctx.input(|input| input.pointer.any_pressed().then(|| input.pointer.interact_pos()).flatten()) {
-        state.dock_focus = state.dock_rects.iter().find(|(_, rect)| rect.contains(pos)).map(|(side, _)| *side);
-    }
-    if state.dock_focus.is_some_and(|side| !browser.dock_sides().contains(&side)) {
-        state.dock_focus = None;
-    }
     let dock_editor_focused = state.dock_focus.is_some_and(|side| browser.dock_editor(side).is_some());
     for side in browser.dock_sides() {
         if let Some(mut terminal) = browser.dock_terminal(side) {
@@ -2475,6 +2593,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     for &bar in order {
         match bar {
             0 => {
+            let mut tab_rects: Vec<egui::Rect> = Vec::new();
             let tabs = Panel::top("tabs").show(root, |ui| {
                 ui.add_space(4.0);
                 egui::ScrollArea::horizontal().show(ui, |ui| {
@@ -2483,6 +2602,10 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         let count = infos.len();
                         for (index, info) in infos.iter().enumerate() {
                             let (click, response) = tab_widget(ui, &info.label, info.loading, index == active_index, info.chromium);
+                            if response.drag_started() {
+                                state.dragging = Some(Dragged::Tab(index));
+                            }
+                            tab_rects.push(response.rect);
                             match click {
                                 TabClick::Select => actions.push(Action::Activate(index)),
                                 TabClick::Close => request_close(browser, state, &mut actions, index),
@@ -2552,6 +2675,8 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 });
             });
                         top = top.max(tabs.response.rect.max.y);
+                        state.tab_strip = Some(tabs.response.rect);
+                        state.tab_rects = tab_rects;
             },
             1 => {
             let toolbar = Panel::top("toolbar").show(root, |ui| {
@@ -2614,6 +2739,11 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     }
                     let zoom = page.zoom;
                     let zoom_width = if (zoom - 1.0).abs() > 0.001 { 58.0 } else { 0.0 };
+                    if let Some(side) = browser.focus_side() {
+                        let badge = format!("{} pane", side.name());
+                        ui.label(RichText::new(badge).small().strong().color(ui.visuals().selection.bg_fill))
+                            .on_hover_text("The address bar and buttons control the selected pane. Click the main page to control it instead.");
+                    }
                     let field = ui.add_sized(
                         [ui.available_width() - if state.settings.show_star { 36.0 } else { 0.0 } - if download_items.is_empty() { 0.0 } else { 36.0 } - zoom_width, 26.0],
                         egui::TextEdit::singleline(&mut state.location)
@@ -2850,9 +2980,18 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         };
         let mut request = None;
         let mut web_rect = None;
+        let mut header_drag = false;
         let shown = panel.show(root, |ui| {
             let header = ui.horizontal(|ui| {
-                ui.label(RichText::new(label.trim_start_matches("● ")).small().strong());
+                let handle = ui
+                    .add(egui::Label::new(RichText::new(format!("{}   ", label.trim_start_matches("● "))).small().strong()).sense(egui::Sense::drag()))
+                    .on_hover_text("Drag to another side, or onto the tab bar to make it a tab again");
+                if handle.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                if handle.drag_started() {
+                    header_drag = true;
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Close").on_hover_text("Close this pane").clicked() {
                         actions.push(Action::CloseDock(side));
@@ -2909,6 +3048,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             }
         });
         state.dock_rects.push((side, shown.response.rect));
+        if header_drag {
+            state.dragging = Some(Dragged::Dock(side));
+        }
         if let Some(rect) = web_rect {
             state.dock_web_rects.push((side, rect));
         }
@@ -3089,6 +3231,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     }
 
     draw_controls(ctx, browser, top, state.page_origin.map(|origin| origin.x).unwrap_or(0.0));
+    handle_drag(ctx, browser, state, &mut actions, &infos);
     draw_page_menu(ctx, browser, top, state, &mut actions, active_index);
     match download_anchor {
         Some(anchor) if state.downloads_open => draw_downloads_popup(ctx, state, &mut actions, anchor),

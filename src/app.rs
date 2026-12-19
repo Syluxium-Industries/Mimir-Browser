@@ -1335,6 +1335,7 @@ impl Running {
                     browser.dock(index, side, surface);
                 },
                 Action::DockNav(side, step) => browser.dock_navigate(side, step),
+                Action::MoveTab(from, to) => browser.move_tab(from, to),
                 Action::Undock(side) => {
                     browser.undock(side);
                     state.dock_focus = None;
@@ -1458,8 +1459,10 @@ impl Running {
                     browser.load_active(state.settings.home_url());
                 },
                 Action::ToggleBookmark(index) => {
-                    if let Some(url) = browser.url_at(index) {
-                        if let Err(error) = state.bookmarks.toggle(browser.title_at(index), url) {
+                    let focused = index == browser.active_index() && browser.focus_side().is_some();
+                    let target = if focused { browser.page_state().url.map(|url| (browser.focused_title(), url)) } else { browser.url_at(index).map(|url| (browser.title_at(index), url)) };
+                    if let Some((title, url)) = target {
+                        if let Err(error) = state.bookmarks.toggle(title, url) {
                             state.notice = Some(format!("Could not save bookmarks: {error}"));
                         }
                     }

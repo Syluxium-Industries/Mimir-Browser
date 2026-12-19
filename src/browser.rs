@@ -235,6 +235,7 @@ pub struct Browser {
     pub page_menu: RefCell<Option<PendingMenu>>,
     pub docks: RefCell<Vec<Docked>>,
     pub dock_shown: Cell<Option<Side>>,
+    pub web_focus: Cell<Option<Side>>,
     fullscreen_request: Cell<Option<bool>>,
     pub page_fullscreen: Cell<bool>,
     page_dark: Cell<Option<bool>>,
@@ -279,6 +280,7 @@ impl Browser {
             page_menu: RefCell::new(None),
             docks: RefCell::new(Vec::new()),
             dock_shown: Cell::new(None),
+            web_focus: Cell::new(None),
             fullscreen_request: Cell::new(None),
             page_fullscreen: Cell::new(false),
             page_dark: Cell::new(None),
@@ -660,7 +662,52 @@ impl Browser {
         self.activate(index);
     }
 
+    pub fn focus_side(&self) -> Option<Side> {
+        self.web_focus.get().filter(|side| self.dock_is_web(*side))
+    }
+
+    pub fn focused_title(&self) -> String {
+        match self.focus_side() {
+            Some(side) => self.dock_label(side),
+            None => self.title_at(self.active.get()),
+        }
+    }
+
+    pub fn move_tab(&self, from: usize, to: usize) {
+        let mut tabs = self.tabs.borrow_mut();
+        if from >= tabs.len() || from == to {
+            return;
+        }
+        let active = self.active.get();
+        let tab = tabs.remove(from);
+        let to = to.min(tabs.len());
+        tabs.insert(to, tab);
+        let new_active = if active == from {
+            to
+        } else if from < active && to >= active {
+            active - 1
+        } else if from > active && to <= active {
+            active + 1
+        } else {
+            active
+        };
+        drop(tabs);
+        self.active.set(new_active);
+        self.window.request_redraw();
+    }
+
     pub fn load_active(&self, url: Url) {
+        if let Some(side) = self.focus_side() {
+            if let Some((webview, _)) = self.dock_web(side) {
+                webview.load(url);
+                webview.set_focused(true);
+            } else if let Some(page) = self.dock_chromium(side) {
+                page.load(&url);
+                page.focus();
+            }
+            self.window.request_redraw();
+            return;
+        }
         if self.active_chromium().is_none() && crate::downloads::looks_like_download(&url) {
             crate::downloads::download(url, self.page_state().url);
             return;
@@ -715,6 +762,30 @@ impl Browser {
     }
 
     pub fn page_state(&self) -> PageState {
+        if let Some(side) = self.focus_side() {
+            if let Some((webview, _)) = self.dock_web(side) {
+                return PageState {
+                    url: webview.url().filter(|url| url.as_str() != "about:blank"),
+                    can_back: webview.can_go_back(),
+                    can_forward: webview.can_go_forward(),
+                    loading: is_loading(&webview),
+                    zoom: webview.page_zoom(),
+                    web: true,
+                    chromium: false,
+                };
+            }
+            if let Some(page) = self.dock_chromium(side) {
+                return PageState {
+                    url: page.url().filter(|url| url.as_str() != "about:blank"),
+                    can_back: page.shared.can_back.get(),
+                    can_forward: page.shared.can_forward.get(),
+                    loading: page.shared.loading.get(),
+                    zoom: page.zoom(),
+                    web: true,
+                    chromium: true,
+                };
+            }
+        }
         match self.tabs.borrow().get(self.active.get()).map(|tab| &tab.content) {
             Some(Content::Web(webview)) => PageState {
                 url: webview.url().filter(|url| url.as_str() != "about:blank"),
@@ -739,6 +810,9 @@ impl Browser {
     }
 
     pub fn go_back(&self) {
+        if let Some(side) = self.focus_side() {
+            return self.dock_navigate(side, -1);
+        }
         match self.tabs.borrow().get(self.active.get()).map(|tab| &tab.content) {
             Some(Content::Web(webview)) => {
                 webview.go_back(1);
@@ -749,6 +823,9 @@ impl Browser {
     }
 
     pub fn go_forward(&self) {
+        if let Some(side) = self.focus_side() {
+            return self.dock_navigate(side, 1);
+        }
         match self.tabs.borrow().get(self.active.get()).map(|tab| &tab.content) {
             Some(Content::Web(webview)) => {
                 webview.go_forward(1);
@@ -759,10 +836,19 @@ impl Browser {
     }
 
     pub fn reload_active(&self) {
+        if let Some(side) = self.focus_side() {
+            return self.dock_navigate(side, 0);
+        }
         self.reload_at(self.active.get());
     }
 
     pub fn stop_active(&self) {
+        if let Some(side) = self.focus_side() {
+            if let Some(page) = self.dock_chromium(side) {
+                page.stop();
+            }
+            return;
+        }
         if let Some(page) = self.active_chromium() {
             page.stop();
         }
@@ -1111,7 +1197,12 @@ impl Browser {
         } else {
             ZOOM_STEPS.iter().rev().copied().find(|level| *level < current - 0.001).unwrap_or(current)
         };
-        if let Some(page) = self.active_chromium() {
+        let side = self.focus_side();
+        if let Some(page) = side.and_then(|side| self.dock_chromium(side)) {
+            page.set_zoom(next);
+        } else if let Some((webview, _)) = side.and_then(|side| self.dock_web(side)) {
+            webview.set_page_zoom(next);
+        } else if let Some(page) = self.active_chromium() {
             page.set_zoom(next);
         } else if let Some(webview) = self.active() {
             webview.set_page_zoom(next);
