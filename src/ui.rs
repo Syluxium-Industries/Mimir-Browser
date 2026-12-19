@@ -109,6 +109,7 @@ pub struct UiState {
     pub about_open: bool,
     about_icon: Option<egui::TextureHandle>,
     pub update_bubble: Option<crate::update::Outcome>,
+    seen_url: Option<String>,
     torrent_applied: Option<(bool, bool, Option<u64>)>,
     pub confirm: Option<Confirm>,
     pub notice: Option<String>,
@@ -256,30 +257,33 @@ struct Split {
     compare: bool,
     stamp: (u64, u64, u64, u64),
     changes: usize,
+    anchors: Vec<(usize, usize)>,
 }
 
-fn compare_texts(left: &str, right: &str) -> (std::collections::HashMap<usize, u8>, std::collections::HashMap<usize, u8>, usize) {
+type CompareResult = (std::collections::HashMap<usize, u8>, std::collections::HashMap<usize, u8>, Vec<(usize, usize)>);
+
+fn compare_texts(left: &str, right: &str) -> CompareResult {
     let diff = similar::TextDiff::configure().timeout(std::time::Duration::from_millis(800)).diff_lines(left, right);
     let mut a = std::collections::HashMap::new();
     let mut b = std::collections::HashMap::new();
-    let mut changes = 0;
+    let mut anchors = Vec::new();
     for op in diff.ops() {
         match *op {
             similar::DiffOp::Equal { .. } => {},
-            similar::DiffOp::Delete { old_index, old_len, .. } => {
-                changes += 1;
+            similar::DiffOp::Delete { old_index, old_len, new_index } => {
+                anchors.push((old_index, new_index));
                 for line in old_index..old_index + old_len {
                     a.insert(line, 2);
                 }
             },
-            similar::DiffOp::Insert { new_index, new_len, .. } => {
-                changes += 1;
+            similar::DiffOp::Insert { old_index, new_index, new_len } => {
+                anchors.push((old_index, new_index));
                 for line in new_index..new_index + new_len {
                     b.insert(line, 1);
                 }
             },
             similar::DiffOp::Replace { old_index, old_len, new_index, new_len } => {
-                changes += 1;
+                anchors.push((old_index, new_index));
                 for line in old_index..old_index + old_len {
                     a.insert(line, 3);
                 }
@@ -289,7 +293,7 @@ fn compare_texts(left: &str, right: &str) -> (std::collections::HashMap<usize, u
             },
         }
     }
-    (a, b, changes)
+    (a, b, anchors)
 }
 
 pub struct FindFiles {
@@ -305,7 +309,7 @@ impl UiState {
     pub fn compare_with_first_other(&mut self, browser: &Browser) {
         let active = browser.active_editor().map(|editor| editor.id);
         if let Some((id, _)) = browser.editor_list().into_iter().find(|(id, _)| Some(*id) != active) {
-            self.split = Some(Split { other: id, compare: true, stamp: (0, 0, 0, 0), changes: 0 });
+            self.split = Some(Split { other: id, compare: true, stamp: (0, 0, 0, 0), changes: 0, anchors: Vec::new() });
         }
     }
 
@@ -2140,10 +2144,6 @@ fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<Str
         changed |= ui.checkbox(&mut settings.folder_panel, "Show the folder panel beside text files").changed();
         ui.label(RichText::new("Autosave writes files that already have a name; new files still ask where to save.").small());
 
-        ui.add_space(18.0);
-        ui.label(RichText::new("Developer Tools").strong().size(16.0));
-        ui.add_space(4.0);
-        ui.label(RichText::new(format!("Takes effect after restarting Mimir. Servo then listens on localhost port {} and asks before a connection is allowed. Chromium tabs always have developer tools (F12).", crate::instance::devtools_port())).small());
 
         ui.add_space(18.0);
         ui.label(RichText::new("Updates").strong().size(16.0));
@@ -2753,7 +2753,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         ui.menu_button("Show Beside", |ui| {
                             for (id, title) in &others {
                                 if ui.button(title.trim_start_matches("● ")).clicked() {
-                                    state.split = Some(Split { other: *id, compare: false, stamp: (0, 0, 0, 0), changes: 0 });
+                                    state.split = Some(Split { other: *id, compare: false, stamp: (0, 0, 0, 0), changes: 0, anchors: Vec::new() });
                                     ui.close();
                                 }
                             }
@@ -2761,7 +2761,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         ui.menu_button("Compare With", |ui| {
                             for (id, title) in &others {
                                 if ui.button(title.trim_start_matches("● ")).clicked() {
-                                    state.split = Some(Split { other: *id, compare: true, stamp: (0, 0, 0, 0), changes: 0 });
+                                    state.split = Some(Split { other: *id, compare: true, stamp: (0, 0, 0, 0), changes: 0, anchors: Vec::new() });
                                     ui.close();
                                 }
                             }
@@ -3225,13 +3225,20 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         }
     }
 
-    if !state.editing {
+    let current_url = page.url.as_ref().map(|url| url.to_string());
+    let url_changed = page.web && current_url.is_some() && current_url != state.seen_url;
+    if page.web {
+        state.seen_url = current_url;
+    }
+    if !state.editing || url_changed {
         state.location = if page.web {
             page.url.as_ref().map(browser::display_url).unwrap_or_default()
         } else if let Some(editor) = browser.active_editor() {
             editor.path.as_ref().map(|path| path.display().to_string()).unwrap_or_default()
         } else if let Some(internal) = browser.internal_active() {
             internal.address().to_string()
+        } else if let Some(address) = browser.special_address() {
+            address.to_string()
         } else if let Some(address) = browser.tool_address() {
             address
         } else {
@@ -3436,14 +3443,6 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 header_drag = true;
             }
             let header = ui.horizontal(|ui| {
-                let (grip, _) = ui.allocate_exact_size(egui::vec2(12.0, 18.0), egui::Sense::hover());
-                let dot = ui.visuals().weak_text_color();
-                for row in 0..3 {
-                    for column in 0..2 {
-                        ui.painter().circle_filled(grip.min + egui::vec2(3.5 + column as f32 * 4.5, 5.0 + row as f32 * 4.5), 1.1, dot);
-                    }
-                }
-                ui.label(RichText::new(label.trim_start_matches("● ")).small().strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Close").on_hover_text("Close this pane").clicked() {
                         actions.push(Action::CloseDock(side));
@@ -3467,6 +3466,16 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                             actions.push(Action::MoveDock(side, other));
                         }
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let (grip, _) = ui.allocate_exact_size(egui::vec2(12.0, 18.0), egui::Sense::hover());
+                        let dot = ui.visuals().weak_text_color();
+                        for row in 0..3 {
+                            for column in 0..2 {
+                                ui.painter().circle_filled(grip.min + egui::vec2(3.5 + column as f32 * 4.5, 5.0 + row as f32 * 4.5), 1.1, dot);
+                            }
+                        }
+                        ui.add(egui::Label::new(RichText::new(label.trim_start_matches("● ")).small().strong()).truncate());
+                    });
                 });
             });
             if focused {
@@ -3534,9 +3543,10 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 if let (Some((left_version, left_text)), Some((right_version, right_text))) = (left, right) {
                     let stamp = (active_id, left_version, split.other, right_version);
                     if stamp != split.stamp {
-                        let (a, b, changes) = compare_texts(&left_text, &right_text);
+                        let (a, b, anchors) = compare_texts(&left_text, &right_text);
                         split.stamp = stamp;
-                        split.changes = changes;
+                        split.changes = anchors.len();
+                        split.anchors = anchors;
                         if let Some(mut editor) = browser.active_editor() {
                             editor.view.diff = a;
                         }
@@ -3563,8 +3573,21 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     });
                 });
                 if let Some(forward) = step {
-                    if let Some(mut editor) = browser.active_editor() {
-                        editor.view.next_diff(forward);
+                    let line = browser.active_editor().map(|editor| editor.view.cursor.line).unwrap_or(0);
+                    let target = if forward {
+                        split.anchors.iter().find(|anchor| anchor.0 > line).or_else(|| split.anchors.first())
+                    } else {
+                        split.anchors.iter().rev().find(|anchor| anchor.0 < line).or_else(|| split.anchors.last())
+                    }
+                    .copied();
+                    if let Some((left_line, right_line)) = target {
+                        if let Some(mut editor) = browser.active_editor() {
+                            editor.go_to(left_line, 0, 0);
+                        }
+                        if let Some(mut other) = browser.editor_by_id(split.other) {
+                            other.go_to(right_line, 0, 0);
+                            other.view.focus = false;
+                        }
                     }
                 }
                 if stop {

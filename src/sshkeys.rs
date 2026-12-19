@@ -207,7 +207,7 @@ impl Manager {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
         }
-        egui::Window::new("SSH Keys").id(egui::Id::unique("mimir-ssh-keys")).open(open).collapsible(false).default_width(640.0).show(ctx, |ui| {
+        egui::Window::new("SSH Keys").id(egui::Id::unique("mimir-ssh-keys")).open(open).collapsible(false).default_width(640.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).show(ctx, |ui| {
             ui.label(RichText::new(format!("Keys in {}", ssh_dir().display())).strong());
             egui::ScrollArea::vertical().max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
                 if self.keys.is_empty() {

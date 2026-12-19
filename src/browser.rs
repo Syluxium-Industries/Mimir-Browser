@@ -980,6 +980,14 @@ impl Browser {
         }
     }
 
+    pub fn special_address(&self) -> Option<&'static str> {
+        match self.tabs.borrow().get(self.active.get()).map(|tab| &tab.content) {
+            Some(Content::Settings) => Some("about:settings"),
+            Some(Content::Downloads) => Some("about:downloads"),
+            _ => None,
+        }
+    }
+
     pub fn internal_active(&self) -> Option<Internal> {
         match self.tabs.borrow().get(self.active.get()).map(|tab| &tab.content) {
             Some(Content::Internal(page)) => Some(*page),

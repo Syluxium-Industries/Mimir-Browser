@@ -26,11 +26,12 @@ pub struct Scope {
     pub paused: bool,
     pub lines_seen: u64,
     bits: VecDeque<u8>,
+    named: bool,
 }
 
 impl Default for Scope {
     fn default() -> Self {
-        Self { line: Vec::new(), series: Vec::new(), names: Vec::new(), points: 500, paused: false, lines_seen: 0, bits: VecDeque::new() }
+        Self { line: Vec::new(), series: Vec::new(), names: Vec::new(), points: 500, paused: false, lines_seen: 0, bits: VecDeque::new(), named: false }
     }
 }
 
@@ -96,20 +97,55 @@ impl Scope {
         if values.is_empty() {
             return;
         }
-        self.lines_seen += 1;
-        for (index, (name, value)) in values.into_iter().take(MAX_SERIES).enumerate() {
-            if self.series.len() <= index {
-                self.series.push(VecDeque::new());
-                self.names.push(name.clone().unwrap_or_else(|| format!("Value {}", index + 1)));
+        let named = values.iter().all(|(name, _)| name.is_some());
+        if self.series.is_empty() {
+            self.named = named;
+        } else if named != self.named {
+            return;
+        }
+        if named {
+            let known = values.iter().any(|(name, _)| name.as_ref().is_some_and(|name| self.names.contains(name)));
+            if !self.series.is_empty() && !known {
+                return;
             }
-            if let Some(name) = name {
-                self.names[index] = name;
+            self.lines_seen += 1;
+            for (name, value) in values {
+                let Some(name) = name else {
+                    continue;
+                };
+                let index = match self.names.iter().position(|existing| *existing == name) {
+                    Some(index) => index,
+                    None if self.series.len() < MAX_SERIES => {
+                        self.names.push(name);
+                        self.series.push(VecDeque::new());
+                        self.series.len() - 1
+                    },
+                    None => continue,
+                };
+                self.push_value(index, value);
             }
-            let series = &mut self.series[index];
-            series.push_back(value);
-            while series.len() > self.points.max(10) {
-                series.pop_front();
+        } else {
+            let count = values.len().min(MAX_SERIES);
+            if !self.series.is_empty() && count != self.series.len() {
+                return;
             }
+            self.lines_seen += 1;
+            for (index, (_, value)) in values.into_iter().take(MAX_SERIES).enumerate() {
+                if self.series.len() <= index {
+                    self.series.push(VecDeque::new());
+                    self.names.push(format!("Value {}", index + 1));
+                }
+                self.push_value(index, value);
+            }
+        }
+    }
+
+    fn push_value(&mut self, index: usize, value: f64) {
+        let limit = self.points.max(10);
+        let series = &mut self.series[index];
+        series.push_back(value);
+        while series.len() > limit {
+            series.pop_front();
         }
     }
 

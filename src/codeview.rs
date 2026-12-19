@@ -329,24 +329,6 @@ impl CodeView {
         if pieces.len() == 1 { Pos::new(start.line, start.col + last) } else { Pos::new(start.line + pieces.len() - 1, last) }
     }
 
-    pub fn next_diff(&mut self, forward: bool) -> bool {
-        let line = self.cursor.line;
-        let mut starts: Vec<usize> = self.diff.keys().copied().filter(|line| !self.diff.contains_key(&line.wrapping_sub(1))).collect();
-        starts.sort();
-        let target = if forward {
-            starts.iter().find(|start| **start > line).or_else(|| starts.first()).copied()
-        } else {
-            starts.iter().rev().find(|start| **start < line).or_else(|| starts.last()).copied()
-        };
-        match target {
-            Some(target) => {
-                self.select(Pos::new(target, 0), Pos::new(target, 0));
-                true
-            },
-            None => false,
-        }
-    }
-
     pub fn go_to_bracket(&mut self) -> bool {
         match self.matching_bracket() {
             Some((_, target)) => {

@@ -893,7 +893,8 @@ fn attempt(id: u64, job: &Arc<Job>, generation: u64) -> Result<(), Problem> {
     if !has_progress && !fixed {
         if let Some(name) = found.name.clone() {
             let dir = path_of(id).and_then(|path| path.parent().map(Path::to_path_buf)).unwrap_or_else(folder);
-            let path = unique_path(&dir, &name);
+            let own = path_of(id);
+            let path = unique_path_for(&dir, &name, own.as_deref());
             update(id, |item| {
                 item.name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or(name);
                 item.path = path;
@@ -1345,13 +1346,26 @@ fn reserved() -> Vec<PathBuf> {
 }
 
 pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    unique_path_for(dir, name, None)
+}
+
+fn unique_path_for(dir: &Path, name: &str, own: Option<&Path>) -> PathBuf {
     let taken = reserved();
     let wanted = dir.join(name);
+    if own.is_some_and(|own| own == wanted) {
+        return wanted;
+    }
     let free = |path: &Path| !path.exists() && !partial_path(path).exists() && !taken.iter().any(|existing| existing == path);
     if free(&wanted) {
         return wanted;
     }
-    let (stem, extension) = match name.find('.').filter(|index| *index > 0) {
+    let lower = name.to_lowercase();
+    let double = [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lz", ".tar.lzma"].iter().find(|ending| lower.ends_with(*ending) && lower.len() > ending.len());
+    let split = match double {
+        Some(ending) => Some(name.len() - ending.len()),
+        None => name.rfind('.').filter(|index| *index > 0),
+    };
+    let (stem, extension) = match split {
         Some(index) => (&name[..index], &name[index..]),
         None => (name, ""),
     };

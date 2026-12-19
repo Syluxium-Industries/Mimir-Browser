@@ -228,12 +228,7 @@ impl ApplicationHandler<Wake> for App {
                 ui.notice = Some(error);
                 browser.open_tab(browser::blank());
             }
-        } else if matches!(start.as_deref(), Some("about:settings" | "about:preferences" | "mimir:settings")) {
-            browser.open_settings();
-        } else if matches!(start.as_deref(), Some("about:downloads" | "mimir:downloads")) {
-            browser.open_downloads();
-        } else if let Some(page) = start.as_deref().and_then(browser::Internal::from_address) {
-            browser.open_internal(page);
+        } else if start.as_deref().is_some_and(|text| open_special(&browser, text)) {
         } else if let Some((profile, password)) = start.as_deref().and_then(crate::remote::Profile::from_url) {
             if profile.protocol.is_files() {
                 browser.open_files(Some(profile), password);
@@ -1395,7 +1390,8 @@ impl Running {
                     }
                 },
                 Action::GoNewTab(text) => {
-                    if let Some(url) = browser::address_to_url(&text, &state.settings.search_template()) {
+                    if open_special(browser, &text) {
+                    } else if let Some(url) = browser::address_to_url(&text, &state.settings.search_template()) {
                         browser.open_tab(url);
                     }
                 },
@@ -1541,28 +1537,13 @@ impl Running {
                 Action::Recover => browser.recover_active(),
                 Action::Go(text) => {
                     let path = PathBuf::from(text.trim());
-                    if let Some(page) = match text.trim() {
-                        "about:usb" | "mimir:usb" => Some("usb"),
-                        "about:ports" | "mimir:ports" => Some("ports"),
-                        "about:hex" | "mimir:hex" => Some("hex"),
-                        _ => None,
-                    } {
-                        browser.open_terminal(None, None);
-                        if let Some(mut terminal) = browser.active_terminal() {
-                            terminal.open_page(page);
-                        }
+                    if open_special(browser, &text) {
                     } else if text.trim().starts_with("magnet:") {
                         match url::Url::parse(text.trim()) {
                             Ok(link) if crate::torrent::enabled() => crate::downloads::download(link, None),
                             Ok(_) => state.notice = Some("This is a BitTorrent link. Turn on BitTorrent in Settings > Downloads to open it.".into()),
                             Err(_) => state.notice = Some("That magnet link is not valid.".into()),
                         }
-                    } else if matches!(text.trim(), "about:settings" | "about:preferences" | "mimir:settings") {
-                        browser.open_settings();
-                    } else if matches!(text.trim(), "about:downloads" | "mimir:downloads") {
-                        browser.open_downloads();
-                    } else if let Some(page) = browser::Internal::from_address(&text) {
-                        browser.open_internal(page);
                     } else if let Some((profile, password)) = crate::remote::Profile::from_url(text.trim()) {
                         if profile.protocol.is_files() {
                             browser.open_files(Some(profile), password);
@@ -1742,4 +1723,24 @@ fn window_icon() -> Option<winit::window::Icon> {
     let rgba = image::load_from_memory(include_bytes!("../assets/icons/mimir-256.png")).ok()?.to_rgba8();
     let (width, height) = rgba.dimensions();
     winit::window::Icon::from_rgba(rgba.into_raw(), width, height).ok()
+}
+
+fn open_special(browser: &Browser, text: &str) -> bool {
+    let text = text.trim();
+    match text {
+        "about:settings" | "about:preferences" | "mimir:settings" => browser.open_settings(),
+        "about:downloads" | "mimir:downloads" => browser.open_downloads(),
+        "about:usb" | "mimir:usb" | "about:ports" | "mimir:ports" | "about:hex" | "mimir:hex" => {
+            let page = text.split(':').nth(1).unwrap_or("usb");
+            browser.open_terminal(None, None);
+            if let Some(mut terminal) = browser.active_terminal() {
+                terminal.open_page(page);
+            }
+        },
+        _ => match browser::Internal::from_address(text) {
+            Some(page) => browser.open_internal(page),
+            None => return false,
+        },
+    }
+    true
 }
