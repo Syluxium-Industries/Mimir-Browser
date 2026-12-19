@@ -76,6 +76,28 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 static WAKE: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
 static ADDED: AtomicU64 = AtomicU64::new(0);
 static PREFERENCES: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
+static ASK_ONCE: AtomicBool = AtomicBool::new(false);
+static CHOSEN_ONCE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub fn choose_once(path: PathBuf) {
+    if let Ok(mut chosen) = CHOSEN_ONCE.lock() {
+        *chosen = Some(path);
+    }
+}
+
+pub fn take_chosen() -> Option<PathBuf> {
+    CHOSEN_ONCE.lock().ok().and_then(|mut chosen| chosen.take())
+}
+
+pub fn ask_once() {
+    ASK_ONCE.store(true, Ordering::SeqCst);
+}
+
+pub fn clear_since(since: u64) {
+    list().items.retain(|item| !item.finished() || item.finished_at < since);
+    save_history();
+    wake();
+}
 
 pub fn set_preferences(dir: Option<PathBuf>, ask: bool) {
     if let Ok(mut preferences) = PREFERENCES.lock() {
@@ -93,7 +115,11 @@ fn ask() -> bool {
 
 pub fn choose_path(name: &str) -> Option<PathBuf> {
     let dir = folder();
-    if ask() {
+    if let Some(path) = take_chosen() {
+        ASK_ONCE.store(false, Ordering::SeqCst);
+        return Some(path);
+    }
+    if ASK_ONCE.swap(false, Ordering::SeqCst) || ask() {
         return rfd::FileDialog::new().set_title("Save File").set_directory(&dir).set_file_name(name).save_file();
     }
     Some(unique_path(&dir, name))
@@ -458,6 +484,9 @@ fn now() -> u64 {
 }
 
 fn history_path() -> Option<PathBuf> {
+    if crate::instance::private() {
+        return None;
+    }
     crate::bookmarks::data_dir().map(|dir| dir.join("downloads.tsv"))
 }
 

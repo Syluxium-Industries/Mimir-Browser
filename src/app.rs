@@ -72,11 +72,21 @@ pub struct Running {
     held_link_click: Option<MouseButton>,
     test_steps: Vec<String>,
     repaint_at: Arc<Mutex<Option<Instant>>>,
+    settings_stamp: Option<std::time::SystemTime>,
+    test_pause: Option<Instant>,
+    test_shot: Option<String>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        settings::save_session(&self.browser.session());
+        if !crate::instance::private() {
+            let (urls, active) = self.browser.session_state();
+            if crate::instance::primary() {
+                settings::save_session(&urls, active);
+            } else if crate::instance::primary_free() {
+                settings::append_session(&urls);
+            }
+        }
         let _ = self.browser.offscreen.make_current();
         self.egui.destroy();
         self.browser.shut_down();
@@ -84,24 +94,24 @@ impl Drop for Running {
 }
 
 pub enum App {
-    Starting(Waker, Option<String>),
+    Starting(Waker, Option<String>, bool),
     Running(Box<Running>),
     Done,
 }
 
 impl App {
-    pub fn new(event_loop: &EventLoop<Wake>, start: Option<String>) -> Self {
-        App::Starting(Waker(event_loop.create_proxy()), start)
+    pub fn new(event_loop: &EventLoop<Wake>, start: Option<String>, fresh: bool) -> Self {
+        App::Starting(Waker(event_loop.create_proxy()), start, fresh)
     }
 }
 
 impl ApplicationHandler<Wake> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let App::Starting(waker, start) = std::mem::replace(self, App::Done) else {
+        let App::Starting(waker, start, fresh) = std::mem::replace(self, App::Done) else {
             return;
         };
         let mut attributes = Window::default_attributes()
-            .with_title("Mimir")
+            .with_title(if crate::instance::private() { "Mimir Private Browsing" } else { "Mimir" })
             .with_inner_size(LogicalSize::new(1280.0, 800.0))
             .with_min_inner_size(LogicalSize::new(480.0, 320.0));
         if let Some((x, y)) = std::env::var("MIMIR_POSITION")
@@ -124,7 +134,15 @@ impl ApplicationHandler<Wake> for App {
 
         let repaint_proxy = Mutex::new(waker.0.clone());
         let self_proxy = waker.0.clone();
-        let servo = ServoBuilder::default().event_loop_waker(Box::new(waker)).build();
+        let loaded_settings = Settings::load();
+        let mut builder = ServoBuilder::default().event_loop_waker(Box::new(waker));
+        if loaded_settings.servo_devtools {
+            let mut preferences = servo::Preferences::default();
+            preferences.devtools_server_enabled = true;
+            preferences.devtools_server_listen_address = format!("127.0.0.1:{}", crate::instance::devtools_port());
+            builder = builder.preferences(preferences);
+        }
+        let servo = builder.build();
         servo.setup_logging();
 
         let egui = EguiGlow::new(event_loop, offscreen.glow_gl_api(), None, None, false);
@@ -176,7 +194,8 @@ impl ApplicationHandler<Wake> for App {
         let browser = Browser::new(window, servo, offscreen, chromium_wake, pump_due.clone());
         let mut ui = UiState::default();
         ui.bookmarks = Bookmarks::load();
-        ui.settings = Settings::load();
+        ui.settings = loaded_settings;
+        let settings_stamp = settings::stamp();
         let search = ui.settings.search_template();
         let start_path = start.as_deref().map(PathBuf::from).filter(|path| path.is_file());
         if let Some(path) = start_path {
@@ -186,10 +205,12 @@ impl ApplicationHandler<Wake> for App {
             }
         } else if matches!(start.as_deref(), Some("about:settings" | "about:preferences" | "mimir:settings")) {
             browser.open_settings();
+        } else if let Some(page) = start.as_deref().and_then(browser::Internal::from_address) {
+            browser.open_internal(page);
         } else if let Some(first) = start.as_deref().and_then(|text| browser::address_to_url(text, &search)) {
             browser.open_tab(first);
         } else {
-            let restored = if ui.settings.startup == Startup::Restore { settings::load_session() } else { Vec::new() };
+            let (restored, active) = if ui.settings.startup == Startup::Restore && !fresh { settings::load_session() } else { (Vec::new(), 0) };
             if restored.is_empty() {
                 if ui.settings.startup == Startup::Blank {
                     ui.focus_location = true;
@@ -201,7 +222,7 @@ impl ApplicationHandler<Wake> for App {
                 for url in restored {
                     browser.open_tab(url);
                 }
-                browser.activate(0);
+                browser.activate(active);
             }
         }
 
@@ -226,6 +247,9 @@ impl ApplicationHandler<Wake> for App {
             held_link_click: None,
             test_steps: std::env::var("MIMIR_TEST").map(|steps| steps.split(';').map(str::to_string).collect()).unwrap_or_default(),
             repaint_at,
+            settings_stamp,
+            test_pause: None,
+            test_shot: None,
         }));
     }
 
@@ -324,6 +348,15 @@ impl ApplicationHandler<Wake> for App {
                 running.browser.window.request_redraw();
             },
             WindowEvent::ModifiersChanged(modifiers) => running.modifiers = modifiers.state(),
+            WindowEvent::Focused(true) => {
+                let stamp = settings::stamp();
+                if stamp != running.settings_stamp {
+                    running.settings_stamp = stamp;
+                    running.ui.settings = Settings::load();
+                }
+                running.ui.bookmarks.reload();
+                running.browser.window.request_redraw();
+            },
             WindowEvent::Focused(false) if running.ui.settings.autosave_leave => {
                 for problem in running.browser.autosave(0, true) {
                     running.ui.notice = Some(problem);
@@ -567,7 +600,7 @@ impl Running {
             self.browser.page_fullscreen.set(on);
             self.ui.page_fullscreen = on;
         }
-        let Running { browser, window_context, egui, ui: state, top_px, page_visible, title, started, snapshot, mouse, test_steps, .. } = self;
+        let Running { browser, window_context, egui, ui: state, top_px, page_visible, title, started, snapshot, mouse, test_steps, test_pause, test_shot, .. } = self;
         browser.poll_chromium();
         if state.settings.autosave > 0 {
             for problem in browser.autosave(state.settings.autosave, false) {
@@ -637,10 +670,15 @@ impl Running {
         let _ = browser.offscreen.make_current();
         window_context.prepare_for_rendering();
         egui.paint(&browser.window);
-        if started.elapsed().as_secs()
+        let due_shot = if started.elapsed().as_secs()
             >= std::env::var("MIMIR_SNAPSHOT_AFTER").ok().and_then(|value| value.parse().ok()).unwrap_or(8)
         {
-            if let Some(path) = snapshot.take() {
+            snapshot.take()
+        } else {
+            None
+        };
+        if let Some(path) = test_shot.take().or(due_shot) {
+            {
                 let size = window_context.size();
                 let rect = servo::DeviceIntRect::from_size(servo::DeviceIntSize::new(size.width as i32, size.height as i32));
                 match window_context.read_to_image(rect) {
@@ -674,7 +712,11 @@ impl Running {
             browser.window.set_cursor_visible(true);
         }
 
-        let wanted_title = format!("{} - Mimir", browser.active_label());
+        let wanted_title = if crate::instance::private() {
+            format!("{} - Mimir Private Browsing", browser.active_label())
+        } else {
+            format!("{} - Mimir", browser.active_label())
+        };
         if *title != wanted_title {
             browser.window.set_title(&wanted_title);
             *title = wanted_title;
@@ -702,10 +744,14 @@ impl Running {
         }
         let mut actions = frame.unwrap_or_default();
         if !test_steps.is_empty() {
-            let due = started.elapsed().as_secs() >= 6;
+            let due = started.elapsed().as_secs() >= 6 && test_pause.is_none_or(|until| Instant::now() >= until);
             if due {
                 let step = test_steps.remove(0);
                 match step.split_once(':') {
+                    Some(("shot", path)) => *test_shot = Some(path.to_string()),
+                    Some(("wait", millis)) => {
+                        *test_pause = millis.parse::<u64>().ok().map(|millis| Instant::now() + Duration::from_millis(millis));
+                    },
                     Some(("find", text)) => {
                         state.find_open = true;
                         state.find_text = text.to_string();
@@ -813,6 +859,88 @@ impl Running {
                             }
                         }
                     },
+                    Some(("act", name)) => match name {
+                        "history" => actions.push(Action::OpenInternal(browser::Internal::History)),
+                        "bookmarks" => actions.push(Action::OpenInternal(browser::Internal::Bookmarks)),
+                        "shortcuts" => actions.push(Action::OpenInternal(browser::Internal::Shortcuts)),
+                        "clear" => state.pages.open_clear(),
+                        "clearsite" => actions.push(Action::ClearSiteCookies),
+                        "bookmarkall" => state.pages.bookmark_all = true,
+                        "devtools" => actions.push(Action::DevTools),
+                        "inspect" => actions.push(Action::InspectInChromium),
+                        "print" => actions.push(Action::Print),
+                        "printchromium" => actions.push(Action::PrintInChromium),
+                        "save" => actions.push(Action::SavePage),
+                        "newwindow" => actions.push(Action::NewWindow(false)),
+                        "privatewindow" => actions.push(Action::NewWindow(true)),
+                        _ => {},
+                    },
+                    Some(("location", text)) => {
+                        state.location = text.to_string();
+                        state.focus_location = true;
+                    },
+                    Some(("key", name)) => {
+                        let mut modifiers = egui::Modifiers::NONE;
+                        let mut last = name;
+                        for part in name.split('+') {
+                            match part {
+                                "ctrl" => modifiers = modifiers | egui::Modifiers::COMMAND,
+                                "shift" => modifiers = modifiers | egui::Modifiers::SHIFT,
+                                "alt" => modifiers = modifiers | egui::Modifiers::ALT,
+                                other => last = other,
+                            }
+                        }
+                        let key = match last {
+                            "down" => Some(egui::Key::ArrowDown),
+                            "up" => Some(egui::Key::ArrowUp),
+                            "enter" => Some(egui::Key::Enter),
+                            "escape" => Some(egui::Key::Escape),
+                            "delete" => Some(egui::Key::Delete),
+                            other => egui::Key::from_name(&other.to_uppercase()),
+                        };
+                        if let Some(key) = key {
+                            let input = egui.egui_winit.egui_input_mut();
+                            for pressed in [true, false] {
+                                input.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+                            }
+                        }
+                    },
+                    Some(("eguiclick", place)) => {
+                        if let Some((x, y)) = place.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))) {
+                            let ppp = egui.egui_ctx.pixels_per_point();
+                            let pos = egui::pos2(x / ppp, y / ppp);
+                            let input = egui.egui_winit.egui_input_mut();
+                            input.events.push(egui::Event::PointerMoved(pos));
+                            for pressed in [true, false] {
+                                input.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                            }
+                        }
+                    },
+                    Some(("cleardata", range)) => {
+                        let since = match range {
+                            "hour" => Some(crate::history::now().saturating_sub(3600)),
+                            "today" => Some(crate::history::start_of_today()),
+                            _ => None,
+                        };
+                        actions.push(Action::ClearData(ui::ClearRequest { since, history: true, cookies: true, cache: true, downloads: true }));
+                    },
+                    Some(("saveto", path)) => crate::downloads::choose_once(PathBuf::from(path)),
+                    Some(("import", path)) => {
+                        let text = std::fs::read_to_string(path).unwrap_or_default();
+                        state.notice = Some(match state.bookmarks.import_html(&text) {
+                            Ok(added) => format!("imported {added}"),
+                            Err(error) => error,
+                        });
+                    },
+                    Some(("export", path)) => {
+                        let _ = std::fs::write(path, state.bookmarks.export_html());
+                    },
+                    Some(("tab", text)) => actions.push(Action::GoNewTab(text.to_string())),
+                    Some(("activate", index)) => {
+                        if let Ok(index) = index.parse::<usize>() {
+                            actions.push(Action::Activate(index));
+                        }
+                    },
                     _ => match step.as_str() {
                         "zoomin" => actions.push(Action::Zoom(1)),
                         "zoomout" => actions.push(Action::Zoom(-1)),
@@ -836,6 +964,51 @@ impl Running {
                     }
                 },
                 Action::OpenSettings => browser.open_settings(),
+                Action::OpenInternal(page) => browser.open_internal(page),
+                Action::NewWindow(private) => {
+                    if let Err(error) = crate::instance::spawn(private) {
+                        state.notice = Some(format!("Could not open a new window: {error}"));
+                    }
+                },
+                Action::SavePage => browser.save_page(),
+                Action::Print => {
+                    if matches!(browser.print(), browser::Outcome::NeedsChromium) {
+                        state.pages.print_offer = true;
+                    }
+                },
+                Action::PrintInChromium => browser.print_in_chromium(),
+                Action::DevTools => {
+                    if matches!(browser.open_devtools(), browser::Outcome::NeedsChromium) {
+                        state.pages.devtools_offer = true;
+                    }
+                },
+                Action::InspectInChromium => browser.inspect_in_chromium(),
+                Action::ClearSiteCookies => {
+                    if let Some(site) = browser.clear_site_cookies() {
+                        state.notice = Some(format!("Cookies and site data for {site} were cleared in Servo and Chromium."));
+                    }
+                },
+                Action::ClearData(request) => {
+                    let since = request.since;
+                    let origins = if request.cookies { crate::history::origins_since(since.unwrap_or(0)) } else { Vec::new() };
+                    let problems = browser.clear_browsing_data(since, request.cookies, request.cache, &origins);
+                    if request.history {
+                        crate::history::clear(since.unwrap_or(0));
+                    }
+                    if request.downloads {
+                        crate::downloads::clear_since(since.unwrap_or(0));
+                    }
+                    if !problems.is_empty() {
+                        state.notice = Some(format!("Some data could not be cleared: {}", problems.join("; ")));
+                    }
+                },
+                Action::BookmarkAll => {
+                    let tabs = browser.web_tabs();
+                    match state.bookmarks.add_many(tabs) {
+                        Ok(added) => state.notice = Some(format!("{added} tab{} bookmarked.", if added == 1 { " was" } else { "s were" })),
+                        Err(error) => state.notice = Some(format!("Could not save bookmarks: {error}")),
+                    }
+                },
                 Action::Zoom(step) => match browser.active_editor() {
                     Some(mut editor) => editor.zoom(step),
                     None => browser.zoom(step),
@@ -925,6 +1098,8 @@ impl Running {
                         browser.open_settings();
                     } else if matches!(text.trim(), "about:downloads" | "mimir:downloads") {
                         browser.open_downloads();
+                    } else if let Some(page) = browser::Internal::from_address(&text) {
+                        browser.open_internal(page);
                     } else if path.is_absolute() && path.is_file() {
                         if let Err(error) = browser.open_path(&path) {
                             state.notice = Some(error);
@@ -1014,6 +1189,15 @@ impl Running {
                 None => picker.dismiss(),
             }
         }
+        let saves: Vec<(String, String)> = browser.saves.borrow_mut().drain(..).collect();
+        for (text, name) in saves {
+            let chosen = crate::downloads::take_chosen().or_else(|| rfd::FileDialog::new().set_title("Save Page As").set_directory(crate::downloads::folder()).set_file_name(&name).save_file());
+            if let Some(path) = chosen {
+                if let Err(error) = std::fs::write(&path, text) {
+                    state.notice = Some(format!("Could not save the page: {error}"));
+                }
+            }
+        }
         if changed {
             browser.window.request_redraw();
         }
@@ -1050,7 +1234,8 @@ fn save(browser: &Browser, state: &mut UiState, index: usize, choose: bool) {
 fn is_browser_shortcut(event: &winit::event::KeyEvent, modifiers: ModifiersState) -> bool {
     use winit::keyboard::{Key, NamedKey};
     match &event.logical_key {
-        Key::Named(NamedKey::F5 | NamedKey::F6 | NamedKey::F11) => true,
+        Key::Named(NamedKey::F5 | NamedKey::F6 | NamedKey::F11 | NamedKey::F12) => true,
+        Key::Named(NamedKey::Delete) => modifiers.control_key() && modifiers.shift_key(),
         Key::Named(NamedKey::F3 | NamedKey::F4) => modifiers.control_key() || modifiers.shift_key(),
         Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => modifiers.alt_key(),
         Key::Named(NamedKey::Tab | NamedKey::PageUp | NamedKey::PageDown) => modifiers.control_key(),
@@ -1058,9 +1243,8 @@ fn is_browser_shortcut(event: &winit::event::KeyEvent, modifiers: ModifiersState
         Key::Character(text) => {
             let text = text.to_lowercase();
             (modifiers.control_key()
-                && (matches!(text.as_str(), "t" | "w" | "q" | "l" | "r" | "o" | "d" | "k" | "e" | "u" | "f" | "g" | "=" | "+" | "-" | "0" | "b")
-                    || text.chars().all(|character| character.is_ascii_digit())
-                    || (modifiers.shift_key() && text == "n")))
+                && (matches!(text.as_str(), "t" | "w" | "q" | "l" | "r" | "o" | "d" | "k" | "e" | "u" | "f" | "g" | "=" | "+" | "-" | "0" | "b" | "h" | "n" | "s" | "p" | "j")
+                    || text.chars().all(|character| character.is_ascii_digit())))
                 || (modifiers.alt_key() && text == "d")
         },
         _ => false,

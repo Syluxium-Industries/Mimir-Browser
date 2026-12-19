@@ -9,12 +9,16 @@ mod codeview;
 mod downloads;
 mod editor;
 mod highlight;
+mod history;
+mod instance;
 mod keys;
 mod languages;
+mod pages;
 mod search;
 mod settings;
 mod theme;
 mod ui;
+mod zoom;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(code) = chromium::run_subprocess() {
@@ -23,9 +27,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| "could not set up the TLS provider")?;
-    let start = std::env::args().nth(1);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let private = args.iter().any(|arg| arg == "--private");
+    let new_window = args.iter().any(|arg| arg == "--new-window");
+    let start = args.into_iter().find(|arg| !arg.starts_with("--"));
+    instance::init(private);
     let event_loop = winit::event_loop::EventLoop::with_user_event().build()?;
-    let mut app = app::App::new(&event_loop, start);
-    event_loop.run_app(&mut app)?;
+    let mut app = app::App::new(&event_loop, start, new_window || private);
+    let result = event_loop.run_app(&mut app);
+    drop(app);
+    instance::finish();
+    result?;
     Ok(())
 }

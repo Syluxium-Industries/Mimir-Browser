@@ -59,6 +59,7 @@ pub struct Settings {
     pub indent_guides: bool,
     pub autosave: u64,
     pub autosave_leave: bool,
+    pub servo_devtools: bool,
 }
 
 impl Default for Settings {
@@ -86,6 +87,7 @@ impl Default for Settings {
             indent_guides: true,
             autosave: 0,
             autosave_leave: false,
+            servo_devtools: false,
         }
     }
 }
@@ -164,6 +166,7 @@ impl Settings {
                 "indent_guides" => settings.indent_guides = flag,
                 "autosave" => settings.autosave = value.parse().unwrap_or(0),
                 "autosave_leave" => settings.autosave_leave = flag,
+                "servo_devtools" => settings.servo_devtools = flag,
                 _ => {},
             }
         }
@@ -184,7 +187,7 @@ impl Settings {
         };
         let text = format!(
             "home = {}\nstartup = {}\nnew_tab = {}\nsearch_engine = {}\ncustom_search = {}\ntheme = {}\nscale = {:.2}\n\
-             menu_bar = {}\nbookmarks_bar = {}\ntabs_below = {}\nshow_back_forward = {}\nshow_reload = {}\nshow_home = {}\nshow_star = {}\ndownload_dir = {}\nask_downloads = {}\ntab_width = {}\nindent = {}\nautocomplete = {}\nindent_guides = {}\nautosave = {}\nautosave_leave = {}\n",
+             menu_bar = {}\nbookmarks_bar = {}\ntabs_below = {}\nshow_back_forward = {}\nshow_reload = {}\nshow_home = {}\nshow_star = {}\ndownload_dir = {}\nask_downloads = {}\ntab_width = {}\nindent = {}\nautocomplete = {}\nindent_guides = {}\nautosave = {}\nautosave_leave = {}\nservo_devtools = {}\n",
             self.home.trim(),
             startup,
             if self.new_tab == NewTab::Home { "home" } else { "blank" },
@@ -207,6 +210,7 @@ impl Settings {
             self.indent_guides,
             self.autosave,
             self.autosave_leave,
+            self.servo_devtools,
         );
         write_atomic(&dir.join("settings.conf"), &text)
     }
@@ -228,18 +232,41 @@ impl Settings {
     }
 }
 
-pub fn save_session(urls: &[Url]) {
+pub fn stamp() -> Option<std::time::SystemTime> {
+    config_dir().and_then(|dir| std::fs::metadata(dir.join("settings.conf")).ok()).and_then(|meta| meta.modified().ok())
+}
+
+pub fn save_session(urls: &[Url], active: usize) {
+    if crate::instance::private() {
+        return;
+    }
     if let Some(dir) = crate::bookmarks::data_dir() {
-        let text: String = urls.iter().map(|url| format!("{url}\n")).collect();
+        let mut text: String = urls.iter().map(|url| format!("{url}\n")).collect();
+        if active > 0 && active < urls.len() {
+            text.push_str(&format!("#active={active}\n"));
+        }
         let _ = write_atomic(&dir.join("session.txt"), &text);
     }
 }
 
-pub fn load_session() -> Vec<Url> {
-    crate::bookmarks::data_dir()
-        .and_then(|dir| std::fs::read_to_string(dir.join("session.txt")).ok())
-        .map(|text| text.lines().filter_map(|line| Url::parse(line.trim()).ok()).collect())
-        .unwrap_or_default()
+pub fn append_session(urls: &[Url]) {
+    if crate::instance::private() || urls.is_empty() {
+        return;
+    }
+    let (mut saved, active) = load_session();
+    saved.extend(urls.iter().cloned());
+    save_session(&saved, active);
+}
+
+pub fn load_session() -> (Vec<Url>, usize) {
+    let text = crate::bookmarks::data_dir().and_then(|dir| std::fs::read_to_string(dir.join("session.txt")).ok()).unwrap_or_default();
+    let urls: Vec<Url> = text.lines().filter_map(|line| Url::parse(line.trim()).ok()).collect();
+    let active = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("#active=").and_then(|value| value.parse::<usize>().ok()))
+        .filter(|active| *active < urls.len())
+        .unwrap_or(0);
+    (urls, active)
 }
 
 pub struct ChromiumSites {

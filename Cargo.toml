@@ -32,6 +32,7 @@ debug = 1
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5.19"
+libc = "0.2"
 
 [patch."https://github.com/servo/stylo"]
 selectors = { path = "vendor/stylo/selectors" }
