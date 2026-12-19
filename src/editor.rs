@@ -418,6 +418,9 @@ impl Editor {
         if pressed(Modifiers::COMMAND | Modifiers::ALT, Key::R) {
             self.command("play");
         }
+        if pressed(Modifiers::COMMAND, Key::B) {
+            self.command("bracket");
+        }
         if pressed(Modifiers::ALT, Key::F3) {
             self.command("occurrences");
         }
@@ -559,6 +562,11 @@ impl Editor {
             "save" => {
                 if let Err(error) = self.save() {
                     self.message = Some(error);
+                }
+            },
+            "bracket" => {
+                if !self.view.go_to_bracket() {
+                    self.message = Some("The cursor is not next to a bracket".into());
                 }
             },
             "mark" => self.view.toggle_mark(),

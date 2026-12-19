@@ -167,6 +167,8 @@ impl UiState {
             autocomplete: self.settings.autocomplete,
             guides: self.settings.indent_guides,
             dark: self.applied.map(|applied| applied.0).unwrap_or(false),
+            auto_close: self.settings.auto_close,
+            minimap: self.settings.minimap,
         }
     }
 }
@@ -1180,6 +1182,8 @@ fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<Str
         });
         changed |= ui.checkbox(&mut settings.autocomplete, "Suggest words while typing").changed();
         changed |= ui.checkbox(&mut settings.indent_guides, "Show indent guides").changed();
+        changed |= ui.checkbox(&mut settings.auto_close, "Close brackets and quotes as you type").changed();
+        changed |= ui.checkbox(&mut settings.minimap, "Show the document map beside text files").changed();
         ui.horizontal(|ui| {
             ui.label("Autosave");
             for (seconds, label) in [(0u64, "Off"), (30, "After 30 seconds"), (60, "After 1 minute"), (300, "After 5 minutes")] {
@@ -1622,6 +1626,10 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     }
                     if item_if(ui, editor_has_path && editor_is_html, "Open in Browser Tab", "") {
                         actions.push(Action::OpenInBrowser);
+                    }
+                    if item(ui, if state.settings.minimap { "Hide Document Map" } else { "Show Document Map" }, "") {
+                        state.settings.minimap = !state.settings.minimap;
+                        settings_changed = true;
                     }
                     let whitespace = browser.active_editor().is_some_and(|editor| editor.view.show_whitespace);
                     if item(ui, if whitespace { "Hide Spaces and Tabs" } else { "Show Spaces and Tabs" }, "") {

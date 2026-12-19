@@ -62,6 +62,8 @@ pub struct Settings {
     pub remember_files: bool,
     pub workspace: String,
     pub folder_panel: bool,
+    pub auto_close: bool,
+    pub minimap: bool,
 }
 
 impl Default for Settings {
@@ -92,6 +94,8 @@ impl Default for Settings {
             remember_files: true,
             workspace: String::new(),
             folder_panel: true,
+            auto_close: true,
+            minimap: false,
         }
     }
 }
@@ -173,6 +177,8 @@ impl Settings {
                 "remember_files" => settings.remember_files = flag,
                 "workspace" => settings.workspace = value.to_string(),
                 "folder_panel" => settings.folder_panel = flag,
+                "auto_close" => settings.auto_close = flag,
+                "minimap" => settings.minimap = flag,
                 _ => {},
             }
         }
@@ -193,7 +199,7 @@ impl Settings {
         };
         let text = format!(
             "home = {}\nstartup = {}\nnew_tab = {}\nsearch_engine = {}\ncustom_search = {}\ntheme = {}\nscale = {:.2}\n\
-             menu_bar = {}\nbookmarks_bar = {}\ntabs_below = {}\nshow_back_forward = {}\nshow_reload = {}\nshow_home = {}\nshow_star = {}\ndownload_dir = {}\nask_downloads = {}\ntab_width = {}\nindent = {}\nautocomplete = {}\nindent_guides = {}\nautosave = {}\nautosave_leave = {}\nremember_files = {}\nworkspace = {}\nfolder_panel = {}\n",
+             menu_bar = {}\nbookmarks_bar = {}\ntabs_below = {}\nshow_back_forward = {}\nshow_reload = {}\nshow_home = {}\nshow_star = {}\ndownload_dir = {}\nask_downloads = {}\ntab_width = {}\nindent = {}\nautocomplete = {}\nindent_guides = {}\nautosave = {}\nautosave_leave = {}\nremember_files = {}\nworkspace = {}\nfolder_panel = {}\nauto_close = {}\nminimap = {}\n",
             self.home.trim(),
             startup,
             if self.new_tab == NewTab::Home { "home" } else { "blank" },
@@ -219,6 +225,8 @@ impl Settings {
             self.remember_files,
             self.workspace.trim(),
             self.folder_panel,
+            self.auto_close,
+            self.minimap,
         );
         write_atomic(&dir.join("settings.conf"), &text)
     }

@@ -45,6 +45,8 @@ pub struct Prefs {
     pub autocomplete: bool,
     pub guides: bool,
     pub dark: bool,
+    pub auto_close: bool,
+    pub minimap: bool,
 }
 
 pub struct CodeView {
@@ -65,6 +67,8 @@ pub struct CodeView {
     pub recording: Option<Vec<Event>>,
     pub last_macro: Vec<Event>,
     pub playback: usize,
+    scroll_to_y: Option<f32>,
+    map_state: (f32, f32),
     group: u64,
     batch: bool,
     log: Vec<(Pos, Pos, Pos)>,
@@ -130,6 +134,8 @@ impl CodeView {
             recording: None,
             last_macro: Vec::new(),
             playback: 0,
+            scroll_to_y: None,
+            map_state: (0.0, 1.0),
             group: 0,
             batch: false,
             log: Vec::new(),
@@ -335,6 +341,16 @@ impl CodeView {
         match target {
             Some(target) => {
                 self.select(Pos::new(target, 0), Pos::new(target, 0));
+                true
+            },
+            None => false,
+        }
+    }
+
+    pub fn go_to_bracket(&mut self) -> bool {
+        match self.matching_bracket() {
+            Some((_, target)) => {
+                self.select(target, target);
                 true
             },
             None => false,
@@ -1373,6 +1389,14 @@ impl CodeView {
         if pos == Pos::default() {
             return;
         }
+        if !word && prefs.auto_close && pos.col > 0 {
+            let line: Vec<char> = self.lines[pos.line].chars().collect();
+            let pair = (line.get(pos.col - 1).copied(), line.get(pos.col).copied());
+            if matches!(pair, (Some('('), Some(')')) | (Some('['), Some(']')) | (Some('{'), Some('}')) | (Some('"'), Some('"')) | (Some('\''), Some('\'')) | (Some('`'), Some('`'))) {
+                self.edit(Pos::new(pos.line, pos.col - 1), Pos::new(pos.line, pos.col + 1), "", Kind::Deleting);
+                return;
+            }
+        }
         let start = if word {
             self.word_left(pos)
         } else {
@@ -1407,6 +1431,44 @@ impl CodeView {
     }
 
     fn type_text(&mut self, text: &str, prefs: &Prefs) {
+        let mut chars = text.chars();
+        if let (Some(c), None, true) = (chars.next(), chars.next(), prefs.auto_close) {
+            let line: Vec<char> = self.lines[self.cursor.line].chars().collect();
+            let next = line.get(self.cursor.col).copied();
+            let previous = if self.cursor.col > 0 { line.get(self.cursor.col - 1).copied() } else { None };
+            let prose = matches!(self.language.name, "Normal text" | "Markdown" | "txt2tags" | "LaTeX" | "TeX");
+            let closer = match c {
+                '(' => Some(')'),
+                '[' => Some(']'),
+                '{' => Some('}'),
+                '"' if !prose => Some('"'),
+                '\'' if !prose && !matches!(self.language.name, "Lisp" | "Scheme" | "Visual Basic" | "Rust") => Some('\''),
+                '`' if !prose => Some('`'),
+                _ => None,
+            };
+            if !self.has_selection() && matches!(c, ')' | ']' | '}' | '"' | '\'' | '`') && next == Some(c) {
+                self.move_to(Pos::new(self.cursor.line, self.cursor.col + 1), false);
+                return;
+            }
+            if let Some(closer) = closer {
+                if self.has_selection() && self.selection().0.line == self.selection().1.line {
+                    let (start, end) = self.selection();
+                    let inner = self.selected_text();
+                    self.edit(start, end, &format!("{c}{inner}{closer}"), Kind::Other);
+                    self.anchor = Pos::new(start.line, start.col + 1);
+                    self.cursor = Pos::new(start.line, start.col + 1 + char_count(&inner));
+                    return;
+                }
+                let quote = c == closer;
+                let next_ok = next.is_none_or(|next| next.is_whitespace() || matches!(next, ')' | ']' | '}' | ',' | ';' | ':' | '>'));
+                let previous_ok = !quote || previous.is_none_or(|previous| !is_word(previous) && previous != c && previous != '\\');
+                if !self.has_selection() && next_ok && previous_ok {
+                    self.insert(&format!("{c}{closer}"));
+                    self.move_to(Pos::new(self.cursor.line, self.cursor.col - 1), false);
+                    return;
+                }
+            }
+        }
         if text.len() == 1 && matches!(text, "}" | "]" | ")") && !self.has_selection() {
             let line = self.cursor.line;
             let before: String = self.lines[line].chars().take(self.cursor.col).collect();
@@ -1796,6 +1858,45 @@ impl CodeView {
                     }
                 }
 
+    fn draw_map(&mut self, ui: &mut egui::Ui, rect: Rect, row_height: f32, prefs: &Prefs, background: Color32) {
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, 0.0, background.lerp_to_gamma(if prefs.dark { Color32::BLACK } else { Color32::WHITE }, 0.25));
+        let count = self.visible.len().max(1);
+        let line_height = (rect.height() / count as f32).min(3.0);
+        let weak = ui.visuals().weak_text_color();
+        let step = ((count as f32 * line_height) / rect.height().max(1.0)).ceil().max(1.0) as usize;
+        let mut index = 0;
+        while index < self.visible.len() {
+            let line = self.visible[index];
+            let text = &self.lines[line];
+            let indent = text.chars().take_while(|c| c.is_whitespace()).count().min(60);
+            let length = text.trim_end().chars().count().saturating_sub(indent).min(110);
+            if length > 0 {
+                let color = self.cache.spans(line).and_then(|spans| spans.iter().find(|span| text.get(span.start..span.end).is_some_and(|piece| !piece.trim().is_empty())).map(|span| span.color)).unwrap_or(weak);
+                let y = rect.min.y + index as f32 * line_height;
+                let x = rect.min.x + 6.0 + indent as f32 * 0.75;
+                painter.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(length as f32 * 0.75, (line_height * 0.7).max(1.0))), 0.0, color.gamma_multiply(0.75));
+            }
+            index += step;
+        }
+        let (offset, height) = self.map_state;
+        let top = rect.min.y + (offset / row_height) * line_height;
+        let span = (height / row_height) * line_height;
+        let window = Rect::from_min_size(Pos2::new(rect.min.x, top), Vec2::new(rect.width(), span.max(8.0)));
+        painter.rect_filled(window, 0.0, if prefs.dark { Color32::from_white_alpha(22) } else { Color32::from_black_alpha(22) });
+        let response = ui.interact(rect, self.id.with("map"), Sense::click_and_drag());
+        if let Some(point) = response.interact_pointer_pos() {
+            if response.clicked() || response.dragged() {
+                let index = ((point.y - rect.min.y) / line_height).max(0.0);
+                self.scroll_to_y = Some((index * row_height - height / 2.0).max(0.0));
+                ui.ctx().request_repaint();
+            }
+        }
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+        }
+    }
+
     fn pos_at(&self, point: Pos2, origin: Pos2, gutter: f32, char_width: f32, row_height: f32, cols: usize, tab: usize) -> Pos {
         let y = (point.y - origin.y).max(0.0);
         let row = (y / row_height) as usize;
@@ -1824,6 +1925,12 @@ impl CodeView {
         }
         let digits = self.lines.len().to_string().len().max(3);
         let gutter = digits as f32 * char_width + 30.0;
+        let full = ui.available_rect_before_wrap();
+        let map_width = if prefs.minimap && full.width() > 500.0 { 100.0 } else { 0.0 };
+        let map_rect = Rect::from_min_max(Pos2::new(full.max.x - map_width, full.min.y), full.max);
+        if map_width > 0.0 {
+            ui.set_max_width(full.width() - map_width);
+        }
         let available = ui.available_size();
         let cols = (((available.x - gutter - 16.0) / char_width).floor() as usize).max(20);
         self.compute_rows(cols, tab);
@@ -1839,9 +1946,12 @@ impl CodeView {
         let mut response_out = None;
         let mut reveal_rect = None;
         let page_rows = ((available.y / row_height) as usize).saturating_sub(2).max(1);
-        let scroll = if self.wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
+        let mut scroll = if self.wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
+        if let Some(y) = self.scroll_to_y.take() {
+            scroll = scroll.vertical_scroll_offset(y);
+        }
         let mut clipboard_out: Option<String> = None;
-        scroll.id_salt(self.id.with("scroll")).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+        let scrolled = scroll.id_salt(self.id.with("scroll")).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
             let origin = ui.min_rect().min;
             let (rect, _) = ui.allocate_exact_size(content, Sense::hover());
             let view = Rect::from_min_size(origin + viewport.min.to_vec2(), viewport.size());
@@ -2340,6 +2450,10 @@ impl CodeView {
             let _ = rect;
             response_out = Some(response);
         });
+        self.map_state = (scrolled.state.clamped_offset().y, scrolled.inner_rect.height());
+        if map_width > 0.0 {
+            self.draw_map(ui, map_rect, row_height, prefs, background);
+        }
         if let Some(text) = clipboard_out {
             ui.ctx().copy_text(text);
         }
