@@ -23,6 +23,7 @@ rfd = "0.15"
 percent-encoding = "2"
 ureq = "3.6"
 encoding_rs = "0.8.44"
+similar = "2"
 regex = "1.13"
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 two-face = { version = "0.5.3", default-features = false, features = ["syntect-default-fancy"] }

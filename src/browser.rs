@@ -841,6 +841,27 @@ impl Browser {
         self.add(Content::Editor(Box::new(editor)));
     }
 
+    pub fn editor_by_id(&self, id: u64) -> Option<RefMut<'_, Editor>> {
+        RefMut::filter_map(self.tabs.borrow_mut(), |tabs| {
+            tabs.iter_mut().find_map(|tab| match &mut tab.content {
+                Content::Editor(editor) if editor.id == id => Some(editor.as_mut()),
+                _ => None,
+            })
+        })
+        .ok()
+    }
+
+    pub fn editor_list(&self) -> Vec<(u64, String)> {
+        self.tabs
+            .borrow()
+            .iter()
+            .filter_map(|tab| match &tab.content {
+                Content::Editor(editor) => Some((editor.id, editor.title())),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn open_editor_background(&self, editor: Editor) {
         self.tabs.borrow_mut().push(Tab { content: Content::Editor(Box::new(editor)) });
     }

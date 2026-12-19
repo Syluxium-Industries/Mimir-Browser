@@ -89,6 +89,48 @@ pub struct UiState {
     find_files: Option<FindFiles>,
     pub workspace: Option<crate::workspace::Workspace>,
     quick_open: Option<crate::workspace::QuickOpen>,
+    split: Option<Split>,
+}
+
+struct Split {
+    other: u64,
+    compare: bool,
+    stamp: (u64, u64, u64, u64),
+    changes: usize,
+}
+
+fn compare_texts(left: &str, right: &str) -> (std::collections::HashMap<usize, u8>, std::collections::HashMap<usize, u8>, usize) {
+    let diff = similar::TextDiff::configure().timeout(std::time::Duration::from_millis(800)).diff_lines(left, right);
+    let mut a = std::collections::HashMap::new();
+    let mut b = std::collections::HashMap::new();
+    let mut changes = 0;
+    for op in diff.ops() {
+        match *op {
+            similar::DiffOp::Equal { .. } => {},
+            similar::DiffOp::Delete { old_index, old_len, .. } => {
+                changes += 1;
+                for line in old_index..old_index + old_len {
+                    a.insert(line, 2);
+                }
+            },
+            similar::DiffOp::Insert { new_index, new_len, .. } => {
+                changes += 1;
+                for line in new_index..new_index + new_len {
+                    b.insert(line, 1);
+                }
+            },
+            similar::DiffOp::Replace { old_index, old_len, new_index, new_len } => {
+                changes += 1;
+                for line in old_index..old_index + old_len {
+                    a.insert(line, 3);
+                }
+                for line in new_index..new_index + new_len {
+                    b.insert(line, 3);
+                }
+            },
+        }
+    }
+    (a, b, changes)
 }
 
 pub struct FindFiles {
@@ -101,6 +143,13 @@ pub struct FindFiles {
 }
 
 impl UiState {
+    pub fn compare_with_first_other(&mut self, browser: &Browser) {
+        let active = browser.active_editor().map(|editor| editor.id);
+        if let Some((id, _)) = browser.editor_list().into_iter().find(|(id, _)| Some(*id) != active) {
+            self.split = Some(Split { other: id, compare: true, stamp: (0, 0, 0, 0), changes: 0 });
+        }
+    }
+
     pub fn quick_open_now(&mut self) {
         if self.workspace.is_some() {
             self.quick_open = Some(crate::workspace::QuickOpen::default());
@@ -1569,6 +1618,30 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                             editor.command("reload");
                         }
                     }
+                    ui.separator();
+                    let active_id = browser.active_editor().map(|editor| editor.id);
+                    let others: Vec<(u64, String)> = browser.editor_list().into_iter().filter(|(id, _)| Some(*id) != active_id).collect();
+                    ui.add_enabled_ui(!others.is_empty(), |ui| {
+                        ui.menu_button("Show Beside", |ui| {
+                            for (id, title) in &others {
+                                if ui.button(title.trim_start_matches("● ")).clicked() {
+                                    state.split = Some(Split { other: *id, compare: false, stamp: (0, 0, 0, 0), changes: 0 });
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.menu_button("Compare With", |ui| {
+                            for (id, title) in &others {
+                                if ui.button(title.trim_start_matches("● ")).clicked() {
+                                    state.split = Some(Split { other: *id, compare: true, stamp: (0, 0, 0, 0), changes: 0 });
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                    if item_if(ui, state.split.is_some(), "Close Side View", "") {
+                        state.split = None;
+                    }
                     let current_language = browser.active_editor().map(|editor| editor.language_name()).unwrap_or("Normal text");
                     ui.menu_button("Language", |ui| {
                         let mut chosen = None;
@@ -2024,6 +2097,90 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         }
         if close {
             state.quick_open = None;
+        }
+    }
+
+    if !editor_active {
+        if let Some(split) = state.split.take() {
+            if let Some(mut other) = browser.editor_by_id(split.other) {
+                other.view.diff.clear();
+            }
+        }
+    }
+    let active_editor_id = browser.active_editor().map(|editor| editor.id);
+    let side_prefs = state.editor_prefs();
+    let mut close_split = false;
+    if let (Some(split), Some(active_id)) = (state.split.as_mut(), active_editor_id) {
+        let exists = browser.editor_by_id(split.other).is_some();
+        if !exists || split.other == active_id {
+            close_split = true;
+        } else {
+            if split.compare {
+                let left = browser.active_editor().map(|editor| (editor.view.version, editor.text()));
+                let right = browser.editor_by_id(split.other).map(|editor| (editor.view.version, editor.text()));
+                if let (Some((left_version, left_text)), Some((right_version, right_text))) = (left, right) {
+                    let stamp = (active_id, left_version, split.other, right_version);
+                    if stamp != split.stamp {
+                        let (a, b, changes) = compare_texts(&left_text, &right_text);
+                        split.stamp = stamp;
+                        split.changes = changes;
+                        if let Some(mut editor) = browser.active_editor() {
+                            editor.view.diff = a;
+                        }
+                        if let Some(mut other) = browser.editor_by_id(split.other) {
+                            other.view.diff = b;
+                        }
+                    }
+                }
+                let mut stop = false;
+                let mut step = None;
+                Panel::top("mimir-compare").show(root, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(if split.changes == 0 { "The files are the same".to_string() } else { format!("{} difference{}", split.changes, if split.changes == 1 { "" } else { "s" }) }).small().strong());
+                        if ui.small_button("Previous Difference").clicked() {
+                            step = Some(false);
+                        }
+                        if ui.small_button("Next Difference").clicked() {
+                            step = Some(true);
+                        }
+                        ui.label(RichText::new("Green: only on the right. Red: only on the left. Yellow: changed.").small().weak());
+                        if ui.small_button("Stop Comparing").clicked() {
+                            stop = true;
+                        }
+                    });
+                });
+                if let Some(forward) = step {
+                    if let Some(mut editor) = browser.active_editor() {
+                        editor.view.next_diff(forward);
+                    }
+                }
+                if stop {
+                    close_split = true;
+                }
+            }
+            let prefs = &side_prefs;
+            let width = root.available_width() * 0.5;
+            Panel::right("mimir-side-view").resizable(true).default_size(width).min_size(200.0).show(root, |ui| {
+                if let Some(mut other) = browser.editor_by_id(split.other) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(other.title()).small().strong());
+                        if let Some(path) = other.path.as_ref() {
+                            ui.label(RichText::new(path.display().to_string()).small().weak());
+                        }
+                    });
+                    other.show(ui, prefs);
+                }
+            });
+        }
+    }
+    if close_split {
+        if let Some(split) = state.split.take() {
+            if let Some(mut other) = browser.editor_by_id(split.other) {
+                other.view.diff.clear();
+            }
+        }
+        if let Some(mut editor) = browser.active_editor() {
+            editor.view.diff.clear();
         }
     }
 

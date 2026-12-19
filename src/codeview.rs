@@ -61,6 +61,7 @@ pub struct CodeView {
     pub marks: BTreeSet<usize>,
     pub show_whitespace: bool,
     pub extras: Vec<(Pos, Pos)>,
+    pub diff: std::collections::HashMap<usize, u8>,
     group: u64,
     batch: bool,
     log: Vec<(Pos, Pos, Pos)>,
@@ -122,6 +123,7 @@ impl CodeView {
             marks: BTreeSet::new(),
             show_whitespace: false,
             extras: Vec::new(),
+            diff: std::collections::HashMap::new(),
             group: 0,
             batch: false,
             log: Vec::new(),
@@ -313,6 +315,24 @@ impl CodeView {
         let pieces: Vec<&str> = text.split('\n').collect();
         let last = char_count(pieces.last().copied().unwrap_or(""));
         if pieces.len() == 1 { Pos::new(start.line, start.col + last) } else { Pos::new(start.line + pieces.len() - 1, last) }
+    }
+
+    pub fn next_diff(&mut self, forward: bool) -> bool {
+        let line = self.cursor.line;
+        let mut starts: Vec<usize> = self.diff.keys().copied().filter(|line| !self.diff.contains_key(&line.wrapping_sub(1))).collect();
+        starts.sort();
+        let target = if forward {
+            starts.iter().find(|start| **start > line).or_else(|| starts.first()).copied()
+        } else {
+            starts.iter().rev().find(|start| **start < line).or_else(|| starts.last()).copied()
+        };
+        match target {
+            Some(target) => {
+                self.select(Pos::new(target, 0), Pos::new(target, 0));
+                true
+            },
+            None => false,
+        }
     }
 
     pub fn undo_clear(&mut self) {
@@ -1989,6 +2009,14 @@ impl CodeView {
                 let row_count = self.rows[index + 1] - row0;
                 let y0 = origin.y + row0 as f32 * row_height;
                 let line_rect = Rect::from_min_size(Pos2::new(view.min.x, y0), Vec2::new(view.width(), row_count as f32 * row_height));
+                if let Some(kind) = self.diff.get(&line) {
+                    let color = match kind {
+                        1 => Color32::from_rgba_unmultiplied(60, 200, 90, if prefs.dark { 46 } else { 60 }),
+                        2 => Color32::from_rgba_unmultiplied(230, 70, 70, if prefs.dark { 46 } else { 55 }),
+                        _ => Color32::from_rgba_unmultiplied(230, 180, 40, if prefs.dark { 40 } else { 60 }),
+                    };
+                    painter.rect_filled(line_rect, 0.0, color);
+                }
                 if line == self.cursor.line && !self.has_selection() {
                     painter.rect_filled(line_rect, 0.0, current_line_color);
                 }

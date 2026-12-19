@@ -767,6 +767,7 @@ impl Running {
                         browser.window.request_redraw();
                     },
                     Some(("ui", "quickopen")) => state.quick_open_now(),
+                    Some(("ui", "compare")) => state.compare_with_first_other(browser),
                     Some(("ui", "newtext")) => browser.open_editor(Editor::empty(browser.next_id())),
                     Some(("ed", command)) => {
                         if let Some(mut editor) = browser.active_editor() {
