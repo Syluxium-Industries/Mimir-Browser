@@ -5260,6 +5260,7 @@ version = "1.8.0"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
+ "cc",
  "cef",
  "crc",
  "crc32fast",

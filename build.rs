@@ -14,6 +14,16 @@ fn find_runtime(dir: &Path, depth: u32) -> Option<PathBuf> {
 }
 
 fn main() {
+    println!("cargo::rerun-if-changed=src/compat/glibc.c");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        cc::Build::new().file("src/compat/glibc.c").cargo_metadata(false).compile("mimir_glibc_compat");
+        if let Some(out) = std::env::var_os("OUT_DIR") {
+            println!("cargo::rustc-link-search=native={}", PathBuf::from(out).display());
+        }
+        println!("cargo::rustc-link-arg-bins=-Wl,--whole-archive");
+        println!("cargo::rustc-link-arg-bins=-lmimir_glibc_compat");
+        println!("cargo::rustc-link-arg-bins=-Wl,--no-whole-archive");
+    }
     println!("cargo::rerun-if-env-changed=CEF_PATH");
     println!("cargo::rerun-if-changed=build.rs");
     let Some(base) = std::env::var_os("CEF_PATH").map(PathBuf::from) else {
