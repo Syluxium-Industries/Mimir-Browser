@@ -1033,6 +1033,15 @@ impl Running {
                         };
                         actions.push(Action::Dock(browser.active_index(), side));
                     },
+                    Some(("comm", command)) => {
+                        if let Some(mut terminal) = browser.active_terminal() {
+                            match terminal.test(command) {
+                                Ok(text) if !text.is_empty() => eprintln!("comm: {text}"),
+                                Ok(_) => {},
+                                Err(error) => eprintln!("comm error: {error}"),
+                            }
+                        }
+                    },
                     Some(("ui", "quickopen")) => state.quick_open_now(),
                     Some(("ui", "about")) => state.about_open = true,
                     Some(("ui", "compare")) => state.compare_with_first_other(browser),
@@ -1331,6 +1340,12 @@ impl Running {
                 },
                 Action::NewTerminal => browser.open_local_terminal(),
                 Action::NewConnection => browser.open_terminal(None, None),
+                Action::ToolPage(page) => {
+                    browser.open_terminal(None, None);
+                    if let Some(mut terminal) = browser.active_terminal() {
+                        terminal.open_page(page);
+                    }
+                },
                 Action::NewShell => browser.open_local_terminal(),
                 Action::NewFileTransfer => browser.open_files(None, None),
                 Action::Find(direction) => browser.find(&state.find_text, direction, state.find_case),
@@ -1494,7 +1509,17 @@ impl Running {
                 Action::Recover => browser.recover_active(),
                 Action::Go(text) => {
                     let path = PathBuf::from(text.trim());
-                    if text.trim().starts_with("magnet:") {
+                    if let Some(page) = match text.trim() {
+                        "about:usb" | "mimir:usb" => Some("usb"),
+                        "about:ports" | "mimir:ports" => Some("ports"),
+                        "about:hex" | "mimir:hex" => Some("hex"),
+                        _ => None,
+                    } {
+                        browser.open_terminal(None, None);
+                        if let Some(mut terminal) = browser.active_terminal() {
+                            terminal.open_page(page);
+                        }
+                    } else if text.trim().starts_with("magnet:") {
                         match url::Url::parse(text.trim()) {
                             Ok(link) if crate::torrent::enabled() => crate::downloads::download(link, None),
                             Ok(_) => state.notice = Some("This is a BitTorrent link. Turn on BitTorrent in Settings > Downloads to open it.".into()),

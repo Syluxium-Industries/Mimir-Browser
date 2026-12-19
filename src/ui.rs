@@ -67,6 +67,7 @@ pub enum Action {
     GoNewTab(String),
     NewTerminal,
     NewConnection,
+    ToolPage(&'static str),
     NewShell,
     NewFileTransfer,
     OpenInternal(browser::Internal),
@@ -2888,6 +2889,17 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 if item(ui, "Connect to a Server (SSH, Telnet, Serial)...", "") {
                     actions.push(Action::NewConnection);
                 }
+                ui.menu_button("Serial and Device Tools", |ui| {
+                    if item(ui, "USB Devices and Serial Ports", "") {
+                        actions.push(Action::ToolPage("usb"));
+                    }
+                    if item(ui, "Virtual Serial Ports", "") {
+                        actions.push(Action::ToolPage("ports"));
+                    }
+                    if item(ui, "Hex Editor...", "") {
+                        actions.push(Action::ToolPage("hex"));
+                    }
+                });
                 if item(ui, "File Transfer...", "Ctrl+Shift+X") {
                     actions.push(Action::NewFileTransfer);
                 }
