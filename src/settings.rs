@@ -72,6 +72,8 @@ pub struct Settings {
     pub download_categories: Vec<crate::downloads::Category>,
     pub skip_version: String,
     pub servo_devtools: bool,
+    pub torrents_enabled: bool,
+    pub seed_after_finish: bool,
 }
 
 impl Default for Settings {
@@ -112,6 +114,8 @@ impl Default for Settings {
             download_categories: crate::downloads::default_categories(),
             skip_version: String::new(),
             servo_devtools: false,
+            torrents_enabled: false,
+            seed_after_finish: false,
         }
     }
 }
@@ -213,6 +217,8 @@ impl Settings {
                 },
                 "skip_version" => settings.skip_version = value.to_string(),
                 "servo_devtools" => settings.servo_devtools = flag,
+                "torrents_enabled" => settings.torrents_enabled = flag,
+                "seed_after_finish" => settings.seed_after_finish = flag,
                 _ => {},
             }
         }
@@ -233,7 +239,7 @@ impl Settings {
         };
         let text = format!(
             "home = {}\nstartup = {}\nnew_tab = {}\nsearch_engine = {}\ncustom_search = {}\ntheme = {}\nscale = {:.2}\n\
-             menu_bar = {}\nbookmarks_bar = {}\ntabs_below = {}\nshow_back_forward = {}\nshow_reload = {}\nshow_home = {}\nshow_star = {}\ndownload_dir = {}\nask_downloads = {}\ntab_width = {}\nindent = {}\nautocomplete = {}\nindent_guides = {}\nautosave = {}\nautosave_leave = {}\nremember_files = {}\nworkspace = {}\nfolder_panel = {}\nauto_close = {}\nminimap = {}\nauto_update = {}\nskip_version = {}\nservo_devtools = {}\n",
+             menu_bar = {}\nbookmarks_bar = {}\ntabs_below = {}\nshow_back_forward = {}\nshow_reload = {}\nshow_home = {}\nshow_star = {}\ndownload_dir = {}\nask_downloads = {}\ntab_width = {}\nindent = {}\nautocomplete = {}\nindent_guides = {}\nautosave = {}\nautosave_leave = {}\nremember_files = {}\nworkspace = {}\nfolder_panel = {}\nauto_close = {}\nminimap = {}\nauto_update = {}\nskip_version = {}\nservo_devtools = {}\ntorrents_enabled = {}\nseed_after_finish = {}\n",
             self.home.trim(),
             startup,
             if self.new_tab == NewTab::Home { "home" } else { "blank" },
@@ -264,6 +270,8 @@ impl Settings {
             self.auto_update,
             self.skip_version.trim(),
             self.servo_devtools,
+            self.torrents_enabled,
+            self.seed_after_finish,
         );
         let mut text = text;
         text.push_str(&format!(
