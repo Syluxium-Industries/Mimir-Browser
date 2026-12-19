@@ -28,6 +28,8 @@ pub struct Terminal {
     setup_error: Option<String>,
     copy: Option<String>,
     pending: bool,
+    ssh_panel: crate::sshpanel::Panel,
+    open_files: Option<Profile>,
 }
 
 impl Terminal {
@@ -47,6 +49,8 @@ impl Terminal {
             setup_error: None,
             copy: None,
             pending: false,
+            ssh_panel: crate::sshpanel::Panel::new(),
+            open_files: None,
         };
         if let Some(password) = password {
             terminal.form.password = password;
@@ -97,6 +101,14 @@ impl Terminal {
 
     pub fn address(&self) -> String {
         self.profile.as_ref().map(|profile| profile.address()).unwrap_or_default()
+    }
+
+    pub fn take_open_files(&mut self) -> Option<Profile> {
+        self.open_files.take()
+    }
+
+    pub fn ssh_page(&mut self, name: &str) {
+        self.ssh_panel.show_page(name);
     }
 
     pub fn zoom(&mut self, step: i32) {
@@ -265,6 +277,16 @@ impl Terminal {
                 self.screen.focus_request = true;
             }
             return;
+        }
+        if let Some(state) = self.link.as_ref().and_then(|link| link.ssh.clone()) {
+            if let Some(crate::sshpanel::PanelAction::OpenFiles) = self.ssh_panel.show(ui, self.id, &state) {
+                if let Some(profile) = self.profile.as_ref() {
+                    let mut files = profile.clone();
+                    files.protocol = Protocol::Sftp;
+                    files.path.clear();
+                    self.open_files = Some(files);
+                }
+            }
         }
         let output = self.screen.show(ui, dark);
         if self.pending {

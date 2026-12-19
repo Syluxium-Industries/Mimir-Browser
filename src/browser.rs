@@ -1373,12 +1373,14 @@ impl Browser {
 
     pub fn poll_tools(&self, ctx: &egui::Context) {
         let mut opens = Vec::new();
+        let mut file_tabs = Vec::new();
         let mut tabs = self.tabs.borrow_mut();
         let mut docks = self.docks.borrow_mut();
         for content in tabs.iter_mut().map(|tab| &mut tab.content).chain(docks.iter_mut().map(|dock| &mut dock.content)) {
             match content {
                 Content::Terminal(terminal) => {
                     terminal.poll(ctx);
+                    file_tabs.extend(terminal.take_open_files());
                 },
                 Content::Files(files) => {
                     files.poll();
@@ -1396,6 +1398,9 @@ impl Browser {
         }
         for side in finished_docks {
             self.close_dock(side);
+        }
+        for profile in file_tabs {
+            self.open_files(Some(profile), None);
         }
         for path in opens {
             if !self.activate_path(&path) {

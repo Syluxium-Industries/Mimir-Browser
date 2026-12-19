@@ -380,8 +380,11 @@ impl ApplicationHandler<Wake> for App {
             },
             WindowEvent::DroppedFile(path) => {
                 running.ui.drop_hover = false;
-                if let Err(error) = running.browser.open_path(&path) {
-                    running.ui.notice = Some(error);
+                let uploaded = running.browser.active_files().is_some_and(|mut files| files.drop_files(vec![path.clone()]));
+                if !uploaded {
+                    if let Err(error) = running.browser.open_path(&path) {
+                        running.ui.notice = Some(error);
+                    }
                 }
                 running.browser.window.request_redraw();
             },
@@ -1008,6 +1011,16 @@ impl Running {
                                     }
                                 }
                             }
+                        }
+                    },
+                    Some(("files", command)) => {
+                        if let Some(mut files) = browser.active_files() {
+                            files.test(command);
+                        }
+                    },
+                    Some(("term", page)) => {
+                        if let Some(mut terminal) = browser.active_terminal() {
+                            terminal.ssh_page(page);
                         }
                     },
                     Some(("dl", "pauseall")) => crate::downloads::pause_all(true),

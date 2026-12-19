@@ -1,26 +1,29 @@
 // Copyright (c) 2026 Syluxium Industries
 // SPDX-License-Identifier: MPL-2.0
 
-use std::io::{Read, Write};
-use std::net::ToSocketAddrs;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use russh::client::Handle;
 use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use sha2::Digest;
+use suppaftp::list::PosixPexQuery;
 use suppaftp::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use suppaftp::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use suppaftp::rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use suppaftp::{RustlsConnector, RustlsFtpStream};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
+use crate::netproxy::{self, Proxy};
 use crate::remote::{self, Ask, Asker, Profile, Protocol, Question};
+use crate::sitecfg::{ProxyKind, TransferMode, clean_host};
 use crate::ssh;
+use crate::transferq::{self, Queue};
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -30,13 +33,30 @@ pub struct Entry {
     pub size: u64,
     pub modified: Option<SystemTime>,
     pub modified_text: String,
+    pub mode: Option<u32>,
 }
 
 impl Entry {
     pub fn new(name: String, dir: bool, link: bool, size: u64, modified: Option<SystemTime>) -> Self {
         let modified_text = modified.map(format_time).unwrap_or_default();
-        Self { name, dir, link, size, modified, modified_text }
+        Self { name, dir, link, size, modified, modified_text, mode: None }
     }
+
+    pub fn with_mode(mut self, mode: Option<u32>) -> Self {
+        self.mode = mode.map(|mode| mode & 0o7777);
+        self
+    }
+}
+
+pub fn mode_text(mode: u32) -> String {
+    let mut out = String::with_capacity(9);
+    for shift in [6u32, 3, 0] {
+        let bits = (mode >> shift) & 7;
+        out.push(if bits & 4 != 0 { 'r' } else { '-' });
+        out.push(if bits & 2 != 0 { 'w' } else { '-' });
+        out.push(if bits & 1 != 0 { 'x' } else { '-' });
+    }
+    out
 }
 
 pub fn format_time(time: SystemTime) -> String {
@@ -69,16 +89,20 @@ pub type Progress<'a> = &'a mut dyn FnMut(u64) -> bool;
 pub trait Fs: Send {
     fn home(&mut self) -> Result<String, String>;
     fn list(&mut self, path: &str) -> Result<Vec<Entry>, String>;
+    fn stat(&mut self, path: &str) -> Option<Entry>;
     fn mkdir(&mut self, path: &str) -> Result<(), String>;
     fn rename(&mut self, from: &str, to: &str) -> Result<(), String>;
     fn remove_file(&mut self, path: &str) -> Result<(), String>;
     fn remove_dir(&mut self, path: &str) -> Result<(), String>;
-    fn download(&mut self, remote: &str, local: &Path, progress: Progress) -> Result<(), String>;
-    fn upload(&mut self, local: &Path, remote: &str, progress: Progress) -> Result<(), String>;
+    fn chmod(&mut self, path: &str, mode: u32) -> Result<(), String>;
+    fn download(&mut self, remote: &str, local: &Path, offset: u64, progress: Progress) -> Result<(), String>;
+    fn upload(&mut self, local: &Path, remote: &str, offset: u64, progress: Progress) -> Result<(), String>;
+    fn keepalive(&mut self) -> Result<(), String>;
+    fn set_modified(&mut self, _path: &str, _time: SystemTime) {}
     fn close(&mut self) {}
 }
 
-const CANCELLED: &str = "Cancelled";
+pub const CANCELLED: &str = "Cancelled";
 
 fn ftp_error(error: suppaftp::FtpError) -> String {
     match error {
@@ -181,22 +205,41 @@ struct FtpFs {
     mlsd: Option<bool>,
 }
 
-fn ftp_open(profile: &Profile, user: &str, password: &str, pinned: Option<String>) -> Result<FtpFs, FtpFailure> {
-    let host = profile.host.trim();
+#[derive(Clone)]
+pub struct FtpLogin {
+    pub profile: Profile,
+    pub user: String,
+    pub password: String,
+    pub proxy: Option<Proxy>,
+}
+
+fn ftp_open(login: &FtpLogin, pinned: Option<String>) -> Result<FtpFs, FtpFailure> {
+    let profile = &login.profile;
+    let host = clean_host(&profile.host);
     let port = if profile.port == 0 { 21 } else { profile.port };
-    let address = (host, port)
-        .to_socket_addrs()
-        .map_err(|error| FtpFailure::Other(format!("Could not find {host}: {error}")))?
-        .next()
-        .ok_or_else(|| FtpFailure::Other(format!("Could not find {host}")))?;
-    let mut stream = RustlsFtpStream::connect_timeout(address, Duration::from_secs(20)).map_err(|error| FtpFailure::Other(format!("Could not connect to {host}:{port}: {}", ftp_error(error))))?;
+    let ftp_proxy = profile.extra.proxy == ProxyKind::FtpUser;
+    let (connect_host, connect_port) = if ftp_proxy {
+        if profile.extra.proxy_host.trim().is_empty() {
+            return Err(FtpFailure::Other("Enter the FTP proxy host in the connection options.".into()));
+        }
+        (clean_host(&profile.extra.proxy_host), profile.extra.proxy_port)
+    } else {
+        (host.clone(), port)
+    };
+    let tcp = netproxy::connect(login.proxy.as_ref(), &connect_host, connect_port, Duration::from_secs(20)).map_err(FtpFailure::Other)?;
+    let ipv6 = tcp.peer_addr().map(|address| address.is_ipv6()).unwrap_or(false);
+    let mut stream = RustlsFtpStream::connect_with_stream(tcp).map_err(|error| FtpFailure::Other(format!("Could not connect to {host}:{port}: {}", ftp_error(error))))?;
+    if let Some(proxy) = login.proxy.clone() {
+        let target = connect_host.clone();
+        stream = stream.passive_stream_builder(move |address| netproxy::connect(Some(&proxy), &target, address.port(), Duration::from_secs(20)).map_err(|error| suppaftp::FtpError::ConnectionError(std::io::Error::other(error))));
+    }
     if profile.protocol == Protocol::Ftps {
         let provider = suppaftp::rustls::crypto::CryptoProvider::get_default().cloned().ok_or_else(|| FtpFailure::Other("TLS is not available".into()))?;
         let inner = rustls_platform_verifier::Verifier::new(provider).map_err(|error| FtpFailure::Other(error.to_string()))?;
         let seen = Arc::new(Mutex::new(None));
         let verifier = Pinning { inner: Arc::new(inner), pinned, seen: seen.clone() };
         let config = ClientConfig::builder().dangerous().with_custom_certificate_verifier(Arc::new(verifier)).with_no_client_auth();
-        stream = match stream.into_secure(RustlsConnector::from(Arc::new(config)), host) {
+        stream = match stream.into_secure(RustlsConnector::from(Arc::new(config)), &host) {
             Ok(stream) => stream,
             Err(error) => {
                 if let Some((print, problem)) = seen.lock().ok().and_then(|mut seen| seen.take()) {
@@ -207,17 +250,29 @@ fn ftp_open(profile: &Profile, user: &str, password: &str, pinned: Option<String
         };
     }
     if profile.active {
+        if login.proxy.is_some() {
+            return Err(FtpFailure::Other("Active mode cannot work through a SOCKS or HTTP proxy. Use passive mode.".into()));
+        }
         stream = stream.active_mode(Duration::from_secs(30));
-    } else {
+    } else if ipv6 {
+        stream.set_mode(suppaftp::Mode::ExtendedPassive);
+    } else if login.proxy.is_none() {
         stream.set_passive_nat_workaround(true);
     }
-    if let Err(error) = stream.login(user, password) {
+    let user = if ftp_proxy {
+        let target = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+        if port == 21 { format!("{}@{target}", login.user) } else { format!("{}@{target}:{port}", login.user) }
+    } else {
+        login.user.clone()
+    };
+    if let Err(error) = stream.login(user.as_str(), login.password.as_str()) {
         return Err(match error {
             suppaftp::FtpError::UnexpectedResponse(_) => FtpFailure::Login(ftp_error(error)),
             other => FtpFailure::Other(ftp_error(other)),
         });
     }
-    stream.transfer_type(suppaftp::types::FileType::Binary).map_err(|error| FtpFailure::Other(ftp_error(error)))?;
+    let kind = if profile.extra.mode == TransferMode::Ascii { suppaftp::types::FileType::Ascii(suppaftp::types::FormatControl::Default) } else { suppaftp::types::FileType::Binary };
+    stream.transfer_type(kind).map_err(|error| FtpFailure::Other(ftp_error(error)))?;
     Ok(FtpFs { stream, mlsd: None })
 }
 
@@ -226,6 +281,42 @@ fn parse_line(line: &str) -> Option<suppaftp::list::File> {
         .ok()
         .or_else(|| suppaftp::list::ListParser::parse_dos(line).ok())
         .or_else(|| suppaftp::list::ListParser::parse_mlsd(line).ok())
+}
+
+fn ftp_mode(file: &suppaftp::list::File) -> u32 {
+    let mut mode = 0;
+    for (shift, who) in [(6, PosixPexQuery::Owner), (3, PosixPexQuery::Group), (0, PosixPexQuery::Others)] {
+        let mut bits = 0;
+        if file.can_read(who) {
+            bits |= 4;
+        }
+        if file.can_write(who) {
+            bits |= 2;
+        }
+        if file.can_execute(who) {
+            bits |= 1;
+        }
+        mode |= bits << shift;
+    }
+    mode
+}
+
+fn open_local_for_write(local: &Path, offset: u64) -> Result<std::fs::File, String> {
+    if offset == 0 {
+        return std::fs::File::create(local).map_err(|error| format!("Could not create {}: {error}", local.display()));
+    }
+    let mut file = std::fs::OpenOptions::new().write(true).open(local).map_err(|error| format!("Could not open {}: {error}", local.display()))?;
+    file.set_len(offset).map_err(|error| error.to_string())?;
+    file.seek(SeekFrom::Start(offset)).map_err(|error| error.to_string())?;
+    Ok(file)
+}
+
+fn open_local_for_read(local: &Path, offset: u64) -> Result<std::fs::File, String> {
+    let mut file = std::fs::File::open(local).map_err(|error| format!("Could not read {}: {error}", local.display()))?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset)).map_err(|error| error.to_string())?;
+    }
+    Ok(file)
 }
 
 impl Fs for FtpFs {
@@ -264,9 +355,16 @@ impl Fs for FtpFs {
                 continue;
             }
             let link = file.is_symlink();
-            entries.push(Entry::new(name, file.is_directory(), link, file.size() as u64, Some(file.modified())));
+            let mode = ftp_mode(&file);
+            entries.push(Entry::new(name, file.is_directory(), link, file.size() as u64, Some(file.modified())).with_mode((mode != 0).then_some(mode)));
         }
         Ok(entries)
+    }
+
+    fn stat(&mut self, path: &str) -> Option<Entry> {
+        let size = self.stream.size(path).ok()? as u64;
+        let modified = self.stream.mdtm(path).ok().and_then(|time| time.to_string().parse::<jiff::civil::DateTime>().ok()).and_then(|time| time.to_zoned(jiff::tz::TimeZone::UTC).ok()).map(|zoned| SystemTime::from(zoned.timestamp()));
+        Some(Entry::new(remote::file_name(Path::new(path)), false, false, size, modified))
     }
 
     fn mkdir(&mut self, path: &str) -> Result<(), String> {
@@ -285,8 +383,15 @@ impl Fs for FtpFs {
         self.stream.rmdir(path).map_err(ftp_error)
     }
 
-    fn download(&mut self, remote: &str, local: &Path, progress: Progress) -> Result<(), String> {
-        let mut file = std::fs::File::create(local).map_err(|error| format!("Could not create {}: {error}", local.display()))?;
+    fn chmod(&mut self, path: &str, mode: u32) -> Result<(), String> {
+        self.stream.site(format!("CHMOD {:o} {path}", mode & 0o7777)).map(|_| ()).map_err(ftp_error)
+    }
+
+    fn download(&mut self, remote: &str, local: &Path, offset: u64, progress: Progress) -> Result<(), String> {
+        let mut file = open_local_for_write(local, offset)?;
+        if offset > 0 {
+            self.stream.resume_transfer(offset as usize).map_err(ftp_error)?;
+        }
         let mut stream = self.stream.retr_as_stream(remote).map_err(ftp_error)?;
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
@@ -304,9 +409,9 @@ impl Fs for FtpFs {
         stream.finish().map_err(ftp_error)
     }
 
-    fn upload(&mut self, local: &Path, remote: &str, progress: Progress) -> Result<(), String> {
-        let mut file = std::fs::File::open(local).map_err(|error| format!("Could not read {}: {error}", local.display()))?;
-        let mut stream = self.stream.put_with_stream(remote).map_err(ftp_error)?;
+    fn upload(&mut self, local: &Path, remote: &str, offset: u64, progress: Progress) -> Result<(), String> {
+        let mut file = open_local_for_read(local, offset)?;
+        let mut stream = if offset > 0 { self.stream.append_with_stream(remote).map_err(ftp_error)? } else { self.stream.put_with_stream(remote).map_err(ftp_error)? };
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
             let count = file.read(&mut buffer).map_err(|error| error.to_string())?;
@@ -322,6 +427,10 @@ impl Fs for FtpFs {
         stream.finish().map_err(ftp_error)
     }
 
+    fn keepalive(&mut self) -> Result<(), String> {
+        self.stream.noop().map_err(ftp_error)
+    }
+
     fn close(&mut self) {
         let _ = self.stream.quit();
     }
@@ -329,11 +438,15 @@ impl Fs for FtpFs {
 
 struct SftpFs {
     sftp: SftpSession,
-    _handle: Arc<Handle<ssh::Client>>,
+    _conn: Arc<ssh::Conn>,
 }
 
 fn block<F: std::future::Future>(future: F) -> F::Output {
     remote::runtime().block_on(future)
+}
+
+fn sftp_time(seconds: Option<u32>) -> Option<SystemTime> {
+    seconds.map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds as u64))
 }
 
 impl Fs for SftpFs {
@@ -353,17 +466,24 @@ impl Fs for SftpFs {
             let link = entry.file_type().is_symlink();
             let mut dir = metadata.is_dir();
             let mut size = metadata.size.unwrap_or(0);
-            let mut modified = metadata.mtime.map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds as u64));
+            let mut modified = sftp_time(metadata.mtime);
+            let mut mode = metadata.permissions;
             if link {
                 if let Ok(target) = block(self.sftp.metadata(join(path, &name))) {
                     dir = target.is_dir();
                     size = target.size.unwrap_or(size);
-                    modified = target.mtime.map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds as u64)).or(modified);
+                    modified = sftp_time(target.mtime).or(modified);
+                    mode = target.permissions.or(mode);
                 }
             }
-            out.push(Entry::new(name, dir, link, size, modified));
+            out.push(Entry::new(name, dir, link, size, modified).with_mode(mode));
         }
         Ok(out)
+    }
+
+    fn stat(&mut self, path: &str) -> Option<Entry> {
+        let metadata = block(self.sftp.metadata(path)).ok()?;
+        Some(Entry::new(remote::file_name(Path::new(path)), metadata.is_dir(), false, metadata.size.unwrap_or(0), sftp_time(metadata.mtime)).with_mode(metadata.permissions))
     }
 
     fn mkdir(&mut self, path: &str) -> Result<(), String> {
@@ -382,11 +502,20 @@ impl Fs for SftpFs {
         block(self.sftp.remove_dir(path)).map_err(|error| error.to_string())
     }
 
-    fn download(&mut self, remote: &str, local: &Path, progress: Progress) -> Result<(), String> {
-        let mut file = std::fs::File::create(local).map_err(|error| format!("Could not create {}: {error}", local.display()))?;
+    fn chmod(&mut self, path: &str, mode: u32) -> Result<(), String> {
+        let mut attributes = FileAttributes::empty();
+        attributes.permissions = Some(mode & 0o7777);
+        block(self.sftp.set_metadata(path, attributes)).map_err(|error| error.to_string())
+    }
+
+    fn download(&mut self, remote: &str, local: &Path, offset: u64, progress: Progress) -> Result<(), String> {
+        let mut file = open_local_for_write(local, offset)?;
         let sftp = &self.sftp;
         block(async move {
             let mut source = sftp.open(remote).await.map_err(|error| error.to_string())?;
+            if offset > 0 {
+                source.seek(SeekFrom::Start(offset)).await.map_err(|error| error.to_string())?;
+            }
             let mut buffer = vec![0u8; 64 * 1024];
             loop {
                 let count = source.read(&mut buffer).await.map_err(|error| error.to_string())?;
@@ -404,11 +533,17 @@ impl Fs for SftpFs {
         })
     }
 
-    fn upload(&mut self, local: &Path, remote: &str, progress: Progress) -> Result<(), String> {
-        let mut file = std::fs::File::open(local).map_err(|error| format!("Could not read {}: {error}", local.display()))?;
+    fn upload(&mut self, local: &Path, remote: &str, offset: u64, progress: Progress) -> Result<(), String> {
+        let mut file = open_local_for_read(local, offset)?;
         let sftp = &self.sftp;
         block(async move {
-            let mut target = sftp.create(remote).await.map_err(|error| error.to_string())?;
+            let mut target = if offset > 0 {
+                let mut target = sftp.open_with_flags(remote, OpenFlags::WRITE | OpenFlags::CREATE).await.map_err(|error| error.to_string())?;
+                target.seek(SeekFrom::Start(offset)).await.map_err(|error| error.to_string())?;
+                target
+            } else {
+                sftp.create(remote).await.map_err(|error| error.to_string())?
+            };
             let mut buffer = vec![0u8; 64 * 1024];
             loop {
                 let count = file.read(&mut buffer).map_err(|error| error.to_string())?;
@@ -425,30 +560,46 @@ impl Fs for SftpFs {
         })
     }
 
+    fn keepalive(&mut self) -> Result<(), String> {
+        if self._conn.closed() { Err("The SSH connection has closed.".into()) } else { Ok(()) }
+    }
+
+    fn set_modified(&mut self, path: &str, time: SystemTime) {
+        if let Ok(seconds) = time.duration_since(SystemTime::UNIX_EPOCH) {
+            let mut attributes = FileAttributes::empty();
+            attributes.mtime = Some(seconds.as_secs() as u32);
+            attributes.atime = Some(seconds.as_secs() as u32);
+            let _ = block(self.sftp.set_metadata(path, attributes));
+        }
+    }
+
     fn close(&mut self) {
         let _ = block(async { tokio::time::timeout(Duration::from_millis(300), self.sftp.close()).await });
     }
 }
 
 pub enum Connector {
-    Ftp { profile: Profile, user: String, password: String },
-    Sftp(Arc<Handle<ssh::Client>>),
+    Ftp(FtpLogin),
+    Sftp(Arc<ssh::Conn>),
 }
 
 impl Connector {
     pub fn open(&self) -> Result<Box<dyn Fs>, String> {
         match self {
-            Connector::Ftp { profile, user, password } => {
-                let site = format!("{}:{}", profile.host.trim(), profile.port);
-                match ftp_open(profile, user, password, load_pin(&site)) {
+            Connector::Ftp(login) => {
+                let site = format!("{}:{}", clean_host(&login.profile.host), login.profile.port);
+                match ftp_open(login, load_pin(&site)) {
                     Ok(fs) => Ok(Box::new(fs)),
                     Err(FtpFailure::Untrusted(_, problem)) => Err(format!("The certificate is not trusted: {problem}")),
                     Err(FtpFailure::Login(error) | FtpFailure::Other(error)) => Err(error),
                 }
             },
-            Connector::Sftp(handle) => {
-                let sftp = block(ssh::open_sftp(handle))?;
-                Ok(Box::new(SftpFs { sftp, _handle: handle.clone() }))
+            Connector::Sftp(conn) => {
+                if conn.closed() {
+                    return Err("The SSH connection has closed.".into());
+                }
+                let sftp = block(ssh::open_sftp(conn.handle()))?;
+                Ok(Box::new(SftpFs { sftp, _conn: conn.clone() }))
             },
         }
     }
@@ -458,32 +609,70 @@ fn ask(asker: &Asker, question: Ask) -> Option<String> {
     asker(question).blocking_recv().ok().flatten()
 }
 
+fn ftp_proxy(profile: &Profile, asker: &Asker) -> Result<Option<Proxy>, String> {
+    if !matches!(profile.extra.proxy, ProxyKind::Socks5 | ProxyKind::Http) {
+        return Ok(None);
+    }
+    if profile.extra.proxy_host.trim().is_empty() {
+        return Err("Enter the proxy host in the connection options.".into());
+    }
+    let mut password = String::new();
+    if !profile.extra.proxy_user.trim().is_empty() {
+        let account = crate::secrets::proxy_account(profile);
+        password = match crate::secrets::load(&account) {
+            Some(found) => found,
+            None => {
+                let typed = ask(asker, Ask::Secret { title: "Proxy password".into(), prompt: format!("Password for {} on the proxy {}", profile.extra.proxy_user.trim(), profile.extra.proxy_host.trim()), echo: false })
+                    .ok_or("Sign-in was cancelled.")?;
+                if profile.extra.remember {
+                    let _ = crate::secrets::save(&account, &typed);
+                }
+                typed
+            },
+        };
+    }
+    Ok(Proxy::from_extra(&profile.extra, password))
+}
+
 pub fn connect(profile: &Profile, password: Option<String>, asker: &Asker, status: &(dyn Fn(String) + Send + Sync)) -> Result<(Box<dyn Fs>, Connector), String> {
     match profile.protocol {
         Protocol::Sftp | Protocol::Ssh => {
-            let handle = block(ssh::connect(profile, password, asker.clone(), status))?;
+            let conn = block(ssh::connect_shared(profile, password, asker.clone(), status))?;
             status("Starting SFTP...".into());
-            let sftp = block(ssh::open_sftp(&handle))?;
-            let handle = Arc::new(handle);
-            Ok((Box::new(SftpFs { sftp, _handle: handle.clone() }), Connector::Sftp(handle)))
+            let sftp = block(ssh::open_sftp(conn.handle()))?;
+            Ok((Box::new(SftpFs { sftp, _conn: conn.clone() }), Connector::Sftp(conn)))
         },
         Protocol::Ftp | Protocol::Ftps => {
-            let host = profile.host.trim().to_string();
+            let host = clean_host(&profile.host);
             let site = format!("{host}:{}", profile.port);
             let user = if profile.user.trim().is_empty() { "anonymous".to_string() } else { profile.user.trim().to_string() };
+            let proxy = ftp_proxy(profile, asker)?;
+            let account = crate::secrets::account(profile);
+            let mut from_keyring = false;
             let mut password = match password.filter(|password| !password.is_empty()) {
                 Some(password) => password,
                 None if user == "anonymous" || user == "ftp" => "mimir@".to_string(),
-                None => ask(asker, Ask::Secret { title: "Password".into(), prompt: format!("Password for {user} on {host}"), echo: false })
-                    .ok_or("Sign-in was cancelled.")?,
+                None => match crate::secrets::load(&account).filter(|_| profile.extra.remember) {
+                    Some(found) => {
+                        from_keyring = true;
+                        found
+                    },
+                    None => ask(asker, Ask::Secret { title: "Password".into(), prompt: format!("Password for {user} on {host}"), echo: false }).ok_or("Sign-in was cancelled.")?,
+                },
             };
             let mut attempts = 0;
             loop {
-                status(format!("Connecting to {host}..."));
-                match ftp_open(profile, &user, &password, load_pin(&site)) {
+                status(match &proxy {
+                    Some(proxy) => format!("Connecting to {host} through {}...", proxy.label()),
+                    None => format!("Connecting to {host}..."),
+                });
+                let login = FtpLogin { profile: profile.clone(), user: user.clone(), password: password.clone(), proxy: proxy.clone() };
+                match ftp_open(&login, load_pin(&site)) {
                     Ok(fs) => {
-                        let connector = Connector::Ftp { profile: profile.clone(), user, password };
-                        return Ok((Box::new(fs), connector));
+                        if profile.extra.remember && !from_keyring && user != "anonymous" {
+                            let _ = crate::secrets::save(&account, &password);
+                        }
+                        return Ok((Box::new(fs), Connector::Ftp(login)));
                     },
                     Err(FtpFailure::Untrusted(print, problem)) => {
                         let answer = ask(asker, Ask::Certificate { host: site.clone(), fingerprint: print.clone(), problem });
@@ -494,11 +683,11 @@ pub fn connect(profile: &Profile, password: Option<String>, asker: &Asker, statu
                     },
                     Err(FtpFailure::Login(error)) => {
                         attempts += 1;
+                        from_keyring = false;
                         if attempts >= 3 {
                             return Err(format!("Could not sign in: {error}"));
                         }
-                        password = ask(asker, Ask::Secret { title: "Password".into(), prompt: format!("Sign-in failed ({error}). Password for {user} on {host}"), echo: false })
-                            .ok_or("Sign-in was cancelled.")?;
+                        password = ask(asker, Ask::Secret { title: "Password".into(), prompt: format!("Sign-in failed ({error}). Password for {user} on {host}"), echo: false }).ok_or("Sign-in was cancelled.")?;
                     },
                     Err(FtpFailure::Other(error)) => return Err(error),
                 }
@@ -513,17 +702,15 @@ pub enum Job {
     Mkdir(String),
     Rename(String, String),
     Delete(Vec<(String, bool)>),
+    Chmod { paths: Vec<String>, mode: u32, recursive: bool },
     Edit { remote: String, local: PathBuf },
     SaveBack { local: PathBuf, remote: String },
+    Find { root: String, pattern: String, stop: Arc<AtomicBool> },
 }
 
-pub struct Transfer {
-    pub id: u64,
-    pub upload: bool,
-    pub local: PathBuf,
-    pub remote: String,
-    pub dir: bool,
-    pub cancel: Arc<AtomicBool>,
+pub struct Found {
+    pub path: String,
+    pub entry: Entry,
 }
 
 pub enum Note {
@@ -537,15 +724,16 @@ pub enum Note {
     Ask(Question),
     Opened { local: PathBuf, remote: String },
     Closed(Option<String>),
-    Progress { id: u64, done: u64, total: u64 },
-    Finished { id: u64, error: Option<String> },
+    Found(Vec<Found>),
+    FindDone { error: Option<String>, scanned: usize },
+    Transferred { upload: bool, local_dir: PathBuf, remote_dir: String },
 }
 
 #[derive(Clone)]
-struct Out(mpsc::Sender<Note>);
+pub struct Out(mpsc::Sender<Note>);
 
 impl Out {
-    fn send(&self, note: Note) {
+    pub fn send(&self, note: Note) {
         let _ = self.0.send(note);
         remote::wake();
     }
@@ -553,15 +741,14 @@ impl Out {
 
 pub struct Session {
     pub jobs: mpsc::Sender<Job>,
-    pub transfers: mpsc::Sender<Transfer>,
     pub notes: mpsc::Receiver<Note>,
 }
 
-pub fn start(profile: Profile, password: Option<String>) -> Session {
+pub fn start(profile: Profile, password: Option<String>, queue: Queue) -> Session {
     let (jobs, job_rx) = mpsc::channel::<Job>();
-    let (transfers, transfer_rx) = mpsc::channel::<Transfer>();
     let (note_tx, notes) = mpsc::channel();
     let out = Out(note_tx);
+    let worker_queue = queue;
     let _ = std::thread::Builder::new().name("mimir-files".into()).spawn(move || {
         let asker_out = out.clone();
         let asker: Asker = Arc::new(move |question: Ask| {
@@ -581,18 +768,78 @@ pub fn start(profile: Profile, password: Option<String>) -> Session {
         let home = if profile.path.trim().is_empty() { fs.home().unwrap_or_else(|_| "/".into()) } else { profile.path.trim().to_string() };
         out.send(Note::Connected { home });
         let connector = Arc::new(connector);
-        let transfer_out = out.clone();
-        let transfer_connector = connector.clone();
-        let _ = std::thread::Builder::new().name("mimir-transfers".into()).spawn(move || run_transfers(transfer_rx, transfer_connector, transfer_out));
-        while let Ok(job) = job_rx.recv() {
-            let result = run_job(fs.as_mut(), job, &out);
-            if let Err(error) = result {
-                out.send(Note::Error(error));
+        let keepalive = Duration::from_secs(profile.extra.keepalive.max(1) as u64);
+        let use_keepalive = profile.extra.keepalive > 0;
+        transferq::spawn_workers(worker_queue.clone(), connector.clone(), out.clone(), keepalive, use_keepalive);
+        let mut last = Instant::now();
+        loop {
+            let job = match job_rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(job) => job,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if use_keepalive && last.elapsed() >= keepalive {
+                        last = Instant::now();
+                        if let Err(error) = fs.keepalive() {
+                            match connector.open() {
+                                Ok(fresh) => {
+                                    fs.close();
+                                    fs = fresh;
+                                },
+                                Err(_) => {
+                                    out.send(Note::Closed(Some(format!("The connection was lost: {error}"))));
+                                    break;
+                                },
+                            }
+                        }
+                    }
+                    continue;
+                },
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            last = Instant::now();
+            if let Job::Find { root, pattern, stop } = job {
+                let connector = connector.clone();
+                let out = out.clone();
+                let _ = std::thread::Builder::new().name("mimir-find".into()).spawn(move || find(&connector, &root, &pattern, &stop, &out));
+                continue;
+            }
+            if let Err(error) = run_job(fs.as_mut(), job, &out) {
+                out.send(Note::Error(error.clone()));
+                if fs.keepalive().is_err() {
+                    match connector.open() {
+                        Ok(fresh) => {
+                            fs.close();
+                            fs = fresh;
+                        },
+                        Err(_) => {
+                            out.send(Note::Closed(Some(format!("The connection was lost: {error}"))));
+                            break;
+                        },
+                    }
+                }
             }
         }
+        worker_queue.shutdown();
         fs.close();
     });
-    Session { jobs, transfers, notes }
+    Session { jobs, notes }
+}
+
+fn chmod_tree(fs: &mut dyn Fs, path: &str, mode: u32, depth: usize) -> Result<(), String> {
+    fs.chmod(path, mode).map_err(|error| format!("Could not change {path}: {error}"))?;
+    if depth > 32 {
+        return Ok(());
+    }
+    if let Ok(entries) = fs.list(path) {
+        for entry in entries {
+            let child = join(path, &entry.name);
+            if entry.dir && !entry.link {
+                chmod_tree(fs, &child, mode, depth + 1)?;
+            } else if !entry.link {
+                fs.chmod(&child, mode).map_err(|error| format!("Could not change {child}: {error}"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_job(fs: &mut dyn Fs, job: Job, out: &Out) -> Result<(), String> {
@@ -614,23 +861,30 @@ fn run_job(fs: &mut dyn Fs, job: Job, out: &Out) -> Result<(), String> {
             out.send(Note::Changed);
             result?;
         },
+        Job::Chmod { paths, mode, recursive } => {
+            let result = paths.iter().try_for_each(|path| if recursive { chmod_tree(fs, path, mode, 0) } else { fs.chmod(path, mode).map_err(|error| format!("Could not change {path}: {error}")) });
+            out.send(Note::Changed);
+            result?;
+            out.send(Note::Info(format!("Permissions set to {:o}.", mode)));
+        },
         Job::Edit { remote, local } => {
             if let Some(dir) = local.parent() {
                 std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
             }
-            fs.download(&remote, &local, &mut |_| true).map_err(|error| format!("Could not open {remote}: {error}"))?;
+            fs.download(&remote, &local, 0, &mut |_| true).map_err(|error| format!("Could not open {remote}: {error}"))?;
             out.send(Note::Opened { local, remote });
         },
         Job::SaveBack { local, remote } => {
-            fs.upload(&local, &remote, &mut |_| true).map_err(|error| format!("Could not save {remote} to the server: {error}"))?;
+            fs.upload(&local, &remote, 0, &mut |_| true).map_err(|error| format!("Could not save {remote} to the server: {error}"))?;
             out.send(Note::Info(format!("Saved {} to the server.", remote::file_name(Path::new(&remote)))));
             out.send(Note::Changed);
         },
+        Job::Find { .. } => {},
     }
     Ok(())
 }
 
-fn remove_tree(fs: &mut dyn Fs, path: &str) -> Result<(), String> {
+pub fn remove_tree(fs: &mut dyn Fs, path: &str) -> Result<(), String> {
     for entry in fs.list(path)? {
         let child = join(path, &entry.name);
         if entry.dir && !entry.link {
@@ -642,129 +896,93 @@ fn remove_tree(fs: &mut dyn Fs, path: &str) -> Result<(), String> {
     fs.remove_dir(path).map_err(|error| format!("Could not delete {path}: {error}"))
 }
 
-fn remote_total(fs: &mut dyn Fs, path: &str, depth: usize) -> u64 {
-    if depth > 32 {
-        return 0;
+pub fn wildcard(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
+    let text: Vec<char> = text.to_lowercase().chars().collect();
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star, mut mark) = (None, 0usize);
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            mark = t;
+            p += 1;
+        } else if let Some(position) = star {
+            p = position + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
+        }
     }
-    let Ok(entries) = fs.list(path) else {
-        return 0;
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+pub fn matches_filter(filter: &str, name: &str) -> bool {
+    let patterns: Vec<&str> = filter.split([';', ',', ' ']).map(str::trim).filter(|part| !part.is_empty()).collect();
+    if patterns.is_empty() {
+        return true;
+    }
+    let (exclude, include): (Vec<&str>, Vec<&str>) = patterns.into_iter().partition(|pattern| pattern.starts_with('!'));
+    if exclude.iter().any(|pattern| wildcard(&pattern[1..], name)) {
+        return false;
+    }
+    include.is_empty() || include.iter().any(|pattern| if pattern.contains(['*', '?']) { wildcard(pattern, name) } else { name.to_lowercase().contains(&pattern.to_lowercase()) })
+}
+
+fn find(connector: &Connector, root: &str, pattern: &str, stop: &AtomicBool, out: &Out) {
+    let mut fs = match connector.open() {
+        Ok(fs) => fs,
+        Err(error) => {
+            out.send(Note::FindDone { error: Some(error), scanned: 0 });
+            return;
+        },
     };
-    entries.iter().map(|entry| if entry.dir && !entry.link { remote_total(fs, &join(path, &entry.name), depth + 1) } else { entry.size }).sum()
-}
-
-fn local_total(path: &Path) -> u64 {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if metadata.is_dir() {
-        std::fs::read_dir(path).map(|entries| entries.flatten().map(|entry| local_total(&entry.path())).sum()).unwrap_or(0)
-    } else {
-        metadata.len()
-    }
-}
-
-fn download_tree(fs: &mut dyn Fs, remote: &str, local: &Path, progress: Progress, depth: usize) -> Result<(), String> {
-    if depth > 32 {
-        return Ok(());
-    }
-    std::fs::create_dir_all(local).map_err(|error| format!("Could not create {}: {error}", local.display()))?;
-    for entry in fs.list(remote)? {
-        let source = join(remote, &entry.name);
-        let target = local.join(&entry.name);
-        if entry.dir && !entry.link {
-            download_tree(fs, &source, &target, progress, depth + 1)?;
-        } else {
-            fs.download(&source, &target, progress)?;
+    let pattern = if pattern.contains(['*', '?']) { pattern.to_string() } else { format!("*{pattern}*") };
+    let mut pending = vec![(root.to_string(), 0usize)];
+    let mut scanned = 0usize;
+    let mut found = 0usize;
+    let mut batch = Vec::new();
+    let mut last = Instant::now();
+    let mut error = None;
+    while let Some((dir, depth)) = pending.pop() {
+        if stop.load(Ordering::SeqCst) {
+            break;
         }
-    }
-    Ok(())
-}
-
-fn upload_tree(fs: &mut dyn Fs, local: &Path, remote: &str, progress: Progress, depth: usize) -> Result<(), String> {
-    if depth > 32 {
-        return Ok(());
-    }
-    if let Err(error) = fs.mkdir(remote) {
-        if fs.list(remote).is_err() {
-            return Err(format!("Could not create {remote}: {error}"));
-        }
-    }
-    let entries = std::fs::read_dir(local).map_err(|error| format!("Could not read {}: {error}", local.display()))?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let source = entry.path();
-        let target = join(remote, &name);
-        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-        if is_dir {
-            upload_tree(fs, &source, &target, progress, depth + 1)?;
-        } else {
-            fs.upload(&source, &target, progress)?;
-        }
-    }
-    Ok(())
-}
-
-fn run_transfers(queue: mpsc::Receiver<Transfer>, connector: Arc<Connector>, out: Out) {
-    let mut fs: Option<Box<dyn Fs>> = None;
-    while let Ok(transfer) = queue.recv() {
-        if transfer.cancel.load(Ordering::SeqCst) {
-            out.send(Note::Finished { id: transfer.id, error: Some(CANCELLED.into()) });
-            continue;
-        }
-        if fs.is_none() {
-            match connector.open() {
-                Ok(opened) => fs = Some(opened),
-                Err(error) => {
-                    out.send(Note::Finished { id: transfer.id, error: Some(error) });
-                    continue;
-                },
+        let entries = match fs.list(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        scanned += 1;
+        for entry in entries {
+            let path = join(&dir, &entry.name);
+            if wildcard(&pattern, &entry.name) {
+                found += 1;
+                batch.push(Found { path: path.clone(), entry: entry.clone() });
+            }
+            if entry.dir && !entry.link && depth < 40 {
+                pending.push((path, depth + 1));
             }
         }
-        let Some(active) = fs.as_mut() else {
-            continue;
-        };
-        let active = active.as_mut();
-        let total = if transfer.upload {
-            local_total(&transfer.local)
-        } else if transfer.dir {
-            remote_total(active, &transfer.remote, 0)
-        } else {
-            0
-        };
-        let mut done = 0u64;
-        let mut last = Instant::now();
-        let id = transfer.id;
-        let cancel = transfer.cancel.clone();
-        let progress_out = out.clone();
-        let mut progress = |count: u64| {
-            done += count;
-            if last.elapsed() >= Duration::from_millis(120) {
-                last = Instant::now();
-                progress_out.send(Note::Progress { id, done, total });
-            }
-            !cancel.load(Ordering::SeqCst)
-        };
-        let result = match (transfer.upload, transfer.dir) {
-            (true, true) => upload_tree(active, &transfer.local, &transfer.remote, &mut progress, 0),
-            (true, false) => active.upload(&transfer.local, &transfer.remote, &mut progress),
-            (false, true) => download_tree(active, &transfer.remote, &transfer.local, &mut progress, 0),
-            (false, false) => active.download(&transfer.remote, &transfer.local, &mut progress),
-        };
-        out.send(Note::Progress { id, done, total: total.max(done) });
-        if let Err(error) = &result {
-            if error != CANCELLED {
-                if let Some(mut broken) = fs.take() {
-                    broken.close();
-                }
-            } else if !transfer.dir && !transfer.upload {
-                let _ = std::fs::remove_file(&transfer.local);
-            }
+        if found >= 5000 {
+            error = Some("Stopped after 5000 matches.".to_string());
+            break;
         }
-        out.send(Note::Finished { id, error: result.err() });
+        if last.elapsed() >= Duration::from_millis(250) && !batch.is_empty() {
+            last = Instant::now();
+            out.send(Note::Found(std::mem::take(&mut batch)));
+        }
     }
-    if let Some(mut active) = fs {
-        active.close();
+    if !batch.is_empty() {
+        out.send(Note::Found(batch));
     }
+    out.send(Note::FindDone { error, scanned });
+    fs.close();
 }
 
 #[cfg(test)]
@@ -778,5 +996,17 @@ mod tests {
         assert_eq!(parent("/home/x"), "/home");
         assert_eq!(parent("/home"), "/");
         assert_eq!(parent("/"), "/");
+    }
+
+    #[test]
+    fn matches_wildcards() {
+        assert!(wildcard("*.txt", "notes.TXT"));
+        assert!(wildcard("a?c", "abc"));
+        assert!(!wildcard("*.txt", "notes.txt.bak"));
+        assert!(matches_filter("*.rs;*.toml", "main.rs"));
+        assert!(!matches_filter("*.rs;!test*", "test_one.rs"));
+        assert!(matches_filter("", "anything"));
+        assert!(matches_filter("note", "My Notes.txt"));
+        assert_eq!(mode_text(0o754), "rwxr-xr--");
     }
 }
