@@ -639,11 +639,12 @@ impl DevTools {
                         ui.label(RichText::new(format!("{w:.0} × {h:.0} at {x:.0}, {y:.0}")).monospace());
                         ui.add_space(6.0);
                     }
+                    let field_width = (ui.available_width() - 190.0).clamp(140.0, 460.0);
                     ui.label(RichText::new("Attributes").strong());
                     egui::Grid::new("mimir-devtools-attributes").num_columns(3).spacing([8.0, 2.0]).show(ui, |ui| {
                         for (name, value) in shared.selected_attributes.iter_mut() {
                             ui.label(RichText::new(name.as_str()).monospace().size(12.0).color(ui.visuals().hyperlink_color));
-                            let field = ui.add_sized([((ui.available_width() - 70.0).max(120.0)).min(420.0), 20.0], egui::TextEdit::singleline(value).font(egui::TextStyle::Monospace));
+                            let field = ui.add_sized([field_width, 20.0], egui::TextEdit::singleline(value).font(egui::TextStyle::Monospace));
                             if field.lost_focus() && field.changed() || field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                                 edits.push(Edit::SetAttribute(name.clone(), value.clone()));
                             }
@@ -670,7 +671,7 @@ impl DevTools {
                     egui::Grid::new("mimir-devtools-inline").num_columns(3).spacing([8.0, 2.0]).show(ui, |ui| {
                         for (name, value) in shared.inline_styles.iter_mut() {
                             ui.label(RichText::new(name.as_str()).monospace().size(12.0).color(ui.visuals().hyperlink_color));
-                            let field = ui.add_sized([((ui.available_width() - 70.0).max(120.0)).min(420.0), 20.0], egui::TextEdit::singleline(value).font(egui::TextStyle::Monospace));
+                            let field = ui.add_sized([field_width, 20.0], egui::TextEdit::singleline(value).font(egui::TextStyle::Monospace));
                             if field.lost_focus() && field.changed() || field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                                 edits.push(Edit::SetStyle(name.clone(), value.clone()));
                             }
@@ -818,7 +819,7 @@ impl DevTools {
             let timing: std::collections::HashMap<&str, (f64, u64)> = shared.network.iter().map(|row| (row.0.as_str(), (row.3, row.4))).collect();
             let total: u64 = shared.network.iter().map(|row| row.4).sum();
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{} requests · {} transferred", requests.len(), crate::downloads::size(total))).small());
+                ui.label(RichText::new(if total > 0 { format!("{} requests · {} transferred", requests.len(), crate::downloads::size(total)) } else { format!("{} requests", requests.len()) }).small());
                 ui.add(egui::TextEdit::singleline(&mut self.net_filter).hint_text("Filter addresses").desired_width(220.0));
             });
             let filter = self.net_filter.to_lowercase();
@@ -835,14 +836,15 @@ impl DevTools {
                             ui.end_row();
                             for (index, request) in requests.iter().enumerate().filter(|(_, request)| filter.is_empty() || request.url.to_lowercase().contains(&filter)) {
                                 ui.label(RichText::new(&request.method).size(12.0));
-                                let short = if request.url.chars().count() > 80 { format!("{}…", request.url.chars().take(78).collect::<String>()) } else { request.url.clone() };
+                                let limit = if self.net_selected.is_some() { 46 } else { 90 };
+                                let short = if request.url.chars().count() > limit { format!("{}…", request.url.chars().take(limit - 2).collect::<String>()) } else { request.url.clone() };
                                 if ui.selectable_label(self.net_selected == Some(index), RichText::new(short).monospace().size(12.0)).on_hover_text(&request.url).clicked() {
                                     self.net_selected = if self.net_selected == Some(index) { None } else { Some(index) };
                                 }
                                 ui.label(RichText::new(&request.kind).size(12.0));
                                 match timing.get(request.url.as_str()) {
                                     Some((duration, size)) => {
-                                        ui.label(RichText::new(format!("{duration:.0} ms")).size(12.0));
+                                        ui.label(RichText::new(if *duration >= 0.0 { format!("{duration:.0} ms") } else { String::new() }).size(12.0));
                                         ui.label(RichText::new(if *size > 0 { crate::downloads::size(*size) } else { String::new() }).size(12.0));
                                     },
                                     None => {
