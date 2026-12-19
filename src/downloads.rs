@@ -251,6 +251,14 @@ pub fn choose_path(name: &str) -> Option<PathBuf> {
 
 pub fn download(url: Url, referer: Option<Url>) {
     let dir = folder();
+    if crate::torrent::enabled() && crate::torrent::is_torrent_url(&url) {
+        let added = if url.scheme() == "magnet" { crate::torrent::add_magnet(url.as_str(), &dir) } else { crate::torrent::add_url(&url, &dir) };
+        if added.is_ok() {
+            ADDED.fetch_add(1, Ordering::SeqCst);
+            wake();
+            return;
+        }
+    }
     if ask() || ASK_ONCE.load(Ordering::SeqCst) {
         if let Some(path) = choose_path(&name_from_url(&url)) {
             start(url, Some(path), &dir, referer);

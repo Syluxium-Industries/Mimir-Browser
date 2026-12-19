@@ -1494,7 +1494,13 @@ impl Running {
                 Action::Recover => browser.recover_active(),
                 Action::Go(text) => {
                     let path = PathBuf::from(text.trim());
-                    if matches!(text.trim(), "about:settings" | "about:preferences" | "mimir:settings") {
+                    if text.trim().starts_with("magnet:") {
+                        match url::Url::parse(text.trim()) {
+                            Ok(link) if crate::torrent::enabled() => crate::downloads::download(link, None),
+                            Ok(_) => state.notice = Some("This is a BitTorrent link. Turn on BitTorrent in Settings > Downloads to open it.".into()),
+                            Err(_) => state.notice = Some("That magnet link is not valid.".into()),
+                        }
+                    } else if matches!(text.trim(), "about:settings" | "about:preferences" | "mimir:settings") {
                         browser.open_settings();
                     } else if matches!(text.trim(), "about:downloads" | "mimir:downloads") {
                         browser.open_downloads();

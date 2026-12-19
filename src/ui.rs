@@ -108,6 +108,7 @@ pub struct UiState {
     pub about_open: bool,
     about_icon: Option<egui::TextureHandle>,
     pub update_bubble: Option<crate::update::Outcome>,
+    torrent_applied: Option<(bool, bool, Option<u64>)>,
     pub confirm: Option<Confirm>,
     pub notice: Option<String>,
     pub bookmarks: Bookmarks,
@@ -1529,6 +1530,73 @@ fn download_row(ui: &mut egui::Ui, entry: &downloads::Item, wide: bool) {
     });
 }
 
+fn torrent_row(ui: &mut egui::Ui, torrent: &crate::torrent::TorrentStatus) {
+    use crate::torrent::TorrentState;
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width((ui.available_width() - 260.0).max(120.0));
+            ui.label(RichText::new(truncate(&torrent.name, 70)).strong()).on_hover_text(torrent.path.display().to_string());
+            if !matches!(torrent.state, TorrentState::Finished | TorrentState::Seeding) {
+                ui.add(egui::ProgressBar::new(torrent.fraction().unwrap_or(0.0)).desired_height(5.0));
+            }
+            let amount = if torrent.total_bytes > 0 {
+                format!("{} of {}", downloads::size(torrent.downloaded_bytes), downloads::size(torrent.total_bytes))
+            } else {
+                downloads::size(torrent.downloaded_bytes)
+            };
+            let status = match &torrent.state {
+                TorrentState::Metadata => "Getting the torrent's details".to_string(),
+                TorrentState::Checking => format!("Checking existing data · {amount}"),
+                TorrentState::Downloading => format!(
+                    "{amount} · {}/s down · {}/s up · {} peer{}",
+                    downloads::size(torrent.download_speed),
+                    downloads::size(torrent.upload_speed),
+                    torrent.peers,
+                    if torrent.peers == 1 { "" } else { "s" }
+                ),
+                TorrentState::Seeding => format!("Done, sharing · {}/s up · {} sent", downloads::size(torrent.upload_speed), downloads::size(torrent.uploaded_bytes)),
+                TorrentState::Paused => format!("Paused · {amount}"),
+                TorrentState::Finished => format!("Done · {}", downloads::size(torrent.total_bytes)),
+                TorrentState::Error(text) => format!("Failed · {text}"),
+            };
+            ui.label(RichText::new(format!("BitTorrent · {status}")).small());
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let id = torrent.id;
+            ui.menu_button("Remove", |ui| {
+                if ui.button("Remove, Keep the Files").clicked() {
+                    let _ = crate::torrent::remove(id, false);
+                    ui.close();
+                }
+                if ui.button("Remove and Delete the Files").clicked() {
+                    let _ = crate::torrent::remove(id, true);
+                    ui.close();
+                }
+            });
+            if ui.small_button("Folder").clicked() {
+                downloads::show_in_folder(&torrent.path);
+            }
+            match torrent.state {
+                TorrentState::Paused | TorrentState::Error(_) => {
+                    if ui.small_button("Resume").clicked() {
+                        let _ = crate::torrent::resume(id);
+                    }
+                },
+                TorrentState::Finished => {
+                    if ui.small_button("Share").on_hover_text("Keep the torrent online so others can download it from you").clicked() {
+                        let _ = crate::torrent::resume(id);
+                    }
+                },
+                _ => {
+                    if ui.small_button("Pause").clicked() {
+                        let _ = crate::torrent::pause(id);
+                    }
+                },
+            }
+        });
+    });
+}
+
 fn downloads_page(ui: &mut egui::Ui) {
     let items = downloads::items();
     ui.add_space(12.0);
@@ -1558,15 +1626,30 @@ fn downloads_page(ui: &mut egui::Ui) {
     }
     ui.label(RichText::new(summary).small());
     ui.add_space(10.0);
-    if items.is_empty() {
+    if items.is_empty() && crate::torrent::list().is_empty() {
         ui.add_space(40.0);
         ui.vertical_centered(|ui| ui.label("Nothing downloaded yet."));
         return;
     }
     let mut ordered = items.clone();
     ordered.sort_by_key(|entry| (entry.finished(), if entry.finished() { u64::MAX - entry.finished_at } else { entry.order }));
+    let torrents = crate::torrent::list();
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.set_max_width(980.0);
+        if !torrents.is_empty() {
+            ui.label(RichText::new("Torrents").strong());
+            for torrent in &torrents {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    torrent_row(ui, torrent);
+                });
+                ui.add_space(4.0);
+            }
+            if !ordered.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new("Files").strong());
+            }
+        }
         for entry in &ordered {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1613,7 +1696,12 @@ fn draw_downloads_popup(ctx: &Context, state: &mut UiState, actions: &mut Vec<Ac
     let area = egui::Area::new(egui::Id::unique("mimir-downloads-popup")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_width(width);
-            if items.is_empty() {
+            let torrents = crate::torrent::list();
+            for torrent in torrents.iter().take(3) {
+                torrent_row(ui, torrent);
+                ui.separator();
+            }
+            if items.is_empty() && torrents.is_empty() {
                 ui.label("Nothing downloaded yet.");
             }
             for (index, entry) in items.iter().take(6).enumerate() {
@@ -1970,6 +2058,13 @@ fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<Str
             changed |= ui.add(egui::DragValue::new(&mut settings.download_limit_kb).range(0..=10_000_000).suffix(" KB/s").speed(32.0)).changed();
             ui.label(RichText::new("0 means no limit").small().weak());
         });
+        changed |= ui.checkbox(&mut settings.torrents_enabled, "Download BitTorrent files and magnet links").changed();
+        if settings.torrents_enabled {
+            ui.indent("mimir-torrent-options", |ui| {
+                changed |= ui.checkbox(&mut settings.seed_after_finish, "Keep sharing a torrent after it finishes").changed();
+                ui.label(RichText::new("When on, Mimir connects to other people's computers to download and share torrents. Private windows never use BitTorrent.").small().weak());
+            });
+        }
         changed |= ui.checkbox(&mut settings.sort_downloads, "Sort finished downloads into folders by type").changed();
         if settings.sort_downloads {
             ui.label(RichText::new("A folder without a full path goes inside the download folder.").small().weak());
@@ -2111,6 +2206,19 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         (!state.settings.download_dir.trim().is_empty()).then(|| std::path::PathBuf::from(state.settings.download_dir.trim())),
         state.settings.ask_downloads,
     );
+    let torrent_wanted = (
+        state.settings.torrents_enabled && !crate::instance::private(),
+        state.settings.seed_after_finish,
+        (state.settings.download_limit_kb > 0).then_some(state.settings.download_limit_kb * 1024),
+    );
+    if state.torrent_applied != Some(torrent_wanted) {
+        if state.torrent_applied.map(|applied| applied.0) != Some(torrent_wanted.0) {
+            crate::torrent::set_enabled(torrent_wanted.0);
+        }
+        crate::torrent::set_seed_after_finish(torrent_wanted.1);
+        crate::torrent::set_limits(torrent_wanted.2, None);
+        state.torrent_applied = Some(torrent_wanted);
+    }
     downloads::configure(downloads::Options {
         max_active: state.settings.max_downloads.max(1),
         segments: state.settings.download_segments.clamp(1, 16),
@@ -2842,6 +2950,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
 
     let infos = browser.infos();
     let download_items = downloads::items();
+    let torrent_count = crate::torrent::list().len();
     let mut download_anchor: Option<egui::Rect> = None;
     let added = downloads::added();
     if added > state.downloads_seen {
@@ -3016,7 +3125,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                             .on_hover_text("The address bar and buttons control the selected pane. Click the main page to control it instead.");
                     }
                     let field = ui.add_sized(
-                        [ui.available_width() - if state.settings.show_star { 36.0 } else { 0.0 } - if download_items.is_empty() { 0.0 } else { 36.0 } - zoom_width, 26.0],
+                        [ui.available_width() - if state.settings.show_star { 36.0 } else { 0.0 } - if download_items.is_empty() && torrent_count == 0 { 0.0 } else { 36.0 } - zoom_width, 26.0],
                         egui::TextEdit::singleline(&mut state.location)
                             .id(location_id)
                             .hint_text(format!("Search with {} or enter address", if state.settings.engine == "Custom" { "your search engine" } else { state.settings.engine.as_str() })),
@@ -3067,7 +3176,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     if state.settings.show_star && icon_button(ui, Icon::Star(marked), current.is_some(), hint) {
                         actions.push(Action::ToggleBookmark(active_index));
                     }
-                    if !download_items.is_empty() {
+                    if !download_items.is_empty() || torrent_count > 0 {
                         let button = download_button(ui, &download_items, state.downloads_open);
                         if button.clicked() {
                             state.downloads_open = !state.downloads_open;

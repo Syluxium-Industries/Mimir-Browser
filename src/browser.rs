@@ -1891,6 +1891,9 @@ impl Browser {
 
     pub fn open_path(&self, path: &Path) -> Result<(), String> {
         let extension = path.extension().map(|extension| extension.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if crate::torrent::is_torrent_file(path) && crate::torrent::enabled() {
+            return crate::torrent::add_file(path, &crate::downloads::folder()).map(|_| ());
+        }
         if extension == "pdf" {
             let url = Url::from_file_path(path).map_err(|_| format!("{} is not a usable path", path.display()))?;
             match self.new_chromium_page(&url) {
@@ -2079,6 +2082,16 @@ impl WebViewDelegate for Browser {
     }
 
     fn request_navigation(&self, webview: WebView, request: NavigationRequest) {
+        if request.url.scheme() == "magnet" {
+            if crate::torrent::enabled() {
+                crate::downloads::download(request.url.clone(), webview.url());
+            } else {
+                self.notices.borrow_mut().push("This is a BitTorrent link. Turn on BitTorrent in Settings > Downloads to open it.".into());
+            }
+            request.deny();
+            self.window.request_redraw();
+            return;
+        }
         if crate::downloads::looks_like_download(&request.url) {
             crate::downloads::download(request.url.clone(), webview.url());
             request.deny();
