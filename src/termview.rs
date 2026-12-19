@@ -275,7 +275,20 @@ impl Screen {
         self.term.selection_to_string().filter(|text| !text.is_empty())
     }
 
-    fn select_all(&mut self) {
+    pub fn copy(&mut self, ctx: &egui::Context) {
+        if let Some(text) = self.selected_text() {
+            ctx.copy_text(text);
+        }
+        self.focus_request = true;
+    }
+
+    pub fn paste(&mut self, ctx: &egui::Context) {
+        self.expect_paste = Some(std::time::Instant::now());
+        self.focus_request = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    }
+
+    pub fn select_all(&mut self) {
         let top = self.term.topmost_line();
         let bottom = self.term.bottommost_line();
         let mut selection = Selection::new(SelectionType::Lines, Point::new(top, Column(0)), Side::Left);

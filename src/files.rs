@@ -982,7 +982,7 @@ fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64) -> Vec
                 });
             }
         });
-        if ui.input(|input| input.key_pressed(egui::Key::Delete)) && !pane.selected.is_empty() && ui.memory(|memory| memory.focused().is_none()) && background.hovered() {
+        if ui.input(|input| input.key_pressed(egui::Key::Delete)) && !pane.selected.is_empty() && ui.memory(|memory| memory.focused().is_none()) && ui.rect_contains_pointer(available) {
             events.push(PaneEvent::Delete(pane.chosen()));
         }
     });

@@ -1366,6 +1366,13 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                                     _ => editor.command("select_all"),
                                 }
                             }
+                        } else if let Some(mut terminal) = browser.active_terminal() {
+                            match key {
+                                Key::X | Key::C => terminal.edit(ctx, "copy"),
+                                Key::V => terminal.edit(ctx, "paste"),
+                                Key::A => terminal.edit(ctx, "select_all"),
+                                _ => {},
+                            }
                         } else {
                             actions.push(Action::PageShortcut(letter));
                         }

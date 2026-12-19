@@ -26,6 +26,7 @@ pub struct Terminal {
     hex_column: usize,
     setup_error: Option<String>,
     copy: Option<String>,
+    pending: bool,
 }
 
 impl Terminal {
@@ -43,6 +44,7 @@ impl Terminal {
             hex_column: 0,
             setup_error: None,
             copy: None,
+            pending: false,
         };
         if let Some(password) = password {
             terminal.form.password = password;
@@ -65,7 +67,8 @@ impl Terminal {
         self.hex_column = 0;
         self.question = None;
         self.status = Status::Connecting(format!("Connecting to {}...", profile.label()));
-        self.link = Some(termio::start(&profile, password, self.screen.size()));
+        self.link = None;
+        self.pending = true;
         self.profile = Some(profile);
         self.screen.focus_request = true;
     }
@@ -96,6 +99,15 @@ impl Terminal {
 
     pub fn zoom(&mut self, step: i32) {
         self.screen.zoom(step);
+    }
+
+    pub fn edit(&mut self, ctx: &egui::Context, command: &str) {
+        match command {
+            "copy" => self.screen.copy(ctx),
+            "paste" => self.screen.paste(ctx),
+            "select_all" => self.screen.select_all(),
+            _ => {},
+        }
     }
 
     pub fn claim_keys(&mut self, ctx: &egui::Context) {
@@ -181,17 +193,22 @@ impl Terminal {
         match &self.status {
             Status::Connecting(text) => {
                 let text = text.clone();
-                egui::Panel::top(egui::Id::unique(("mimir-terminal-status", self.id))).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(text);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Cancel").clicked() {
-                                action = Some(1);
-                            }
+                let corner = ui.max_rect().right_top() + egui::vec2(-12.0, 12.0);
+                egui::Area::new(egui::Id::unique(("mimir-terminal-status", self.id)))
+                    .order(egui::Order::Foreground)
+                    .pivot(egui::Align2::RIGHT_TOP)
+                    .fixed_pos(corner)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(text);
+                                if ui.button("Cancel").clicked() {
+                                    action = Some(1);
+                                }
+                            });
                         });
                     });
-                });
             },
             Status::Closed(error) => {
                 let (text, failed) = match error {
@@ -218,6 +235,7 @@ impl Terminal {
         match action {
             Some(1) => {
                 self.link = None;
+                self.pending = false;
                 self.question = None;
                 self.status = Status::Closed(Some("Connection cancelled.".into()));
             },
@@ -243,6 +261,13 @@ impl Terminal {
             return;
         }
         let output = self.screen.show(ui, dark);
+        if self.pending {
+            self.pending = false;
+            if let Some(profile) = self.profile.as_ref() {
+                self.link = Some(termio::start(profile, self.password.clone(), self.screen.size()));
+            }
+            return;
+        }
         if let Some(link) = self.link.as_ref() {
             if let Some(size) = output.resize {
                 link.resize(size);
