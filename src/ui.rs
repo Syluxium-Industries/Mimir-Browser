@@ -40,6 +40,8 @@ pub enum Action {
     CloseRight(usize),
     OpenSettings,
     OpenDownloads,
+    SiteEngineAutomatic,
+    DismissEngineNotice(String),
     FindAllTabs(search::Query),
     OpenHit(usize),
     Page(PageCommand),
@@ -955,7 +957,43 @@ fn toolbar_toggles(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
     changed
 }
 
-fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<String>) -> bool {
+fn site_engines_section(ui: &mut egui::Ui, browser: &Browser) {
+    ui.add_space(18.0);
+    ui.label(RichText::new("Site Engines").strong().size(16.0));
+    ui.add_space(4.0);
+    let mut sites = browser.sites.borrow_mut();
+    let mut automatic = sites.automatic;
+    if ui.checkbox(&mut automatic, "Switch a site to Chromium by itself when it doesn't work in Servo").changed() {
+        let _ = sites.set_automatic(automatic);
+    }
+    ui.label(RichText::new("Mimir uses Servo first. Sites known to need Chromium, such as YouTube, open in Chromium. Sites Mimir switches by itself are tried in Servo again after 30 days.").small());
+    let mut remove = None;
+    let rows: Vec<(String, String)> = sites
+        .user
+        .iter()
+        .map(|(site, engine)| (site.clone(), format!("Always {}", if *engine == crate::engine::Engine::Servo { "Servo" } else { "Chromium" })))
+        .chain(sites.learned.iter().map(|learned| (learned.site.clone(), format!("Chromium, because {}", learned.reason))))
+        .collect();
+    if rows.is_empty() {
+        ui.label(RichText::new("No site rules yet.").small().weak());
+    }
+    egui::Grid::new("mimir-site-engines").num_columns(3).spacing([16.0, 4.0]).show(ui, |ui| {
+        for (site, rule) in &rows {
+            ui.label(RichText::new(site).monospace());
+            ui.label(rule);
+            if ui.small_button("Remove").clicked() {
+                remove = Some(site.clone());
+            }
+            ui.end_row();
+        }
+    });
+    if let Some(site) = remove {
+        let _ = sites.reset(&site);
+        browser.switched.borrow_mut().remove(&site);
+    }
+}
+
+fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<String>, browser: &Browser) -> bool {
     let mut changed = false;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.set_max_width(720.0);
@@ -1043,6 +1081,8 @@ fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<Str
         ui.add_space(4.0);
         changed |= toolbar_toggles(ui, settings);
         ui.label(RichText::new("With the menu bar hidden, press Alt to show it.").small());
+
+        site_engines_section(ui, browser);
 
         ui.add_space(18.0);
         ui.label(RichText::new("Downloads").strong().size(16.0));
@@ -1519,16 +1559,30 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 }
                 ui.add_enabled_ui(page.web, |ui| {
                     ui.menu_button("Site Engine", |ui| {
-                        let mut chromium = page.chromium;
-                        if ui.radio_value(&mut chromium, false, "Servo (default)").clicked() && page.chromium {
+                        let reason = browser.engine_reason();
+                        let user = matches!(reason, Some((_, crate::engine::Why::User)));
+                        let user_engine = reason.as_ref().map(|(engine, _)| *engine);
+                        if ui.radio(!user, "Automatic").clicked() && user {
+                            actions.push(Action::SiteEngineAutomatic);
+                            ui.close();
+                        }
+                        if ui.radio(user && user_engine == Some(crate::engine::Engine::Servo), "Always Servo").clicked() {
                             actions.push(Action::SwitchEngine(false));
                             ui.close();
                         }
-                        if ui.radio_value(&mut chromium, true, "Chromium for this site").clicked() && !page.chromium {
+                        if ui.radio(user && user_engine == Some(crate::engine::Engine::Chromium), "Always Chromium").clicked() {
                             actions.push(Action::SwitchEngine(true));
                             ui.close();
                         }
-                        ui.label(RichText::new("Mimir remembers the choice for the whole site.").small());
+                        ui.separator();
+                        let explanation = match &reason {
+                            Some((_, crate::engine::Why::User)) => "You chose the engine for this site.".to_string(),
+                            Some((_, crate::engine::Why::BuiltIn(why))) => format!("Chromium, because {}.", why.to_lowercase()),
+                            Some((_, crate::engine::Why::Learned(why))) => format!("Chromium, because {why}. Mimir tries Servo again in 30 days."),
+                            _ => "Servo. Mimir switches to Chromium by itself if the site doesn't work.".to_string(),
+                        };
+                        ui.set_max_width(300.0);
+                        ui.label(RichText::new(explanation).small());
                     });
                 });
                 later(ui, "Clear Cookies for This Site", "");
@@ -1811,6 +1865,25 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     }
     draw_find_files(ctx, browser, state);
 
+    if page.chromium && !state.page_fullscreen {
+        let site = page.url.as_ref().and_then(crate::engine::site_of);
+        let reason = site.as_ref().and_then(|site| browser.switched.borrow().get(site).cloned());
+        if let (Some(site), Some(reason)) = (site, reason) {
+            Panel::top("mimir-engine-notice").show(root, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Opened in Chromium because {reason}.")).small());
+                    if ui.small_button("Use Servo for This Site").clicked() {
+                        actions.push(Action::SwitchEngine(false));
+                        actions.push(Action::DismissEngineNotice(site.clone()));
+                    }
+                    if ui.small_button("OK").clicked() {
+                        actions.push(Action::DismissEngineNotice(site.clone()));
+                    }
+                });
+            });
+        }
+    }
+
     let mut page_visible = false;
     if editor_active {
         egui::CentralPanel::default().show(root, |ui| {
@@ -1850,7 +1923,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         let current = state.last_page.clone();
         egui::CentralPanel::default().show(root, |ui| {
             egui::Frame::NONE.inner_margin(egui::Margin::symmetric(32, 8)).show(ui, |ui| {
-                settings_changed |= settings_page(ui, &mut state.settings, current);
+                settings_changed |= settings_page(ui, &mut state.settings, current, browser);
             });
         });
     } else if browser.active_crashed() {

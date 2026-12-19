@@ -248,6 +248,13 @@ impl ApplicationHandler<Wake> for App {
         };
         let now = Instant::now();
         let mut wait_until: Option<Instant> = None;
+        if let Some(due) = running.browser.next_wake() {
+            if due <= now {
+                running.browser.window.request_redraw();
+            } else {
+                wait_until = Some(due);
+            }
+        }
         if chromium::started() {
             let pump = running.pump_due.lock().ok().and_then(|slot| *slot);
             if pump.is_none_or(|due| due <= now + Duration::from_millis(1)) {
@@ -918,6 +925,10 @@ impl Running {
                 },
                 Action::Page(command) => browser.page_command(command),
                 Action::SwitchEngine(chromium) => browser.switch_engine(chromium),
+                Action::SiteEngineAutomatic => browser.reset_site_engine(),
+                Action::DismissEngineNotice(site) => {
+                    browser.switched.borrow_mut().remove(&site);
+                },
                 Action::Recover => browser.recover_active(),
                 Action::Go(text) => {
                     let path = PathBuf::from(text.trim());

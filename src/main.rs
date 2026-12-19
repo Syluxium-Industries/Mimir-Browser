@@ -8,6 +8,7 @@ mod chromium;
 mod codeview;
 mod downloads;
 mod editor;
+mod engine;
 mod highlight;
 mod keys;
 mod languages;

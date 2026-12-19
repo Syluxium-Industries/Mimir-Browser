@@ -19,7 +19,7 @@ use winit::window::{CursorIcon, Window};
 
 use crate::chromium::{self, Page};
 use crate::editor::Editor;
-use crate::settings::ChromiumSites;
+use crate::engine::{self, SiteEngines};
 
 pub enum Content {
     Web(WebView),
@@ -123,7 +123,9 @@ pub struct Browser {
     pub controls: RefCell<Vec<Control>>,
     pub find_status: Cell<Option<(usize, usize)>>,
     pub page_cursor: Cell<Option<CursorIcon>>,
-    sites: RefCell<ChromiumSites>,
+    pub sites: RefCell<SiteEngines>,
+    probes: RefCell<Vec<(WebViewId, Instant, bool)>>,
+    pub switched: RefCell<std::collections::HashMap<String, String>>,
     chromium_wake: chromium::Wake,
     pump_due: Arc<Mutex<Option<Instant>>>,
     pub notices: RefCell<Vec<String>>,
@@ -159,7 +161,9 @@ impl Browser {
             controls: RefCell::new(Vec::new()),
             find_status: Cell::new(None),
             page_cursor: Cell::new(Some(CursorIcon::Default)),
-            sites: RefCell::new(ChromiumSites::load()),
+            sites: RefCell::new(SiteEngines::load()),
+            probes: RefCell::new(Vec::new()),
+            switched: RefCell::new(std::collections::HashMap::new()),
             chromium_wake,
             pump_due,
             notices: RefCell::new(Vec::new()),
@@ -297,6 +301,90 @@ impl Browser {
             }
         }
         problems
+    }
+
+    pub fn next_wake(&self) -> Option<Instant> {
+        self.probes.borrow().iter().map(|(_, due, _)| *due).min()
+    }
+
+    pub fn reset_site_engine(&self) {
+        let Some(url) = self.page_state().url else {
+            return;
+        };
+        if let Some(site) = engine::site_of(&url) {
+            if let Err(error) = self.sites.borrow_mut().reset(&site) {
+                self.notices.borrow_mut().push(format!("Could not save the site engine: {error}"));
+            }
+            self.switched.borrow_mut().remove(&site);
+        }
+        let chromium = self.sites.borrow().wants_chromium(&url);
+        if chromium != self.site_uses_chromium() {
+            let content = if chromium { self.new_chromium_page(&url) } else { Some(Content::Web(self.build_webview(url))) };
+            if let Some(content) = content {
+                self.replace_active(content);
+            }
+        }
+    }
+
+    pub fn engine_reason(&self) -> Option<(engine::Engine, engine::Why)> {
+        let url = self.page_state().url?;
+        Some(self.sites.borrow().choose(&url))
+    }
+
+    fn auto_switch(&self, id: WebViewId, url: Url, reason: String) {
+        if !self.sites.borrow().may_learn(&url) || chromium::runtime_dir().is_none() {
+            return;
+        }
+        if let Err(error) = self.sites.borrow_mut().learn(&url, &reason) {
+            self.notices.borrow_mut().push(format!("Could not save the site engine: {error}"));
+        }
+        if let Some(site) = engine::site_of(&url) {
+            self.switched.borrow_mut().insert(site, reason);
+        }
+        self.probes.borrow_mut().retain(|(probe, _, _)| *probe != id);
+        self.crashed.borrow_mut().remove(&id);
+        self.handoffs.borrow_mut().push((id, url));
+        self.window.request_redraw();
+    }
+
+    fn run_probes(&self) {
+        let now = Instant::now();
+        let due: Vec<(WebViewId, bool)> = {
+            let mut probes = self.probes.borrow_mut();
+            let ready: Vec<(WebViewId, bool)> = probes.iter().filter(|(_, at, _)| *at <= now).map(|(id, _, last)| (*id, *last)).collect();
+            probes.retain(|(_, at, _)| *at > now);
+            ready
+        };
+        for (id, last) in due {
+            let webview = self.tabs.borrow().iter().find_map(|tab| match &tab.content {
+                Content::Web(webview) if webview.id() == id => Some(webview.clone()),
+                _ => None,
+            });
+            let Some(webview) = webview else {
+                continue;
+            };
+            let Some(url) = webview.url() else {
+                continue;
+            };
+            if !self.sites.borrow().may_learn(&url) {
+                continue;
+            }
+            let me = self.me.borrow().clone();
+            webview.evaluate_javascript(engine::PROBE_SCRIPT, move |result| {
+                let (Ok(JSValue::String(raw)), Some(browser)) = (result, me.upgrade()) else {
+                    return;
+                };
+                let Some(probe) = engine::Probe::parse(&raw) else {
+                    return;
+                };
+                if std::env::var_os("MIMIR_PROBE_LOG").is_some() {
+                    eprintln!("mimir probe {url}: text {} unsupported {} visual {} scripts {} errors {} messages {:?}", probe.text, probe.unsupported, probe.visual, probe.scripts, probe.errors, probe.messages);
+                }
+                if let Some(reason) = probe.verdict(last) {
+                    browser.auto_switch(id, url, reason);
+                }
+            });
+        }
     }
 
     pub fn open_downloads(&self) {
@@ -556,6 +644,7 @@ impl Browser {
     }
 
     pub fn poll_chromium(&self) {
+        self.run_probes();
         let mut opened = Vec::new();
         let mut sources = Vec::new();
         for tab in self.tabs.borrow().iter() {
@@ -1023,6 +1112,14 @@ impl WebViewDelegate for Browser {
         if status != LoadStatus::Complete {
             return;
         }
+        if webview.url().is_some_and(|url| self.sites.borrow().may_learn(&url)) {
+            let id = webview.id();
+            let now = Instant::now();
+            let mut probes = self.probes.borrow_mut();
+            probes.retain(|(probe, _, _)| *probe != id);
+            probes.push((id, now + std::time::Duration::from_millis(3000), false));
+            probes.push((id, now + std::time::Duration::from_millis(9000), true));
+        }
         let me = self.me.borrow().clone();
         let id = webview.id();
         webview.evaluate_javascript(UNKNOWN_CONTENT_SCRIPT, move |result| {
@@ -1054,6 +1151,9 @@ impl WebViewDelegate for Browser {
     fn notify_crashed(&self, webview: WebView, reason: String, _backtrace: Option<String>) {
         eprintln!("mimir: page crashed: {reason}");
         self.crashed.borrow_mut().insert(webview.id());
+        if let Some(url) = webview.url() {
+            self.auto_switch(webview.id(), url, "Servo crashed on this page".into());
+        }
         self.window.request_redraw();
     }
 

@@ -1,4 +1,31 @@
 (function () {
+    if (window.__mimirState) {
+        return;
+    }
+    var state = { errors: 0, messages: [] };
+    try {
+        Object.defineProperty(window, "__mimirState", { value: state, enumerable: false });
+    } catch (error) {
+        return;
+    }
+    var note = function (text) {
+        state.errors++;
+        if (state.messages.length < 40) {
+            state.messages.push(String(text).slice(0, 200));
+        }
+    };
+    window.addEventListener("error", function (event) {
+        if (event.target && event.target !== window && !event.message) {
+            return;
+        }
+        note(event.message || (event.error && event.error.message) || "error");
+    }, true);
+    window.addEventListener("unhandledrejection", function (event) {
+        var reason = event.reason;
+        note((reason && (reason.message || String(reason))) || "rejection");
+    });
+})();
+(function () {
     if (typeof Element === "undefined" || typeof Element.prototype.animate === "function") {
         return;
     }
@@ -97,4 +124,112 @@
             return [];
         };
     }
+})();
+(function () {
+    if (typeof window.IntersectionObserver === "function") {
+        return;
+    }
+    var observers = [];
+    var scheduled = false;
+    var viewport = function (root) {
+        if (root && root.getBoundingClientRect) {
+            return root.getBoundingClientRect();
+        }
+        var width = window.innerWidth || document.documentElement.clientWidth;
+        var height = window.innerHeight || document.documentElement.clientHeight;
+        return { top: 0, left: 0, right: width, bottom: height, width: width, height: height, x: 0, y: 0 };
+    };
+    var margin = function (text) {
+        var parts = String(text || "0px").trim().split(/\s+/).map(function (part) { return parseFloat(part) || 0; });
+        while (parts.length < 4) {
+            parts.push(parts[parts.length === 3 ? 1 : 0]);
+        }
+        return parts;
+    };
+    var check = function () {
+        scheduled = false;
+        observers.forEach(function (observer) {
+            var root = viewport(observer.root);
+            var m = observer._margin;
+            var bounds = { top: root.top - m[0], right: root.right + m[1], bottom: root.bottom + m[2], left: root.left - m[3] };
+            var entries = [];
+            observer._targets.forEach(function (record) {
+                var rect = record.target.getBoundingClientRect();
+                var top = Math.max(rect.top, bounds.top);
+                var bottom = Math.min(rect.bottom, bounds.bottom);
+                var left = Math.max(rect.left, bounds.left);
+                var right = Math.min(rect.right, bounds.right);
+                var width = Math.max(0, right - left);
+                var height = Math.max(0, bottom - top);
+                var area = rect.width * rect.height;
+                var ratio = area > 0 ? (width * height) / area : (width >= 0 && height >= 0 && rect.bottom >= bounds.top && rect.top <= bounds.bottom ? 1 : 0);
+                var visible = rect.bottom >= bounds.top && rect.top <= bounds.bottom && rect.right >= bounds.left && rect.left <= bounds.right;
+                var level = observer.thresholds.filter(function (threshold) { return ratio >= threshold; }).length;
+                if (record.visible !== visible || record.level !== level) {
+                    record.visible = visible;
+                    record.level = level;
+                    entries.push({
+                        target: record.target,
+                        isIntersecting: visible,
+                        intersectionRatio: visible ? ratio : 0,
+                        boundingClientRect: rect,
+                        intersectionRect: { top: top, left: left, bottom: bottom, right: right, width: width, height: height, x: left, y: top },
+                        rootBounds: root,
+                        time: Date.now()
+                    });
+                }
+            });
+            if (entries.length) {
+                try {
+                    observer._callback.call(observer, entries, observer);
+                } catch (error) {
+                    setTimeout(function () { throw error; });
+                }
+            }
+        });
+    };
+    var schedule = function () {
+        if (!scheduled) {
+            scheduled = true;
+            (window.requestAnimationFrame || setTimeout)(check, 16);
+        }
+    };
+    window.addEventListener("scroll", schedule, true);
+    window.addEventListener("resize", schedule);
+    setInterval(schedule, 400);
+    var IntersectionObserver = function (callback, options) {
+        options = options || {};
+        this._callback = callback;
+        this._targets = [];
+        this._margin = margin(options.rootMargin);
+        this.root = options.root || null;
+        this.rootMargin = options.rootMargin || "0px";
+        var threshold = options.threshold === undefined ? [0] : options.threshold;
+        this.thresholds = (Array.isArray(threshold) ? threshold : [threshold]).slice().sort();
+    };
+    IntersectionObserver.prototype.observe = function (target) {
+        if (!target || this._targets.some(function (record) { return record.target === target; })) {
+            return;
+        }
+        this._targets.push({ target: target, visible: null, level: -1 });
+        if (observers.indexOf(this) < 0) {
+            observers.push(this);
+        }
+        schedule();
+    };
+    IntersectionObserver.prototype.unobserve = function (target) {
+        this._targets = this._targets.filter(function (record) { return record.target !== target; });
+    };
+    IntersectionObserver.prototype.disconnect = function () {
+        this._targets = [];
+        var index = observers.indexOf(this);
+        if (index >= 0) {
+            observers.splice(index, 1);
+        }
+    };
+    IntersectionObserver.prototype.takeRecords = function () {
+        return [];
+    };
+    window.IntersectionObserver = IntersectionObserver;
+    window.IntersectionObserverEntry = function () {};
 })();
