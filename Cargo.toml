@@ -1,6 +1,6 @@
 [package]
 name = "mimir"
-version = "1.8.0"
+version = "1.8.1"
 edition = "2024"
 license = "MPL-2.0"
 description = "A plain, fast web browser"
@@ -55,6 +55,8 @@ roxmltree = "0.21"
 debug = 1
 
 [target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
 zbus = "5.19"
 libc = "0.2"
 

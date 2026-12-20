@@ -23,6 +23,7 @@ use crate::editor::Editor;
 use crate::engine::{self, SiteEngines};
 use crate::files::Files;
 use crate::remote::Profile;
+use crate::sitetheme::{self, Look, SiteTheme, SiteThemes};
 use crate::terminal::Terminal;
 
 pub enum Content {
@@ -226,6 +227,8 @@ pub struct Browser {
     pub find_status: Cell<Option<(usize, usize)>>,
     pub page_cursor: Cell<Option<CursorIcon>>,
     pub sites: RefCell<SiteEngines>,
+    pub themes: RefCell<SiteThemes>,
+    force_all: Cell<bool>,
     probes: RefCell<Vec<(WebViewId, Instant, bool)>>,
     pub switched: RefCell<std::collections::HashMap<String, String>>,
     chromium_wake: chromium::Wake,
@@ -274,6 +277,8 @@ impl Browser {
             find_status: Cell::new(None),
             page_cursor: Cell::new(Some(CursorIcon::Default)),
             sites: RefCell::new(SiteEngines::load()),
+            themes: RefCell::new(SiteThemes::load()),
+            force_all: Cell::new(false),
             probes: RefCell::new(Vec::new()),
             switched: RefCell::new(std::collections::HashMap::new()),
             chromium_wake,
@@ -321,26 +326,67 @@ impl Browser {
     }
 
     fn build_webview_on(&self, url: Url, surface: Rc<dyn RenderingContext>) -> WebView {
+        let look = self.look_for(Some(&url));
         let webview = WebViewBuilder::new(&self.servo, surface)
             .url(url)
             .user_content_manager(self.user_content.clone())
             .hidpi_scale_factor(self.scale())
             .delegate(self.me())
             .build();
-        if let Some(dark) = self.page_dark.get() {
-            webview.notify_theme_change(if dark { Theme::Dark } else { Theme::Light });
+        if let Some(look) = look {
+            webview.notify_theme_change(if look.dark { Theme::Dark } else { Theme::Light });
         }
         webview
     }
 
-    pub fn set_page_theme(&self, dark: bool) {
+    pub fn set_page_theme(&self, dark: bool, force_all: bool) {
         self.page_dark.set(Some(dark));
+        self.force_all.set(force_all);
+        chromium::set_color_scheme(dark);
+        self.apply_looks();
+    }
+
+    fn look_for(&self, url: Option<&Url>) -> Option<Look> {
+        let dark = self.page_dark.get()?;
+        Some(self.themes.borrow().look(url, dark, self.force_all.get()))
+    }
+
+    fn apply_servo_look(&self, webview: &WebView) {
+        if let Some(look) = self.look_for(webview.url().as_ref()) {
+            webview.notify_theme_change(if look.dark { Theme::Dark } else { Theme::Light });
+            webview.evaluate_javascript(sitetheme::force_script(look.force), |_| {});
+        }
+    }
+
+    fn apply_looks(&self) {
         for tab in self.tabs.borrow().iter() {
             if let Content::Web(webview) = &tab.content {
-                webview.notify_theme_change(if dark { Theme::Dark } else { Theme::Light });
+                self.apply_servo_look(webview);
             }
         }
-        chromium::set_color_scheme(dark);
+        self.window.request_redraw();
+    }
+
+    pub fn site_theme(&self) -> Option<Option<SiteTheme>> {
+        let url = self.page_state().url?;
+        url.host_str()?;
+        Some(self.themes.borrow().rule(&url))
+    }
+
+    pub fn set_site_theme(&self, theme: Option<SiteTheme>) {
+        let Some(url) = self.page_state().url else {
+            return;
+        };
+        let result = self.themes.borrow_mut().set(&url, theme);
+        if let Err(error) = result {
+            self.notices.borrow_mut().push(format!("The site theme could not be saved: {error}"));
+        }
+        self.apply_looks();
+    }
+
+    pub fn remove_site_theme(&self, site: &str) {
+        let _ = self.themes.borrow_mut().remove(site);
+        self.apply_looks();
     }
 
     fn unknown_content(&self, id: WebViewId, mime: String) {
@@ -876,6 +922,9 @@ impl Browser {
         for tab in self.tabs.borrow().iter() {
             if let Content::Chromium(page) = &tab.content {
                 page.apply_site_zoom();
+                if let Some(look) = self.look_for(page.url().as_ref()) {
+                    page.apply_look(look);
+                }
                 if page.print_pending.get() && page.ready() && !page.shared.loading.get() {
                     page.print_pending.set(false);
                     page.print();
@@ -1990,6 +2039,7 @@ impl WebViewDelegate for Browser {
 
     fn notify_url_changed(&self, webview: WebView, url: Url) {
         crate::history::visit(&url, None);
+        self.apply_servo_look(&webview);
         let wanted = crate::zoom::get(&url);
         if (webview.page_zoom() - wanted).abs() > 0.001 {
             webview.set_page_zoom(wanted);
@@ -2008,6 +2058,9 @@ impl WebViewDelegate for Browser {
         self.window.request_redraw();
         if status != LoadStatus::Complete {
             return;
+        }
+        if self.look_for(webview.url().as_ref()).is_some_and(|look| look.force) {
+            self.apply_servo_look(&webview);
         }
         if webview.url().is_some_and(|url| self.sites.borrow().may_learn(&url)) {
             let id = webview.id();

@@ -124,7 +124,7 @@ pub struct UiState {
     pub find_text: String,
     pub find_case: bool,
     find_focus: bool,
-    applied: Option<(bool, f32)>,
+    applied: Option<(bool, f32, bool)>,
     pub system_dark: Option<bool>,
     pub page_fullscreen: bool,
     pub downloads_open: bool,
@@ -2021,6 +2021,31 @@ fn site_engines_section(ui: &mut egui::Ui, browser: &Browser) {
     }
 }
 
+fn site_themes_section(ui: &mut egui::Ui, browser: &Browser) {
+    ui.add_space(18.0);
+    ui.label(RichText::new("Site Themes").strong().size(16.0));
+    ui.add_space(4.0);
+    ui.label(RichText::new("Choose a theme for a site from Tools, Site Theme while the site is open.").small());
+    let rows: Vec<(String, &'static str)> = browser.themes.borrow().rules.iter().map(|(site, theme)| (site.clone(), theme.label())).collect();
+    if rows.is_empty() {
+        ui.label(RichText::new("No site themes yet.").small().weak());
+    }
+    let mut remove = None;
+    egui::Grid::new("mimir-site-themes").num_columns(3).spacing([16.0, 4.0]).show(ui, |ui| {
+        for (site, theme) in &rows {
+            ui.label(RichText::new(site).monospace());
+            ui.label(*theme);
+            if ui.small_button("Remove").clicked() {
+                remove = Some(site.clone());
+            }
+            ui.end_row();
+        }
+    });
+    if let Some(site) = remove {
+        browser.remove_site_theme(&site);
+    }
+}
+
 fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<String>, browser: &Browser) -> bool {
     let mut changed = false;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -2094,6 +2119,7 @@ fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<Str
             changed |= ui.radio_value(&mut settings.theme, Theme::Light, "Light").changed();
             changed |= ui.radio_value(&mut settings.theme, Theme::Dark, "Dark").changed();
         });
+        changed |= ui.checkbox(&mut settings.force_dark, "Darken sites that have no dark look when the theme is dark").changed();
         ui.horizontal(|ui| {
             ui.label("Interface size");
             let current = (settings.scale * 100.0).round();
@@ -2120,6 +2146,7 @@ fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<Str
         ui.label(RichText::new("With the menu bar hidden, press Alt to show it.").small());
 
         site_engines_section(ui, browser);
+        site_themes_section(ui, browser);
 
         ui.add_space(18.0);
         ui.label(RichText::new("Downloads").strong().size(16.0));
@@ -2269,6 +2296,540 @@ fn request_quit(browser: &Browser, state: &mut UiState, actions: &mut Vec<Action
     }
 }
 
+fn main_menus(ui: &mut egui::Ui, browser: &Browser, state: &mut UiState, actions: &mut Vec<Action>, settings_changed: &mut bool, page: &browser::PageState) {
+    let ctx = &ui.ctx().clone();
+    let active = page.web.then_some(());
+    let active_index = browser.active_index();
+    let editor_active = browser.active_editor().is_some();
+    let (editor_has_path, editor_is_html) = browser
+        .active_editor()
+        .map(|editor| (editor.path.is_some(), editor.is_html()))
+        .unwrap_or((false, false));
+    let can_back = page.can_back;
+    let can_forward = page.can_forward;
+    ui.menu_button("File", |ui| {
+        if item(ui, "New Tab", "Ctrl+T") {
+            actions.push(Action::NewTab);
+        }
+        if item(ui, "Open Folder...", "Ctrl+Shift+E") {
+            if let Some(dir) = rfd::FileDialog::new().set_title("Open Folder").pick_folder() {
+                actions.push(Action::OpenFolder(dir));
+            }
+        }
+        if item_if(ui, state.workspace.is_some(), "Go to File in Folder...", "Ctrl+Alt+O") {
+            state.quick_open = Some(crate::workspace::QuickOpen::default());
+        }
+        if item_if(ui, state.workspace.is_some(), "Close Folder", "") {
+            state.workspace = None;
+            state.settings.workspace.clear();
+            *settings_changed = true;
+        }
+        ui.separator();
+        if item(ui, "New Text File", "Ctrl+Shift+N") {
+            actions.push(Action::NewEditor);
+        }
+        if item(ui, "New Window", "Ctrl+N") {
+            actions.push(Action::NewWindow(false));
+        }
+        if item(ui, "New Private Window", "Ctrl+Shift+P") {
+            actions.push(Action::NewWindow(true));
+        }
+        if item(ui, "New Terminal", "Ctrl+Alt+T") {
+            actions.push(Action::NewTerminal);
+        }
+        if item(ui, "New Connection (SSH, Telnet, Serial)...", "") {
+            actions.push(Action::NewConnection);
+        }
+        if item(ui, "New File Transfer...", "Ctrl+Shift+X") {
+            actions.push(Action::NewFileTransfer);
+        }
+        ui.separator();
+        if item(ui, "Open File...", "Ctrl+O") {
+            actions.push(Action::OpenFile);
+        }
+        if editor_active {
+            if item(ui, "Save", "Ctrl+S") {
+                actions.push(Action::Save(active_index));
+            }
+            if item(ui, "Save As...", "Ctrl+Shift+S") {
+                actions.push(Action::SaveAs(active_index));
+            }
+        } else if item_if(ui, page.url.is_some(), "Save Page As...", "Ctrl+S") {
+            actions.push(Action::SavePage);
+        }
+        if item_if(ui, page.url.is_some() && !editor_active, "Print...", "Ctrl+P") {
+            actions.push(Action::Print);
+        }
+        ui.separator();
+        if item(ui, "Close Tab", "Ctrl+W") {
+            request_close(browser, state, actions, active_index);
+        }
+        if item(ui, "Exit", "Ctrl+Q") {
+            request_quit(browser, state, actions);
+        }
+    });
+    ui.menu_button("Edit", |ui| {
+        let edits: [(&str, &str, &'static str, Key); 6] = [
+            ("Undo", "Ctrl+Z", "z", Key::Z),
+            ("Redo", "Ctrl+Y", "y", Key::Y),
+            ("Cut", "Ctrl+X", "x", Key::X),
+            ("Copy", "Ctrl+C", "c", Key::C),
+            ("Paste", "Ctrl+V", "v", Key::V),
+            ("Select All", "Ctrl+A", "a", Key::A),
+        ];
+        for (position, (label, keys, letter, key)) in edits.into_iter().enumerate() {
+            if position == 2 {
+                ui.separator();
+            }
+            if item(ui, label, keys) {
+                if editor_active {
+                    if let Some(mut editor) = browser.active_editor() {
+                        match key {
+                            Key::X | Key::C => {
+                                let text = editor.view.selected_text();
+                                if !text.is_empty() {
+                                    ctx.copy_text(text);
+                                    if key == Key::X {
+                                        let (start, end) = editor.view.selection();
+                                        editor.view.replace_range(start, end, "");
+                                    }
+                                }
+                                editor.view.focus = true;
+                            },
+                            Key::V => {
+                                editor.view.focus = true;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                            },
+                            Key::Z => editor.command("undo"),
+                            Key::Y => editor.command("redo"),
+                            _ => editor.command("select_all"),
+                        }
+                    }
+                } else if let Some(mut terminal) = browser.active_terminal() {
+                    match key {
+                        Key::X | Key::C => terminal.edit(ctx, "copy"),
+                        Key::V => terminal.edit(ctx, "paste"),
+                        Key::A => terminal.edit(ctx, "select_all"),
+                        _ => {},
+                    }
+                } else {
+                    actions.push(Action::PageShortcut(letter));
+                }
+            }
+        }
+        ui.separator();
+        if editor_active {
+            if item(ui, "Find...", "Ctrl+F") {
+                if let Some(mut editor) = browser.active_editor() {
+                    editor.open_find(false);
+                }
+            }
+            if item(ui, "Replace...", "Ctrl+H") {
+                if let Some(mut editor) = browser.active_editor() {
+                    editor.open_find(true);
+                }
+            }
+            if item(ui, "Go to Line...", "Ctrl+G") {
+                if let Some(mut editor) = browser.active_editor() {
+                    editor.command("goto");
+                }
+            }
+            if item(ui, "Find in All Open Files", "") {
+                if let Some(editor) = browser.active_editor() {
+                    actions.push(Action::FindAllTabs(editor.find_all_tabs_query()));
+                }
+            }
+            ui.separator();
+            let commands: [(&str, &str, &str); 12] = [
+                ("Toggle Comment", "Ctrl+/", "comment"),
+                ("Duplicate Line or Selection", "Ctrl+D", "duplicate"),
+                ("Delete Line", "Ctrl+Shift+L", "delete_line"),
+                ("Move Line Up", "Alt+Up", "line_up"),
+                ("Move Line Down", "Alt+Down", "line_down"),
+                ("UPPERCASE", "Ctrl+Shift+U", "upper"),
+                ("lowercase", "Ctrl+Alt+U", "lower"),
+                ("Suggest Words", "Ctrl+Space", "complete"),
+                ("Fold Block", "Ctrl+Shift+[", "fold"),
+                ("Unfold Block", "Ctrl+Shift+]", "unfold"),
+                ("Fold All", "Alt+0", "fold_all"),
+                ("Unfold All", "Alt+Shift+0", "unfold_all"),
+            ];
+            for (index, (label, keys, command)) in commands.into_iter().enumerate() {
+                if index == 5 || index == 8 {
+                    ui.separator();
+                }
+                if item(ui, label, keys) {
+                    if let Some(mut editor) = browser.active_editor() {
+                        editor.command(command);
+                    }
+                }
+            }
+            ui.menu_button("Line Operations", |ui| {
+                let operations: [(&str, &str); 12] = [
+                    ("Sort Lines A to Z", "lines:sort"),
+                    ("Sort Lines Z to A", "lines:sort_desc"),
+                    ("Sort Lines Ignoring Case", "lines:sort_nocase"),
+                    ("Sort Lines as Numbers", "lines:sort_numeric"),
+                    ("Reverse Line Order", "lines:reverse"),
+                    ("Remove Duplicate Lines", "lines:unique"),
+                    ("Remove Empty Lines", "lines:remove_empty"),
+                    ("Trim Trailing Spaces", "lines:trim_trailing"),
+                    ("Trim Leading Spaces", "lines:trim_leading"),
+                    ("Join Lines", "lines:join"),
+                    ("Tabs to Spaces", "lines:tabs_to_spaces"),
+                    ("Leading Spaces to Tabs", "lines:spaces_to_tabs"),
+                ];
+                ui.label(RichText::new("Works on the selected lines, or the whole file").small().weak());
+                for (index, (label, command)) in operations.into_iter().enumerate() {
+                    if index == 5 || index == 10 {
+                        ui.separator();
+                    }
+                    if item(ui, label, "") {
+                        if let Some(mut editor) = browser.active_editor() {
+                            editor.command(command);
+                        }
+                    }
+                }
+            });
+            ui.menu_button("Multiple Cursors", |ui| {
+                for (label, keys, command) in [
+                    ("Select All Occurrences", "Alt+F3", "occurrences"),
+                    ("Add Cursor Above", "Ctrl+Alt+Up", "caret_above"),
+                    ("Add Cursor Below", "Ctrl+Alt+Down", "caret_below"),
+                ] {
+                    if item(ui, label, keys) {
+                        if let Some(mut editor) = browser.active_editor() {
+                            editor.command(command);
+                        }
+                    }
+                }
+                ui.label(RichText::new("Ctrl+click adds a cursor. Alt+drag selects a column. Esc goes back to one cursor.").small().weak());
+            });
+            ui.menu_button("Text Tools", |ui| {
+                ui.label(RichText::new("Works on the selection, or the whole file").small().weak());
+                let tools: [(&str, &str); 14] = [
+                    ("Format JSON", "tool:json_format"),
+                    ("Minify JSON", "tool:json_minify"),
+                    ("Check JSON", "tool:json_check"),
+                    ("Format XML or HTML", "tool:markup_format"),
+                    ("Base64 Encode", "tool:base64_encode"),
+                    ("Base64 Decode", "tool:base64_decode"),
+                    ("URL Encode", "tool:url_encode"),
+                    ("URL Decode", "tool:url_decode"),
+                    ("Escape HTML", "tool:html_escape"),
+                    ("Unescape HTML", "tool:html_unescape"),
+                    ("Hashes (MD5, SHA)...", "tool:hashes"),
+                    ("Word and Character Count", "tool:statistics"),
+                    ("Insert Date and Time", "tool:date"),
+                    ("Go to Matching Bracket", "bracket"),
+                ];
+                for (index, (label, command)) in tools.into_iter().enumerate() {
+                    if matches!(index, 4 | 10) {
+                        ui.separator();
+                    }
+                    if item(ui, label, if command == "bracket" { "Ctrl+B" } else { "" }) {
+                        if let Some(mut editor) = browser.active_editor() {
+                            editor.command(command);
+                        }
+                    }
+                }
+            });
+            ui.menu_button("Macro", |ui| {
+                let recording = browser.active_editor().is_some_and(|editor| editor.view.recording.is_some());
+                let has_macro = browser.active_editor().is_some_and(|editor| !editor.view.last_macro.is_empty());
+                let run = |ui: &mut egui::Ui, enabled: bool, label: &str, keys: &str, command: &str| {
+                    if item_if(ui, enabled, label, keys) {
+                        if let Some(mut editor) = browser.active_editor() {
+                            editor.command(command);
+                        }
+                    }
+                };
+                run(ui, true, if recording { "Stop Recording" } else { "Start Recording" }, "Ctrl+Shift+R", "record");
+                run(ui, has_macro && !recording, "Play Once", "Ctrl+Alt+R", "play");
+                run(ui, has_macro && !recording, "Play 10 Times", "", "play:10");
+                run(ui, has_macro && !recording, "Play 100 Times", "", "play:100");
+                run(ui, has_macro && !recording, "Play to End of File", "", "play_to_end");
+            });
+            ui.menu_button("Bookmarks in File", |ui| {
+                for (label, keys, command) in [
+                    ("Toggle Bookmark", "Ctrl+F2", "mark"),
+                    ("Next Bookmark", "F2", "next_mark"),
+                    ("Previous Bookmark", "Shift+F2", "previous_mark"),
+                    ("Clear Bookmarks", "Ctrl+Shift+F2", "clear_marks"),
+                ] {
+                    if item(ui, label, keys) {
+                        if let Some(mut editor) = browser.active_editor() {
+                            editor.command(command);
+                        }
+                    }
+                }
+            });
+            ui.separator();
+        } else {
+            if item_if(ui, active.is_some(), "Find in Page...", "Ctrl+F") {
+                state.find_open = true;
+                state.find_focus = true;
+            }
+        }
+        if item(ui, "Find in Files...", "Ctrl+Shift+F") {
+            let query = browser.active_editor().map(|editor| editor.find_all_tabs_query()).unwrap_or_default();
+            state.find_files = Some(find_files_state(browser, query));
+        }
+        if item(ui, "Settings", "") {
+            actions.push(Action::OpenSettings);
+        }
+    });
+    ui.menu_button("View", |ui| {
+        if editor_active {
+            let wrap = browser.active_editor().is_some_and(|editor| editor.wrap);
+            if item(ui, if wrap { "Word Wrap: On" } else { "Word Wrap: Off" }, "") {
+                if let Some(mut editor) = browser.active_editor() {
+                    editor.toggle_wrap();
+                }
+            }
+            if item_if(ui, editor_has_path && editor_is_html, "Open in Browser Tab", "") {
+                actions.push(Action::OpenInBrowser);
+            }
+            if item(ui, if state.settings.minimap { "Hide Document Map" } else { "Show Document Map" }, "") {
+                state.settings.minimap = !state.settings.minimap;
+                *settings_changed = true;
+            }
+            let whitespace = browser.active_editor().is_some_and(|editor| editor.view.show_whitespace);
+            if item(ui, if whitespace { "Hide Spaces and Tabs" } else { "Show Spaces and Tabs" }, "") {
+                if let Some(mut editor) = browser.active_editor() {
+                    editor.command("whitespace");
+                }
+            }
+            if item_if(ui, editor_has_path, "Reload From Disk", "") {
+                if let Some(mut editor) = browser.active_editor() {
+                    editor.command("reload");
+                }
+            }
+            ui.separator();
+            let active_id = browser.active_editor().map(|editor| editor.id);
+            let others: Vec<(u64, String)> = browser.editor_list().into_iter().filter(|(id, _)| Some(*id) != active_id).collect();
+            ui.add_enabled_ui(!others.is_empty(), |ui| {
+                ui.menu_button("Show Beside", |ui| {
+                    for (id, title) in &others {
+                        if ui.button(title.trim_start_matches("● ")).clicked() {
+                            state.split = Some(Split { other: *id, compare: false, stamp: (0, 0, 0, 0), changes: 0, anchors: Vec::new() });
+                            ui.close();
+                        }
+                    }
+                });
+                ui.menu_button("Compare With", |ui| {
+                    for (id, title) in &others {
+                        if ui.button(title.trim_start_matches("● ")).clicked() {
+                            state.split = Some(Split { other: *id, compare: true, stamp: (0, 0, 0, 0), changes: 0, anchors: Vec::new() });
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            if item_if(ui, state.split.is_some(), "Close Side View", "") {
+                state.split = None;
+            }
+            let current_language = browser.active_editor().map(|editor| editor.language_name()).unwrap_or("Normal text");
+            ui.menu_button("Language", |ui| {
+                let mut chosen = None;
+                if ui.selectable_label(current_language == "Normal text", "Normal text").clicked() {
+                    chosen = Some("Normal text");
+                }
+                for (letter, names) in languages::menu_groups() {
+                    ui.menu_button(letter.to_string(), |ui| {
+                        for name in names {
+                            if ui.selectable_label(current_language == name, name).clicked() {
+                                chosen = Some(name);
+                            }
+                        }
+                    });
+                }
+                if let Some(name) = chosen {
+                    if let Some(mut editor) = browser.active_editor() {
+                        editor.set_language(name);
+                    }
+                    ui.close();
+                }
+            });
+        } else {
+            if item(ui, "Reload", "Ctrl+R") {
+                actions.push(Action::Reload);
+            }
+            if item_if(ui, page.chromium && page.loading, "Stop", "Esc") {
+                actions.push(Action::Stop);
+            }
+        }
+        ui.separator();
+        if item(ui, "Zoom In", "Ctrl++") {
+            actions.push(Action::Zoom(1));
+        }
+        if item(ui, "Zoom Out", "Ctrl+-") {
+            actions.push(Action::Zoom(-1));
+        }
+        if item(ui, "Actual Size", "Ctrl+0") {
+            actions.push(Action::Zoom(0));
+        }
+        ui.separator();
+        ui.menu_button("Toolbars", |ui| {
+            *settings_changed |= toolbar_toggles(ui, &mut state.settings);
+        });
+        if item(ui, "Full Screen", "F11") {
+            actions.push(Action::FullScreen);
+        }
+        if item_if(ui, active.is_some(), "Page Source", "Ctrl+U") {
+            actions.push(Action::ViewSource);
+        }
+    });
+    ui.menu_button("History", |ui| {
+        if item_if(ui, can_back, "Back", "Alt+Left") {
+            actions.push(Action::Back);
+        }
+        if item_if(ui, can_forward, "Forward", "Alt+Right") {
+            actions.push(Action::Forward);
+        }
+        if item(ui, "Home", "Alt+Home") {
+            actions.push(Action::Home);
+        }
+        ui.separator();
+        if item_if(ui, browser.has_closed(), "Reopen Closed Tab", "Ctrl+Shift+T") {
+            actions.push(Action::ReopenClosed);
+        }
+        if item(ui, "Show All History", "Ctrl+H") {
+            actions.push(Action::OpenInternal(browser::Internal::History));
+        }
+        if item(ui, "Clear Recent History...", "Ctrl+Shift+Del") {
+            state.pages.open_clear();
+        }
+        let recent = crate::history::recent(15);
+        if !recent.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("Recently visited").small().weak());
+            for entry in recent {
+                if ui.add(Button::new(truncate(entry.label(), 60))).on_hover_text(&entry.url).clicked() {
+                    if let Ok(url) = url::Url::parse(&entry.url) {
+                        actions.push(Action::OpenBookmark(url));
+                    }
+                    ui.close();
+                }
+            }
+        }
+    });
+    ui.menu_button("Bookmarks", |ui| {
+        let current = page.url.clone();
+        let marked = current.as_ref().is_some_and(|url| state.bookmarks.contains(url));
+        if item_if(ui, current.is_some(), if marked { "Remove Bookmark" } else { "Bookmark This Page" }, "Ctrl+D") {
+            actions.push(Action::ToggleBookmark(active_index));
+        }
+        if item(ui, "Bookmark All Tabs...", "Ctrl+Shift+D") {
+            state.pages.bookmark_all = true;
+        }
+        if item(ui, "Manage Bookmarks", "Ctrl+Shift+O") {
+            actions.push(Action::OpenInternal(browser::Internal::Bookmarks));
+        }
+        ui.separator();
+        if state.bookmarks.items.is_empty() {
+            ui.add_enabled(false, Button::new("No bookmarks yet"));
+        }
+        for (title, url) in &state.bookmarks.items {
+            if ui.add(Button::new(truncate(title, 60))).on_hover_text(url.as_str()).clicked() {
+                actions.push(Action::OpenBookmark(url.clone()));
+                ui.close();
+            }
+        }
+    });
+    ui.menu_button("Tools", |ui| {
+        if item(ui, "Downloads", "Ctrl+J") {
+            actions.push(Action::OpenDownloads);
+        }
+        if item(ui, "Terminal", "Ctrl+Alt+T") {
+            actions.push(Action::NewTerminal);
+        }
+        if item(ui, "Connect to a Server (SSH, Telnet, Serial)...", "") {
+            actions.push(Action::NewConnection);
+        }
+        ui.menu_button("Serial and Device Tools", |ui| {
+            if item(ui, "USB Devices and Serial Ports", "") {
+                actions.push(Action::ToolPage("usb"));
+            }
+            if item(ui, "Virtual Serial Ports", "") {
+                actions.push(Action::ToolPage("ports"));
+            }
+            if item(ui, "Hex Editor...", "") {
+                actions.push(Action::ToolPage("hex"));
+            }
+        });
+        if item(ui, "File Transfer...", "Ctrl+Shift+X") {
+            actions.push(Action::NewFileTransfer);
+        }
+        ui.separator();
+        ui.add_enabled_ui(page.web, |ui| {
+            ui.menu_button("Site Engine", |ui| {
+                let reason = browser.engine_reason();
+                let user = matches!(reason, Some((_, crate::engine::Why::User)));
+                let user_engine = reason.as_ref().map(|(engine, _)| *engine);
+                if ui.radio(!user, "Automatic").clicked() && user {
+                    actions.push(Action::SiteEngineAutomatic);
+                    ui.close();
+                }
+                if ui.radio(user && user_engine == Some(crate::engine::Engine::Servo), "Always Servo").clicked() {
+                    actions.push(Action::SwitchEngine(false));
+                    ui.close();
+                }
+                if ui.radio(user && user_engine == Some(crate::engine::Engine::Chromium), "Always Chromium").clicked() {
+                    actions.push(Action::SwitchEngine(true));
+                    ui.close();
+                }
+                ui.separator();
+                let explanation = match &reason {
+                    Some((_, crate::engine::Why::User)) => "You chose the engine for this site.".to_string(),
+                    Some((_, crate::engine::Why::BuiltIn(why))) => format!("Chromium, because {}.", why.to_lowercase()),
+                    Some((_, crate::engine::Why::Learned(why))) => format!("Chromium, because {why}. Mimir tries Servo again in 30 days."),
+                    _ => "Servo. Mimir switches to Chromium by itself if the site doesn't work.".to_string(),
+                };
+                ui.set_max_width(300.0);
+                ui.label(RichText::new(explanation).small());
+            });
+        });
+        let site_theme = browser.site_theme();
+        ui.add_enabled_ui(page.web && site_theme.is_some(), |ui| {
+            ui.menu_button("Site Theme", |ui| {
+                let current = site_theme.flatten();
+                if ui.radio(current.is_none(), "Follow Mimir's theme").clicked() {
+                    browser.set_site_theme(None);
+                    ui.close();
+                }
+                for theme in [crate::sitetheme::SiteTheme::Light, crate::sitetheme::SiteTheme::Dark, crate::sitetheme::SiteTheme::ForceDark] {
+                    if ui.radio(current == Some(theme), theme.label()).clicked() {
+                        browser.set_site_theme(Some(theme));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.set_max_width(300.0);
+                ui.label(RichText::new("Always light and Always dark pick the site's own light or dark look. Force dark also darkens sites that have no dark look.").small());
+            });
+        });
+        if item_if(ui, page.url.is_some(), "Clear Cookies for This Site", "") {
+            actions.push(Action::ClearSiteCookies);
+        }
+        ui.separator();
+        if item_if(ui, page.web, "Developer Tools", "F12") {
+            actions.push(Action::DevTools);
+        }
+    });
+    ui.menu_button("Help", |ui| {
+        if item(ui, "Keyboard Shortcuts", "") {
+            actions.push(Action::OpenInternal(browser::Internal::Shortcuts));
+        }
+        if item(ui, "Check for Updates...", "") {
+            actions.push(Action::CheckUpdates);
+        }
+        if item(ui, "About Mimir", "") {
+            state.about_open = true;
+        }
+    });
+}
+
 pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Frame {
     let ctx = &root.ctx().clone();
     let mut actions = Vec::new();
@@ -2277,12 +2838,12 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         Theme::Dark => true,
         Theme::System => state.system_dark.unwrap_or_else(|| ctx.system_theme() == Some(egui::Theme::Dark)),
     };
-    let wanted = (dark, state.settings.scale);
+    let wanted = (dark, state.settings.scale, state.settings.force_dark);
     if state.applied != Some(wanted) {
         ctx.set_theme(if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
         ctx.set_zoom_factor(wanted.1);
-        if state.applied.map(|applied| applied.0) != Some(dark) {
-            browser.set_page_theme(dark);
+        if state.applied.map(|applied| (applied.0, applied.2)) != Some((dark, wanted.2)) {
+            browser.set_page_theme(dark, wanted.2);
         }
         state.applied = Some(wanted);
     }
@@ -2343,10 +2904,6 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     let active = page.web.then_some(());
     let active_index = browser.active_index();
     let editor_active = browser.active_editor().is_some();
-    let (editor_has_path, editor_is_html) = browser
-        .active_editor()
-        .map(|editor| (editor.path.is_some(), editor.is_html()))
-        .unwrap_or((false, false));
     let can_back = page.can_back;
     let can_forward = page.can_forward;
     let dock_editor_focused = state.dock_focus.is_some_and(|side| browser.dock_editor(side).is_some());
@@ -2540,508 +3097,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     let show_menu = (state.settings.menu_bar || state.menu_peek) && !state.page_fullscreen;
     let menu = show_menu.then(|| Panel::top("menu").show(root, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                if item(ui, "New Tab", "Ctrl+T") {
-                    actions.push(Action::NewTab);
-                }
-                if item(ui, "Open Folder...", "Ctrl+Shift+E") {
-                    if let Some(dir) = rfd::FileDialog::new().set_title("Open Folder").pick_folder() {
-                        actions.push(Action::OpenFolder(dir));
-                    }
-                }
-                if item_if(ui, state.workspace.is_some(), "Go to File in Folder...", "Ctrl+Alt+O") {
-                    state.quick_open = Some(crate::workspace::QuickOpen::default());
-                }
-                if item_if(ui, state.workspace.is_some(), "Close Folder", "") {
-                    state.workspace = None;
-                    state.settings.workspace.clear();
-                    settings_changed = true;
-                }
-                ui.separator();
-                if item(ui, "New Text File", "Ctrl+Shift+N") {
-                    actions.push(Action::NewEditor);
-                }
-                if item(ui, "New Window", "Ctrl+N") {
-                    actions.push(Action::NewWindow(false));
-                }
-                if item(ui, "New Private Window", "Ctrl+Shift+P") {
-                    actions.push(Action::NewWindow(true));
-                }
-                if item(ui, "New Terminal", "Ctrl+Alt+T") {
-                    actions.push(Action::NewTerminal);
-                }
-                if item(ui, "New Connection (SSH, Telnet, Serial)...", "") {
-                    actions.push(Action::NewConnection);
-                }
-                if item(ui, "New File Transfer...", "Ctrl+Shift+X") {
-                    actions.push(Action::NewFileTransfer);
-                }
-                ui.separator();
-                if item(ui, "Open File...", "Ctrl+O") {
-                    actions.push(Action::OpenFile);
-                }
-                if editor_active {
-                    if item(ui, "Save", "Ctrl+S") {
-                        actions.push(Action::Save(active_index));
-                    }
-                    if item(ui, "Save As...", "Ctrl+Shift+S") {
-                        actions.push(Action::SaveAs(active_index));
-                    }
-                } else if item_if(ui, page.url.is_some(), "Save Page As...", "Ctrl+S") {
-                    actions.push(Action::SavePage);
-                }
-                if item_if(ui, page.url.is_some() && !editor_active, "Print...", "Ctrl+P") {
-                    actions.push(Action::Print);
-                }
-                ui.separator();
-                if item(ui, "Close Tab", "Ctrl+W") {
-                    request_close(browser, state, &mut actions, active_index);
-                }
-                if item(ui, "Exit", "Ctrl+Q") {
-                    request_quit(browser, state, &mut actions);
-                }
-            });
-            ui.menu_button("Edit", |ui| {
-                let edits: [(&str, &str, &'static str, Key); 6] = [
-                    ("Undo", "Ctrl+Z", "z", Key::Z),
-                    ("Redo", "Ctrl+Y", "y", Key::Y),
-                    ("Cut", "Ctrl+X", "x", Key::X),
-                    ("Copy", "Ctrl+C", "c", Key::C),
-                    ("Paste", "Ctrl+V", "v", Key::V),
-                    ("Select All", "Ctrl+A", "a", Key::A),
-                ];
-                for (position, (label, keys, letter, key)) in edits.into_iter().enumerate() {
-                    if position == 2 {
-                        ui.separator();
-                    }
-                    if item(ui, label, keys) {
-                        if editor_active {
-                            if let Some(mut editor) = browser.active_editor() {
-                                match key {
-                                    Key::X | Key::C => {
-                                        let text = editor.view.selected_text();
-                                        if !text.is_empty() {
-                                            ctx.copy_text(text);
-                                            if key == Key::X {
-                                                let (start, end) = editor.view.selection();
-                                                editor.view.replace_range(start, end, "");
-                                            }
-                                        }
-                                        editor.view.focus = true;
-                                    },
-                                    Key::V => {
-                                        editor.view.focus = true;
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-                                    },
-                                    Key::Z => editor.command("undo"),
-                                    Key::Y => editor.command("redo"),
-                                    _ => editor.command("select_all"),
-                                }
-                            }
-                        } else if let Some(mut terminal) = browser.active_terminal() {
-                            match key {
-                                Key::X | Key::C => terminal.edit(ctx, "copy"),
-                                Key::V => terminal.edit(ctx, "paste"),
-                                Key::A => terminal.edit(ctx, "select_all"),
-                                _ => {},
-                            }
-                        } else {
-                            actions.push(Action::PageShortcut(letter));
-                        }
-                    }
-                }
-                ui.separator();
-                if editor_active {
-                    if item(ui, "Find...", "Ctrl+F") {
-                        if let Some(mut editor) = browser.active_editor() {
-                            editor.open_find(false);
-                        }
-                    }
-                    if item(ui, "Replace...", "Ctrl+H") {
-                        if let Some(mut editor) = browser.active_editor() {
-                            editor.open_find(true);
-                        }
-                    }
-                    if item(ui, "Go to Line...", "Ctrl+G") {
-                        if let Some(mut editor) = browser.active_editor() {
-                            editor.command("goto");
-                        }
-                    }
-                    if item(ui, "Find in All Open Files", "") {
-                        if let Some(editor) = browser.active_editor() {
-                            actions.push(Action::FindAllTabs(editor.find_all_tabs_query()));
-                        }
-                    }
-                    ui.separator();
-                    let commands: [(&str, &str, &str); 12] = [
-                        ("Toggle Comment", "Ctrl+/", "comment"),
-                        ("Duplicate Line or Selection", "Ctrl+D", "duplicate"),
-                        ("Delete Line", "Ctrl+Shift+L", "delete_line"),
-                        ("Move Line Up", "Alt+Up", "line_up"),
-                        ("Move Line Down", "Alt+Down", "line_down"),
-                        ("UPPERCASE", "Ctrl+Shift+U", "upper"),
-                        ("lowercase", "Ctrl+Alt+U", "lower"),
-                        ("Suggest Words", "Ctrl+Space", "complete"),
-                        ("Fold Block", "Ctrl+Shift+[", "fold"),
-                        ("Unfold Block", "Ctrl+Shift+]", "unfold"),
-                        ("Fold All", "Alt+0", "fold_all"),
-                        ("Unfold All", "Alt+Shift+0", "unfold_all"),
-                    ];
-                    for (index, (label, keys, command)) in commands.into_iter().enumerate() {
-                        if index == 5 || index == 8 {
-                            ui.separator();
-                        }
-                        if item(ui, label, keys) {
-                            if let Some(mut editor) = browser.active_editor() {
-                                editor.command(command);
-                            }
-                        }
-                    }
-                    ui.menu_button("Line Operations", |ui| {
-                        let operations: [(&str, &str); 12] = [
-                            ("Sort Lines A to Z", "lines:sort"),
-                            ("Sort Lines Z to A", "lines:sort_desc"),
-                            ("Sort Lines Ignoring Case", "lines:sort_nocase"),
-                            ("Sort Lines as Numbers", "lines:sort_numeric"),
-                            ("Reverse Line Order", "lines:reverse"),
-                            ("Remove Duplicate Lines", "lines:unique"),
-                            ("Remove Empty Lines", "lines:remove_empty"),
-                            ("Trim Trailing Spaces", "lines:trim_trailing"),
-                            ("Trim Leading Spaces", "lines:trim_leading"),
-                            ("Join Lines", "lines:join"),
-                            ("Tabs to Spaces", "lines:tabs_to_spaces"),
-                            ("Leading Spaces to Tabs", "lines:spaces_to_tabs"),
-                        ];
-                        ui.label(RichText::new("Works on the selected lines, or the whole file").small().weak());
-                        for (index, (label, command)) in operations.into_iter().enumerate() {
-                            if index == 5 || index == 10 {
-                                ui.separator();
-                            }
-                            if item(ui, label, "") {
-                                if let Some(mut editor) = browser.active_editor() {
-                                    editor.command(command);
-                                }
-                            }
-                        }
-                    });
-                    ui.menu_button("Multiple Cursors", |ui| {
-                        for (label, keys, command) in [
-                            ("Select All Occurrences", "Alt+F3", "occurrences"),
-                            ("Add Cursor Above", "Ctrl+Alt+Up", "caret_above"),
-                            ("Add Cursor Below", "Ctrl+Alt+Down", "caret_below"),
-                        ] {
-                            if item(ui, label, keys) {
-                                if let Some(mut editor) = browser.active_editor() {
-                                    editor.command(command);
-                                }
-                            }
-                        }
-                        ui.label(RichText::new("Ctrl+click adds a cursor. Alt+drag selects a column. Esc goes back to one cursor.").small().weak());
-                    });
-                    ui.menu_button("Text Tools", |ui| {
-                        ui.label(RichText::new("Works on the selection, or the whole file").small().weak());
-                        let tools: [(&str, &str); 14] = [
-                            ("Format JSON", "tool:json_format"),
-                            ("Minify JSON", "tool:json_minify"),
-                            ("Check JSON", "tool:json_check"),
-                            ("Format XML or HTML", "tool:markup_format"),
-                            ("Base64 Encode", "tool:base64_encode"),
-                            ("Base64 Decode", "tool:base64_decode"),
-                            ("URL Encode", "tool:url_encode"),
-                            ("URL Decode", "tool:url_decode"),
-                            ("Escape HTML", "tool:html_escape"),
-                            ("Unescape HTML", "tool:html_unescape"),
-                            ("Hashes (MD5, SHA)...", "tool:hashes"),
-                            ("Word and Character Count", "tool:statistics"),
-                            ("Insert Date and Time", "tool:date"),
-                            ("Go to Matching Bracket", "bracket"),
-                        ];
-                        for (index, (label, command)) in tools.into_iter().enumerate() {
-                            if matches!(index, 4 | 10) {
-                                ui.separator();
-                            }
-                            if item(ui, label, if command == "bracket" { "Ctrl+B" } else { "" }) {
-                                if let Some(mut editor) = browser.active_editor() {
-                                    editor.command(command);
-                                }
-                            }
-                        }
-                    });
-                    ui.menu_button("Macro", |ui| {
-                        let recording = browser.active_editor().is_some_and(|editor| editor.view.recording.is_some());
-                        let has_macro = browser.active_editor().is_some_and(|editor| !editor.view.last_macro.is_empty());
-                        let run = |ui: &mut egui::Ui, enabled: bool, label: &str, keys: &str, command: &str| {
-                            if item_if(ui, enabled, label, keys) {
-                                if let Some(mut editor) = browser.active_editor() {
-                                    editor.command(command);
-                                }
-                            }
-                        };
-                        run(ui, true, if recording { "Stop Recording" } else { "Start Recording" }, "Ctrl+Shift+R", "record");
-                        run(ui, has_macro && !recording, "Play Once", "Ctrl+Alt+R", "play");
-                        run(ui, has_macro && !recording, "Play 10 Times", "", "play:10");
-                        run(ui, has_macro && !recording, "Play 100 Times", "", "play:100");
-                        run(ui, has_macro && !recording, "Play to End of File", "", "play_to_end");
-                    });
-                    ui.menu_button("Bookmarks in File", |ui| {
-                        for (label, keys, command) in [
-                            ("Toggle Bookmark", "Ctrl+F2", "mark"),
-                            ("Next Bookmark", "F2", "next_mark"),
-                            ("Previous Bookmark", "Shift+F2", "previous_mark"),
-                            ("Clear Bookmarks", "Ctrl+Shift+F2", "clear_marks"),
-                        ] {
-                            if item(ui, label, keys) {
-                                if let Some(mut editor) = browser.active_editor() {
-                                    editor.command(command);
-                                }
-                            }
-                        }
-                    });
-                    ui.separator();
-                } else {
-                    if item_if(ui, active.is_some(), "Find in Page...", "Ctrl+F") {
-                        state.find_open = true;
-                        state.find_focus = true;
-                    }
-                }
-                if item(ui, "Find in Files...", "Ctrl+Shift+F") {
-                    let query = browser.active_editor().map(|editor| editor.find_all_tabs_query()).unwrap_or_default();
-                    state.find_files = Some(find_files_state(browser, query));
-                }
-                if item(ui, "Settings", "") {
-                    actions.push(Action::OpenSettings);
-                }
-            });
-            ui.menu_button("View", |ui| {
-                if editor_active {
-                    let wrap = browser.active_editor().is_some_and(|editor| editor.wrap);
-                    if item(ui, if wrap { "Word Wrap: On" } else { "Word Wrap: Off" }, "") {
-                        if let Some(mut editor) = browser.active_editor() {
-                            editor.toggle_wrap();
-                        }
-                    }
-                    if item_if(ui, editor_has_path && editor_is_html, "Open in Browser Tab", "") {
-                        actions.push(Action::OpenInBrowser);
-                    }
-                    if item(ui, if state.settings.minimap { "Hide Document Map" } else { "Show Document Map" }, "") {
-                        state.settings.minimap = !state.settings.minimap;
-                        settings_changed = true;
-                    }
-                    let whitespace = browser.active_editor().is_some_and(|editor| editor.view.show_whitespace);
-                    if item(ui, if whitespace { "Hide Spaces and Tabs" } else { "Show Spaces and Tabs" }, "") {
-                        if let Some(mut editor) = browser.active_editor() {
-                            editor.command("whitespace");
-                        }
-                    }
-                    if item_if(ui, editor_has_path, "Reload From Disk", "") {
-                        if let Some(mut editor) = browser.active_editor() {
-                            editor.command("reload");
-                        }
-                    }
-                    ui.separator();
-                    let active_id = browser.active_editor().map(|editor| editor.id);
-                    let others: Vec<(u64, String)> = browser.editor_list().into_iter().filter(|(id, _)| Some(*id) != active_id).collect();
-                    ui.add_enabled_ui(!others.is_empty(), |ui| {
-                        ui.menu_button("Show Beside", |ui| {
-                            for (id, title) in &others {
-                                if ui.button(title.trim_start_matches("● ")).clicked() {
-                                    state.split = Some(Split { other: *id, compare: false, stamp: (0, 0, 0, 0), changes: 0, anchors: Vec::new() });
-                                    ui.close();
-                                }
-                            }
-                        });
-                        ui.menu_button("Compare With", |ui| {
-                            for (id, title) in &others {
-                                if ui.button(title.trim_start_matches("● ")).clicked() {
-                                    state.split = Some(Split { other: *id, compare: true, stamp: (0, 0, 0, 0), changes: 0, anchors: Vec::new() });
-                                    ui.close();
-                                }
-                            }
-                        });
-                    });
-                    if item_if(ui, state.split.is_some(), "Close Side View", "") {
-                        state.split = None;
-                    }
-                    let current_language = browser.active_editor().map(|editor| editor.language_name()).unwrap_or("Normal text");
-                    ui.menu_button("Language", |ui| {
-                        let mut chosen = None;
-                        if ui.selectable_label(current_language == "Normal text", "Normal text").clicked() {
-                            chosen = Some("Normal text");
-                        }
-                        for (letter, names) in languages::menu_groups() {
-                            ui.menu_button(letter.to_string(), |ui| {
-                                for name in names {
-                                    if ui.selectable_label(current_language == name, name).clicked() {
-                                        chosen = Some(name);
-                                    }
-                                }
-                            });
-                        }
-                        if let Some(name) = chosen {
-                            if let Some(mut editor) = browser.active_editor() {
-                                editor.set_language(name);
-                            }
-                            ui.close();
-                        }
-                    });
-                } else {
-                    if item(ui, "Reload", "Ctrl+R") {
-                        actions.push(Action::Reload);
-                    }
-                    if item_if(ui, page.chromium && page.loading, "Stop", "Esc") {
-                        actions.push(Action::Stop);
-                    }
-                }
-                ui.separator();
-                if item(ui, "Zoom In", "Ctrl++") {
-                    actions.push(Action::Zoom(1));
-                }
-                if item(ui, "Zoom Out", "Ctrl+-") {
-                    actions.push(Action::Zoom(-1));
-                }
-                if item(ui, "Actual Size", "Ctrl+0") {
-                    actions.push(Action::Zoom(0));
-                }
-                ui.separator();
-                ui.menu_button("Toolbars", |ui| {
-                    settings_changed |= toolbar_toggles(ui, &mut state.settings);
-                });
-                if item(ui, "Full Screen", "F11") {
-                    actions.push(Action::FullScreen);
-                }
-                if item_if(ui, active.is_some(), "Page Source", "Ctrl+U") {
-                    actions.push(Action::ViewSource);
-                }
-            });
-            ui.menu_button("History", |ui| {
-                if item_if(ui, can_back, "Back", "Alt+Left") {
-                    actions.push(Action::Back);
-                }
-                if item_if(ui, can_forward, "Forward", "Alt+Right") {
-                    actions.push(Action::Forward);
-                }
-                if item(ui, "Home", "Alt+Home") {
-                    actions.push(Action::Home);
-                }
-                ui.separator();
-                if item_if(ui, browser.has_closed(), "Reopen Closed Tab", "Ctrl+Shift+T") {
-                    actions.push(Action::ReopenClosed);
-                }
-                if item(ui, "Show All History", "Ctrl+H") {
-                    actions.push(Action::OpenInternal(browser::Internal::History));
-                }
-                if item(ui, "Clear Recent History...", "Ctrl+Shift+Del") {
-                    state.pages.open_clear();
-                }
-                let recent = crate::history::recent(15);
-                if !recent.is_empty() {
-                    ui.separator();
-                    ui.label(RichText::new("Recently visited").small().weak());
-                    for entry in recent {
-                        if ui.add(Button::new(truncate(entry.label(), 60))).on_hover_text(&entry.url).clicked() {
-                            if let Ok(url) = url::Url::parse(&entry.url) {
-                                actions.push(Action::OpenBookmark(url));
-                            }
-                            ui.close();
-                        }
-                    }
-                }
-            });
-            ui.menu_button("Bookmarks", |ui| {
-                let current = page.url.clone();
-                let marked = current.as_ref().is_some_and(|url| state.bookmarks.contains(url));
-                if item_if(ui, current.is_some(), if marked { "Remove Bookmark" } else { "Bookmark This Page" }, "Ctrl+D") {
-                    actions.push(Action::ToggleBookmark(active_index));
-                }
-                if item(ui, "Bookmark All Tabs...", "Ctrl+Shift+D") {
-                    state.pages.bookmark_all = true;
-                }
-                if item(ui, "Manage Bookmarks", "Ctrl+Shift+O") {
-                    actions.push(Action::OpenInternal(browser::Internal::Bookmarks));
-                }
-                ui.separator();
-                if state.bookmarks.items.is_empty() {
-                    ui.add_enabled(false, Button::new("No bookmarks yet"));
-                }
-                for (title, url) in &state.bookmarks.items {
-                    if ui.add(Button::new(truncate(title, 60))).on_hover_text(url.as_str()).clicked() {
-                        actions.push(Action::OpenBookmark(url.clone()));
-                        ui.close();
-                    }
-                }
-            });
-            ui.menu_button("Tools", |ui| {
-                if item(ui, "Downloads", "Ctrl+J") {
-                    actions.push(Action::OpenDownloads);
-                }
-                if item(ui, "Terminal", "Ctrl+Alt+T") {
-                    actions.push(Action::NewTerminal);
-                }
-                if item(ui, "Connect to a Server (SSH, Telnet, Serial)...", "") {
-                    actions.push(Action::NewConnection);
-                }
-                ui.menu_button("Serial and Device Tools", |ui| {
-                    if item(ui, "USB Devices and Serial Ports", "") {
-                        actions.push(Action::ToolPage("usb"));
-                    }
-                    if item(ui, "Virtual Serial Ports", "") {
-                        actions.push(Action::ToolPage("ports"));
-                    }
-                    if item(ui, "Hex Editor...", "") {
-                        actions.push(Action::ToolPage("hex"));
-                    }
-                });
-                if item(ui, "File Transfer...", "Ctrl+Shift+X") {
-                    actions.push(Action::NewFileTransfer);
-                }
-                ui.separator();
-                ui.add_enabled_ui(page.web, |ui| {
-                    ui.menu_button("Site Engine", |ui| {
-                        let reason = browser.engine_reason();
-                        let user = matches!(reason, Some((_, crate::engine::Why::User)));
-                        let user_engine = reason.as_ref().map(|(engine, _)| *engine);
-                        if ui.radio(!user, "Automatic").clicked() && user {
-                            actions.push(Action::SiteEngineAutomatic);
-                            ui.close();
-                        }
-                        if ui.radio(user && user_engine == Some(crate::engine::Engine::Servo), "Always Servo").clicked() {
-                            actions.push(Action::SwitchEngine(false));
-                            ui.close();
-                        }
-                        if ui.radio(user && user_engine == Some(crate::engine::Engine::Chromium), "Always Chromium").clicked() {
-                            actions.push(Action::SwitchEngine(true));
-                            ui.close();
-                        }
-                        ui.separator();
-                        let explanation = match &reason {
-                            Some((_, crate::engine::Why::User)) => "You chose the engine for this site.".to_string(),
-                            Some((_, crate::engine::Why::BuiltIn(why))) => format!("Chromium, because {}.", why.to_lowercase()),
-                            Some((_, crate::engine::Why::Learned(why))) => format!("Chromium, because {why}. Mimir tries Servo again in 30 days."),
-                            _ => "Servo. Mimir switches to Chromium by itself if the site doesn't work.".to_string(),
-                        };
-                        ui.set_max_width(300.0);
-                        ui.label(RichText::new(explanation).small());
-                    });
-                });
-                if item_if(ui, page.url.is_some(), "Clear Cookies for This Site", "") {
-                    actions.push(Action::ClearSiteCookies);
-                }
-                ui.separator();
-                if item_if(ui, page.web, "Developer Tools", "F12") {
-                    actions.push(Action::DevTools);
-                }
-            });
-            ui.menu_button("Help", |ui| {
-                if item(ui, "Keyboard Shortcuts", "") {
-                    actions.push(Action::OpenInternal(browser::Internal::Shortcuts));
-                }
-                if item(ui, "Check for Updates...", "") {
-                    actions.push(Action::CheckUpdates);
-                }
-                if item(ui, "About Mimir", "") {
-                    state.about_open = true;
-                }
-            });
+            main_menus(ui, browser, state, &mut actions, &mut settings_changed, &page);
         });
     }));
     if let Some(menu) = menu {
@@ -3074,6 +3130,19 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             let mut tab_rects: Vec<egui::Rect> = Vec::new();
             let tabs = Panel::top("tabs").show(root, |ui| {
                 ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                if !state.settings.menu_bar {
+                    let menu = ui.menu_button(RichText::new("     ").size(16.0), |ui| {
+                        main_menus(ui, browser, state, &mut actions, &mut settings_changed, &page);
+                    });
+                    let rect = menu.response.rect;
+                    let stroke = egui::Stroke::new(1.6, ui.visuals().widgets.inactive.fg_stroke.color);
+                    for offset in [-5.0, 0.0, 5.0] {
+                        let y = rect.center().y + offset;
+                        ui.painter().line_segment([egui::pos2(rect.center().x - 7.0, y), egui::pos2(rect.center().x + 7.0, y)], stroke);
+                    }
+                    menu.response.on_hover_text("Menu");
+                }
                 egui::ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
@@ -3155,6 +3224,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Private", egui::FontId::proportional(12.5), egui::Color32::WHITE);
                         }
                     });
+                });
                 });
             });
                         top = top.max(tabs.response.rect.max.y);

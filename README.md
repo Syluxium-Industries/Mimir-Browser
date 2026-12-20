@@ -24,7 +24,8 @@ Mimir checks for a new version once a day. When one is out, a small bubble offer
 - Bookmarks with a bookmarks bar and import and export as HTML, and browsing history with search.
 - Private windows, zoom per site, find in page, print to PDF, view source, and real full screen for videos.
 - A right-click menu on pages with open in new tab, copy, save, and view source.
-- Follows the system's light or dark theme.
+- Follows the system's light or dark theme. Each site can be set to always light, always dark or force dark, which also darkens sites that have no dark look.
+- Hide the menu bar to get a single menu button at the left of the tab bar.
 
 ### Tabs, windows and split view
 - Drag tabs to reorder them, or out of the window to open them in a new window.
@@ -67,7 +68,7 @@ Mimir checks for a new version once a day. When one is out, a small bubble offer
 
 ## Status
 
-Version 1.8.0 is the first release, for Linux. Windows and macOS are planned.
+Version 1.8.1 is the current release, for Linux. Windows and macOS are planned.
 
 ## Building on Linux
 

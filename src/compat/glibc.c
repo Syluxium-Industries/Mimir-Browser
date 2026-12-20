@@ -12,7 +12,7 @@ float mimir_asinf_base(float);
 float mimir_acosf_base(float);
 float mimir_atan2f_base(float, float);
 
-float asinf(float x) { return mimir_asinf_base(x); }
-float acosf(float x) { return mimir_acosf_base(x); }
-float atan2f(float y, float x) { return mimir_atan2f_base(y, x); }
+float __wrap_asinf(float x) { return mimir_asinf_base(x); }
+float __wrap_acosf(float x) { return mimir_acosf_base(x); }
+float __wrap_atan2f(float y, float x) { return mimir_atan2f_base(y, x); }
 #endif

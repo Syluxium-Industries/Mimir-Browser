@@ -74,6 +74,7 @@ pub struct Settings {
     pub servo_devtools: bool,
     pub torrents_enabled: bool,
     pub seed_after_finish: bool,
+    pub force_dark: bool,
 }
 
 impl Default for Settings {
@@ -116,6 +117,7 @@ impl Default for Settings {
             servo_devtools: false,
             torrents_enabled: false,
             seed_after_finish: false,
+            force_dark: false,
         }
     }
 }
@@ -219,6 +221,7 @@ impl Settings {
                 "servo_devtools" => settings.servo_devtools = flag,
                 "torrents_enabled" => settings.torrents_enabled = flag,
                 "seed_after_finish" => settings.seed_after_finish = flag,
+                "force_dark" => settings.force_dark = flag,
                 _ => {},
             }
         }
@@ -274,6 +277,7 @@ impl Settings {
             self.seed_after_finish,
         );
         let mut text = text;
+        text.push_str(&format!("force_dark = {}\n", self.force_dark));
         text.push_str(&format!(
             "max_downloads = {}\ndownload_segments = {}\ndownload_limit_kb = {}\nsort_downloads = {}\n",
             self.max_downloads, self.download_segments, self.download_limit_kb, self.sort_downloads

@@ -52,6 +52,8 @@ impl EventLoopWaker for Waker {
 }
 
 pub struct Running {
+    #[cfg(target_os = "linux")]
+    drops: Option<std::sync::mpsc::Receiver<crate::waylanddrop::DropEvent>>,
     egui: EguiGlow,
     browser: Rc<Browser>,
     window_context: Rc<WindowRenderingContext>,
@@ -187,6 +189,22 @@ impl ApplicationHandler<Wake> for App {
                 let _ = proxy.send_event(Wake::Chromium);
             }
         });
+        #[cfg(target_os = "linux")]
+        let drops = match (display.as_raw(), handle.as_raw()) {
+            (winit::raw_window_handle::RawDisplayHandle::Wayland(display), winit::raw_window_handle::RawWindowHandle::Wayland(surface)) => {
+                let drop_proxy = Mutex::new(self_proxy.clone());
+                crate::waylanddrop::start(
+                    display.display.as_ptr(),
+                    surface.surface.as_ptr(),
+                    Arc::new(move || {
+                        if let Ok(proxy) = drop_proxy.lock() {
+                            let _ = proxy.send_event(Wake::Chromium);
+                        }
+                    }),
+                )
+            },
+            _ => None,
+        };
         let theme_proxy = Mutex::new(self_proxy.clone());
         let system_theme = theme::watch(Arc::new(move || {
             if let Ok(proxy) = theme_proxy.lock() {
@@ -285,6 +303,8 @@ impl ApplicationHandler<Wake> for App {
             alt_alone: false,
             pump_due,
             system_theme,
+            #[cfg(target_os = "linux")]
+            drops,
             fullscreen_before: None,
             last_click: None,
             held_link_click: None,
@@ -313,6 +333,8 @@ impl ApplicationHandler<Wake> for App {
         let App::Running(running) = self else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        running.poll_drops();
         let now = Instant::now();
         let mut wait_until: Option<Instant> = None;
         if let Some(due) = running.browser.next_wake() {
@@ -391,16 +413,7 @@ impl ApplicationHandler<Wake> for App {
                 running.ui.drop_hover = false;
                 running.browser.window.request_redraw();
             },
-            WindowEvent::DroppedFile(path) => {
-                running.ui.drop_hover = false;
-                let uploaded = running.browser.active_files().is_some_and(|mut files| files.drop_files(vec![path.clone()]));
-                if !uploaded {
-                    if let Err(error) = running.browser.open_path(&path) {
-                        running.ui.notice = Some(error);
-                    }
-                }
-                running.browser.window.request_redraw();
-            },
+            WindowEvent::DroppedFile(path) => running.dropped(vec![path]),
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
                     running.window_context.resize(size);
@@ -711,6 +724,37 @@ impl ApplicationHandler<Wake> for App {
 }
 
 impl Running {
+    fn dropped(&mut self, paths: Vec<PathBuf>) {
+        self.ui.drop_hover = false;
+        let uploaded = self.browser.active_files().is_some_and(|mut files| files.drop_files(paths.clone()));
+        if !uploaded {
+            for path in &paths {
+                if let Err(error) = self.browser.open_path(path) {
+                    self.ui.notice = Some(error);
+                }
+            }
+        }
+        self.browser.window.request_redraw();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_drops(&mut self) {
+        let events: Vec<_> = self.drops.as_ref().map(|drops| drops.try_iter().collect()).unwrap_or_default();
+        for event in events {
+            match event {
+                crate::waylanddrop::DropEvent::Hover => {
+                    self.ui.drop_hover = true;
+                    self.browser.window.request_redraw();
+                },
+                crate::waylanddrop::DropEvent::Cancel => {
+                    self.ui.drop_hover = false;
+                    self.browser.window.request_redraw();
+                },
+                crate::waylanddrop::DropEvent::Dropped(paths) => self.dropped(paths),
+            }
+        }
+    }
+
     fn dock_point(&self) -> Option<(crate::browser::Side, f32, f32)> {
         let ppp = self.egui.egui_ctx.pixels_per_point();
         let point = egui::pos2(self.mouse.x as f32, self.mouse.y as f32);

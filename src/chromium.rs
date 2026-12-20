@@ -720,6 +720,7 @@ pub struct Page {
     texture: RefCell<Option<egui::TextureHandle>>,
     zoom: Cell<f32>,
     zoom_site: RefCell<Option<String>>,
+    look: RefCell<Option<(Option<String>, crate::sitetheme::Look)>>,
     pub print_pending: Cell<bool>,
 }
 
@@ -774,7 +775,7 @@ impl Page {
         )
         .ok_or("Chromium could not open the page")?;
         *shared.browser.borrow_mut() = Some(browser);
-        Ok(Self { shared, texture: RefCell::new(None), zoom: Cell::new(1.0), zoom_site: RefCell::new(None), print_pending: Cell::new(false) })
+        Ok(Self { shared, texture: RefCell::new(None), zoom: Cell::new(1.0), zoom_site: RefCell::new(None), look: RefCell::new(None), print_pending: Cell::new(false) })
     }
 
     pub fn show_devtools(&self) -> bool {
@@ -809,6 +810,25 @@ impl Page {
         }
         *self.zoom_site.borrow_mut() = site;
         self.set_zoom(crate::zoom::get(&url));
+    }
+
+    pub fn apply_look(&self, look: crate::sitetheme::Look) {
+        let key = (self.url().map(|url| url.to_string()), look);
+        if self.look.borrow().as_ref() == Some(&key) {
+            return;
+        }
+        let Some(host) = self.host() else {
+            return;
+        };
+        let scheme = if look.dark { "dark" } else { "light" };
+        let messages = [
+            format!(r#"{{"id":9001,"method":"Emulation.setEmulatedMedia","params":{{"features":[{{"name":"prefers-color-scheme","value":"{scheme}"}}]}}}}"#),
+            format!(r#"{{"id":9002,"method":"Emulation.setAutoDarkModeOverride","params":{{"enabled":{}}}}}"#, look.force),
+        ];
+        for message in messages {
+            host.send_dev_tools_message(Some(message.as_bytes()));
+        }
+        *self.look.borrow_mut() = Some(key);
     }
 
     pub fn devtools_method(&self, method: &str, params: &[(&str, &str)]) -> bool {

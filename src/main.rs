@@ -36,6 +36,7 @@ mod search;
 mod secrets;
 mod settings;
 mod sitecfg;
+mod sitetheme;
 mod ssh;
 mod sshkeys;
 mod sshpanel;
@@ -51,6 +52,8 @@ mod transferq;
 mod tunnels;
 mod ui;
 mod update;
+#[cfg(target_os = "linux")]
+mod waylanddrop;
 mod usbmap;
 mod vport;
 mod workspace;
