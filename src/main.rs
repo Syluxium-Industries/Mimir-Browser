@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 mod app;
+mod blockerui;
 mod bookmarks;
 mod bridge;
 mod browser;
@@ -35,6 +36,7 @@ mod script;
 mod search;
 mod secrets;
 mod settings;
+mod settingsui;
 mod sitecfg;
 mod sitetheme;
 mod ssh;
@@ -49,6 +51,7 @@ mod theme;
 mod torrent;
 mod traffic;
 mod transferq;
+mod ubo;
 mod tunnels;
 mod ui;
 mod update;

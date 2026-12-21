@@ -1,4 +1,35 @@
 (function () {
+    try {
+        if (typeof window.requestIdleCallback !== "function") {
+            var idleHandles = new Map();
+            var idleNext = 1;
+            window.requestIdleCallback = function (callback, options) {
+                var handle = idleNext++;
+                var start = Date.now();
+                var timer = setTimeout(function () {
+                    idleHandles.delete(handle);
+                    callback({ didTimeout: false, timeRemaining: function () { return Math.max(0, 50 - (Date.now() - start)); } });
+                }, 1);
+                idleHandles.set(handle, timer);
+                return handle;
+            };
+            window.cancelIdleCallback = function (handle) {
+                clearTimeout(idleHandles.get(handle));
+                idleHandles.delete(handle);
+            };
+        }
+    } catch (error) {
+    }
+    try {
+        if (typeof HTMLDocument === "function" && document instanceof HTMLDocument === false) {
+            var baseInstance = Function.prototype[Symbol.hasInstance];
+            Object.defineProperty(HTMLDocument, Symbol.hasInstance, {
+                value: function (o) { return baseInstance.call(HTMLDocument, o) || (o instanceof Document && o.contentType === "text/html"); },
+                configurable: true,
+            });
+        }
+    } catch (error) {
+    }
     if (window.__mimirState) {
         return;
     }

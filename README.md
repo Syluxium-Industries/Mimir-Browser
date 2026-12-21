@@ -25,9 +25,18 @@ Mimir checks for a new version once a day. When one is out, a small bubble offer
 - Private windows, zoom per site, find in page, print to PDF, view source, and real full screen for videos.
 - A right-click menu on pages with open in new tab, copy, save, and view source.
 - Follows the system's light or dark theme. Each site can be set to always light, always dark or force dark, which also darkens sites that have no dark look.
-- Hide the menu bar to get a single menu button at the left of the tab bar.
+- Hide the menu bar to get a single menu button on the top bar. Mimir then also drops the window's title bar and puts its minimise, maximise and close buttons on the top bar. Drag an empty part of the tab bar to move the window, drag its edges to resize it, and double-click an empty part of the tab bar or bookmarks bar to maximise or restore it.
+- Middle-click a link to open it in a background tab, or middle-click on a page and move the mouse to scroll.
+- Hold the left and right mouse buttons together and move the mouse sideways to zoom the page in and out.
+- Settings are grouped into sections with a search box, and follow your desktop's accent colour.
+- Built-in ad and tracker blocking using [uBlock Origin](https://github.com/gorhill/uBlock)'s engine and filter lists, in both Servo and Chromium tabs. Turn it on in Settings, pick filter lists, write your own filters, keep a list of trusted sites, or turn it off for one site from the Tools menu.
 
 ### Tabs, windows and split view
+
+![A Wikipedia page docked on the left, the code editor on the right and a serial terminal docked along the bottom](docs/screenshots/docked-panes.png)
+
+*One window, three tools: a web page docked on the left, a C++ file in the code editor on the right, and the serial terminal showing the device's live output along the bottom. Each pane has its own bar to move it to another side, back to the tabs, or close it.*
+
 - Drag tabs to reorder them, or out of the window to open them in a new window.
 - Dock web pages, the code editor, terminals and file transfers to the left, right or bottom of the window, by dragging a tab onto the side or from the tab's menu. Show two web pages side by side.
 - Resize docked panes with the dividers. The address bar and toolbar act on whichever pane you clicked last.
@@ -39,24 +48,44 @@ Mimir checks for a new version once a day. When one is out, a small bubble offer
 - Optional BitTorrent for magnet links and `.torrent` files, turned off until you enable it.
 
 ### Code editor
+
+![The code editor with a Rust file open and the folder panel on the left](docs/screenshots/code-editor.png)
+
+*The code editor in a tab: the folder panel on the left, the code toolbar along the top, the language picker on the right, folding markers beside the line numbers, and the status bar with the cursor position, indentation, line endings and text encoding.*
+
 - Syntax colouring for 84 languages, folding, auto-completion, guided indentation, bracket matching and auto-closing.
 - Multiple cursors and column selection, find and replace with regular expressions, find in all open tabs and in folders.
 - Folder panel, Go to File, compare two files side by side, a document map, macros, text tools (JSON and markup formatting, Base64, URL and HTML encoding, hashes) and a code toolbar.
 - Autosave, session restore and many text encodings.
 
 ### Terminal and SSH
+
+![An SSH session to a home server in a Mimir tab](docs/screenshots/ssh-terminal.png)
+
+*An SSH session in a tab, opened from the address bar with an `ssh://` address. The bar above the terminal opens the server's files, shows the connection details and manages the session's tunnels.*
+
 - A terminal with your own shell (Ctrl+Alt+T).
 - SSH with password, key and certificate sign-in, a key manager that creates and imports keys, agent forwarding, X11 forwarding, jump hosts, and local, remote and dynamic (SOCKS) tunnels.
 - Choice of key exchange, cipher and MAC, a connection info panel, keep-alive and automatic reconnect, and shared connections so terminal and file tabs to the same server sign in once.
 - Telnet with option negotiation, line or character mode, character sets (UTF-8, CP437, ISO-8859-1, EBCDIC), login scripts and session logging, plus raw TCP.
 
 ### File transfer
+
+![SFTP with this computer on the left, the server on the right and the transfer queue below](docs/screenshots/file-transfer.png)
+
+*SFTP with this computer on the left and the server on the right. Below them, the transfer queue shows two files downloading and three waiting, with a limit on how many run at once, a speed limit and a rule for files that already exist.*
+
 - SFTP, FTP and FTPS, including IPv6 and connections through SOCKS5, HTTP and FTP proxies.
 - A site manager with folders; passwords are kept only in the system keyring.
 - A transfer queue with pause, reordering, speed limits, resume for large files, rules for files that already exist, and XML export and import.
 - Colour-coded folder comparison, synchronised browsing, filters, remote search, permissions and editing files on the server.
 
 ### Serial tools
+
+![A serial terminal reading a weather sensor, with the send panel on the right](docs/screenshots/serial-tools.png)
+
+*A serial port opened with a `serial:` address, here a weather sensor sending readings at 115200 baud. On the right, the send panel adds a checksum (CRC-16/MODBUS here) and keeps quick buffers; the tabs above it hold the rules, line status, live plot, Modbus client, forwarding, scripts and logging.*
+
 - Up to 32 serial ports at once, each in its own tab, with a terminal or hex view of sent and received packets.
 - Quick buffers with counters and timed sending, 109 checksum types, RTS, DTR and Break control and line status lights.
 - Rules that answer or raise alarms, Python scripts, a Modbus client (RTU and TCP), forwarding to TCP, UDP or HTTP, logging and export.
@@ -68,7 +97,7 @@ Mimir checks for a new version once a day. When one is out, a small bubble offer
 
 ## Status
 
-Version 1.8.1 is the current release, for Linux. Windows and macOS are planned.
+Version 1.8.2 is the current release, for Linux. Windows and macOS are planned.
 
 ## Building on Linux
 
@@ -79,13 +108,20 @@ Mimir builds against local checkouts of Servo and Stylo:
     git clone https://github.com/servo/stylo.git vendor/stylo
     git -C vendor/stylo checkout 665509c410889aceb4efeb7aa986fa20306652d7
     git -C vendor/stylo apply ../../patches/stylo-color-scheme.patch
+    git -C vendor/servo apply ../../patches/servo-mimir.patch
+    git clone https://github.com/gorhill/uBlock.git vendor/ublock-source
+    packaging/build-ubo.sh vendor/ublock-source
     cargo build --release
     ./target-servo/release/mimir
 
-The Stylo patch keeps pages that only support a light colour scheme light when the desktop uses a dark theme. The first build also downloads the Chromium Embedded Framework (about 1.9 GB) into `vendor/cef` for the Chromium engine.
+The Stylo patch keeps pages that only support a light colour scheme light when the desktop uses a dark theme. The Servo patch lets Mimir's built-in content blocker serve its files to pages, run its page scripts on sites with a strict Content Security Policy, and use Web Crypto on its internal pages. `build-ubo.sh` builds uBlock Origin from its source with `patches/ubo-mimir.patch` into `vendor/ubo` (it needs Git, Make and Python 3, and downloads uBlock Origin's filter lists). The first build also downloads the Chromium Embedded Framework (about 1.9 GB) into `vendor/cef` for the Chromium engine.
 
 Servo's build needs Clang, CMake, Python 3, pkg-config and the GStreamer, fontconfig, freetype, harfbuzz, xkbcommon, Wayland and X11 development packages. The Rust version is set in `rust-toolchain.toml`.
 
 ## Licence
 
 Mozilla Public License 2.0, the same licence as Servo. See `LICENSE`.
+
+The built-in content blocker ships uBlock Origin's files unchanged except for `patches/ubo-mimir.patch`, in the `ubo` folder next to Mimir. uBlock Origin is by Raymond Hill and contributors, under the GNU General Public License 3.0 (`ubo/LICENSE.txt`); its source is at https://github.com/gorhill/uBlock.
+
+Settings headings use the Inter typeface by The Inter Project Authors, under the SIL Open Font License 1.1 (`assets/fonts/Inter-LICENSE.txt`, shipped as `INTER-FONT-LICENSE.txt`).

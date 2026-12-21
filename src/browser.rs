@@ -228,6 +228,12 @@ pub struct Browser {
     pub page_cursor: Cell<Option<CursorIcon>>,
     pub sites: RefCell<SiteEngines>,
     pub themes: RefCell<SiteThemes>,
+    pending_scripts: Rc<RefCell<Vec<(WebView, String)>>>,
+    ubo_bg: RefCell<Option<WebView>>,
+    ubo_loads: RefCell<std::collections::HashMap<u64, WebResourceLoad>>,
+    ubo_decisions: Arc<Mutex<Vec<(u64, crate::ubo::Decision)>>>,
+    ubo_known: RefCell<HashSet<String>>,
+    ubo_next: Cell<u64>,
     force_all: Cell<bool>,
     probes: RefCell<Vec<(WebViewId, Instant, bool)>>,
     pub switched: RefCell<std::collections::HashMap<String, String>>,
@@ -244,6 +250,7 @@ pub struct Browser {
     pub web_focus: Cell<Option<Side>>,
     fullscreen_request: Cell<Option<bool>>,
     pub page_fullscreen: Cell<bool>,
+    pub autoscroll_request: Cell<bool>,
     page_dark: Cell<Option<bool>>,
     pub saves: RefCell<Vec<(String, String)>>,
     pub devtools: Rc<DevtoolsState>,
@@ -263,6 +270,9 @@ impl Browser {
         servo.set_delegate(Rc::new(ServoEvents { state: devtools.clone(), wake: chromium_wake.clone() }));
         let user_content = Rc::new(UserContentManager::new(&servo));
         user_content.add_script(Rc::new(UserScript::new(include_str!("compat.js").to_string(), None)));
+        if let Some(script) = crate::ubo::content_script() {
+            user_content.add_script(Rc::new(UserScript::new(script, Some(std::path::PathBuf::from("mimir-ubo:content")))));
+        }
         let browser = Rc::new(Self {
             user_content,
             window,
@@ -278,6 +288,12 @@ impl Browser {
             page_cursor: Cell::new(Some(CursorIcon::Default)),
             sites: RefCell::new(SiteEngines::load()),
             themes: RefCell::new(SiteThemes::load()),
+            pending_scripts: Rc::default(),
+            ubo_bg: RefCell::new(None),
+            ubo_loads: RefCell::new(std::collections::HashMap::new()),
+            ubo_decisions: Arc::default(),
+            ubo_known: RefCell::new(HashSet::new()),
+            ubo_next: Cell::new(1),
             force_all: Cell::new(false),
             probes: RefCell::new(Vec::new()),
             switched: RefCell::new(std::collections::HashMap::new()),
@@ -294,6 +310,7 @@ impl Browser {
             web_focus: Cell::new(None),
             fullscreen_request: Cell::new(None),
             page_fullscreen: Cell::new(false),
+            autoscroll_request: Cell::new(false),
             page_dark: Cell::new(None),
             saves: RefCell::new(Vec::new()),
             devtools,
@@ -915,7 +932,116 @@ impl Browser {
         .ok()
     }
 
+    fn servo_views(&self) -> Vec<WebView> {
+        let mut views: Vec<WebView> = self.tabs.borrow().iter().filter_map(|tab| match &tab.content {
+            Content::Web(view) => Some(view.clone()),
+            _ => None,
+        }).collect();
+        views.extend(self.docks.borrow().iter().filter_map(|dock| match &dock.content {
+            Content::Web(view) => Some(view.clone()),
+            _ => None,
+        }));
+        views
+    }
+
+    fn is_ubo_background(&self, webview: &WebView) -> bool {
+        self.ubo_bg.borrow().as_ref().is_some_and(|bg| bg.id() == webview.id())
+    }
+
+    pub fn apply_blocker_decisions(&self) {
+        let decisions: Vec<(u64, crate::ubo::Decision)> = std::mem::take(&mut *self.ubo_decisions.lock().unwrap());
+        for (id, decision) in decisions {
+            let Some(load) = self.ubo_loads.borrow_mut().remove(&id) else {
+                continue;
+            };
+            finish_load(load, decision);
+        }
+    }
+
+    fn poll_ubo(&self) {
+        if !crate::ubo::available() {
+            return;
+        }
+        if crate::ubo::enabled() && self.ubo_bg.borrow().is_none() && crate::ubo::mark_started() {
+            if let Ok(url) = Url::parse(crate::ubo::BACKGROUND_URL) {
+                let webview = WebViewBuilder::new(&self.servo, self.rendering_context()).url(url).hidpi_scale_factor(self.scale()).delegate(self.me()).build();
+                *self.ubo_bg.borrow_mut() = Some(webview);
+            }
+        }
+        self.apply_blocker_decisions();
+        let views = self.servo_views();
+        let mut keys: HashSet<String> = views.iter().map(|view| servo_key(view.id())).collect();
+        let mut pages = Vec::new();
+        for tab in self.tabs.borrow().iter() {
+            if let Content::Chromium(page) = &tab.content {
+                if let Some(key) = page.blocker_key() {
+                    keys.insert(key.clone());
+                    pages.push((key, page.url().map(|url| url.to_string()), page.title(), page.shared.loading.get()));
+                }
+            }
+        }
+        {
+            let mut known = self.ubo_known.borrow_mut();
+            for key in keys.difference(&known.clone()) {
+                crate::ubo::tab_opened(key);
+                if let Some(view) = views.iter().find(|view| servo_key(view.id()) == *key) {
+                    let url = view.url().map(|url| url.to_string());
+                    crate::ubo::tab_updated(key, url.as_deref(), view.page_title().as_deref(), Some(is_loading(view)));
+                }
+            }
+            for key in known.difference(&keys) {
+                crate::ubo::tab_closed(key);
+            }
+            *known = keys;
+        }
+        for (key, url, title, loading) in &pages {
+            crate::ubo::tab_updated(key, url.as_deref(), Some(title.as_str()).filter(|title| !title.is_empty()), Some(*loading));
+        }
+        if let Some(active) = self.active() {
+            crate::ubo::tab_activated(&servo_key(active.id()));
+        } else if let Some(key) = self.active_chromium().and_then(|page| page.blocker_key()) {
+            crate::ubo::tab_activated(&key);
+        }
+        for request in crate::ubo::take_requests() {
+            match request {
+                crate::ubo::HostRequest::OpenTab(url) => {
+                    if let Ok(url) = Url::parse(&url) {
+                        self.open_tab(url);
+                    }
+                },
+                crate::ubo::HostRequest::Navigate(id, url) => {
+                    let key = crate::ubo::tab_key(id);
+                    if let (Some(view), Ok(url)) = (views.iter().find(|view| Some(servo_key(view.id())) == key), Url::parse(&url)) {
+                        view.load(url);
+                    }
+                },
+                crate::ubo::HostRequest::Reload(id) => {
+                    let key = crate::ubo::tab_key(id);
+                    if let Some(view) = views.iter().find(|view| Some(servo_key(view.id())) == key) {
+                        view.reload();
+                    }
+                },
+                crate::ubo::HostRequest::Close(id) => {
+                    let key = crate::ubo::tab_key(id);
+                    let index = self.tabs.borrow().iter().position(|tab| match &tab.content {
+                        Content::Web(view) => Some(servo_key(view.id())) == key,
+                        Content::Chromium(page) => page.blocker_key().is_some() && page.blocker_key() == key,
+                        _ => false,
+                    });
+                    if let Some(index) = index {
+                        self.close_tab(index);
+                    }
+                },
+            }
+        }
+    }
+
     pub fn poll_chromium(&self) {
+        self.poll_ubo();
+        let scripts: Vec<(WebView, String)> = self.pending_scripts.borrow_mut().drain(..).collect();
+        for (webview, script) in scripts {
+            webview.evaluate_javascript(script, |_| {});
+        }
         self.run_probes();
         let mut opened = Vec::new();
         let mut sources = Vec::new();
@@ -1850,6 +1976,9 @@ impl Browser {
         drop(docks);
         let tabs = std::mem::take(&mut *self.tabs.borrow_mut());
         drop(tabs);
+        crate::ubo::shutdown();
+        self.ubo_loads.borrow_mut().clear();
+        drop(self.ubo_bg.borrow_mut().take());
         self.servo.spin_event_loop();
         chromium::stop();
         crate::torrent::shutdown();
@@ -2038,6 +2167,10 @@ impl WebViewDelegate for Browser {
     }
 
     fn notify_url_changed(&self, webview: WebView, url: Url) {
+        if self.is_ubo_background(&webview) {
+            return;
+        }
+        crate::ubo::tab_updated(&servo_key(webview.id()), Some(url.as_str()), None, None);
         crate::history::visit(&url, None);
         self.apply_servo_look(&webview);
         let wanted = crate::zoom::get(&url);
@@ -2048,6 +2181,9 @@ impl WebViewDelegate for Browser {
     }
 
     fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
+        if let Some(title) = &title {
+            crate::ubo::tab_updated(&servo_key(webview.id()), None, Some(title), None);
+        }
         if let (Some(url), Some(title)) = (webview.url(), title) {
             crate::history::title(&url, &title);
         }
@@ -2055,7 +2191,11 @@ impl WebViewDelegate for Browser {
     }
 
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+        if self.is_ubo_background(&webview) {
+            return;
+        }
         self.window.request_redraw();
+        crate::ubo::tab_updated(&servo_key(webview.id()), webview.url().as_ref().map(Url::as_str), None, Some(status != LoadStatus::Complete));
         if status != LoadStatus::Complete {
             return;
         }
@@ -2119,6 +2259,9 @@ impl WebViewDelegate for Browser {
     }
 
     fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
+        if self.is_ubo_background(&webview) {
+            return;
+        }
         let request = &load.request;
         let mut logs = self.request_logs.borrow_mut();
         let lines = logs.entry(webview.id()).or_default();
@@ -2135,6 +2278,33 @@ impl WebViewDelegate for Browser {
         });
         if lines.len() > 2000 {
             lines.drain(..500);
+        }
+        drop(logs);
+        if !crate::ubo::enabled() || request.url.scheme() == crate::ubo::SCHEME {
+            return;
+        }
+        {
+            let kind = if request.is_for_main_frame { "main_frame" } else { ubo_request_kind(&format!("{:?}", request.destination).to_lowercase()) };
+            let initiator = request.referrer_url.as_ref().map(|url| url.to_string()).or_else(|| webview.url().map(|url| url.to_string()));
+            let info = crate::ubo::RequestInfo {
+                tab: servo_key(webview.id()),
+                url: request.url.to_string(),
+                method: request.method.as_str().to_string(),
+                kind,
+                main_frame: request.is_for_main_frame,
+                initiator,
+            };
+            let id = self.ubo_next.get();
+            self.ubo_next.set(id + 1);
+            let decisions = self.ubo_decisions.clone();
+            let wake = self.chromium_wake.clone();
+            let callback: Box<dyn FnOnce(crate::ubo::Decision) + Send> = Box::new(move |decision| {
+                decisions.lock().unwrap().push((id, decision));
+                wake();
+            });
+            if crate::ubo::check_request(info, callback).is_none() {
+                self.ubo_loads.borrow_mut().insert(id, load);
+            }
         }
     }
 
@@ -2411,3 +2581,51 @@ pub fn address_to_url(text: &str, search: &str) -> Option<Url> {
 }
 
 const UNKNOWN_CONTENT_SCRIPT: &str = "(() => { const b = document.body; if (!b || document.title || b.children.length !== 1) return ''; const m = /^Unknown content type \\((.+)\\)\\.$/.exec(b.innerText.trim()); return m ? m[1] : ''; })()";
+
+fn servo_key(id: WebViewId) -> String {
+    format!("s{id:?}")
+}
+
+fn ubo_request_kind(destination: &str) -> &'static str {
+    match destination {
+        "iframe" | "frame" | "document" => "sub_frame",
+        "script" | "worker" | "sharedworker" | "serviceworker" | "audioworklet" | "paintworklet" | "json" => "script",
+        "style" => "stylesheet",
+        "image" => "image",
+        "font" => "font",
+        "audio" | "video" | "track" => "media",
+        "object" | "embed" => "object",
+        "none" | "" => "xmlhttprequest",
+        "report" => "csp_report",
+        _ => "other",
+    }
+}
+
+fn finish_load(load: WebResourceLoad, decision: crate::ubo::Decision) {
+    let url = load.request.url.clone().into_url();
+    if let Some(target) = decision.redirect.as_deref() {
+        if let Some((body, mime)) = crate::ubo::redirect_body(target) {
+            let mut headers = http::HeaderMap::new();
+            if let Ok(value) = http::HeaderValue::from_str(mime) {
+                headers.insert(http::header::CONTENT_TYPE, value);
+            }
+            let mut intercepted = load.intercept(servo::WebResourceResponse::new(url).headers(headers));
+            intercepted.send_body_data(body);
+            intercepted.finish();
+            return;
+        }
+        if let Ok(target) = Url::parse(target) {
+            load.intercept(servo::WebResourceResponse::new(url).status_code(http::StatusCode::FOUND).headers({
+                let mut headers = http::HeaderMap::new();
+                if let Ok(value) = http::HeaderValue::from_str(target.as_str()) {
+                    headers.insert(http::header::LOCATION, value);
+                }
+                headers
+            })).finish();
+            return;
+        }
+    }
+    if decision.cancel {
+        load.intercept(servo::WebResourceResponse::new(url)).cancel();
+    }
+}

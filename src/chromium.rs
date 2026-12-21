@@ -46,11 +46,20 @@ wrap_app! {
                 for switch in ["no-startup-window", "noerrdialogs", "disable-background-networking", "use-mock-keychain"] {
                     command_line.append_switch(Some(&switch.into()));
                 }
+                command_line.append_switch_with_value(Some(&"enable-blink-features".into()), Some(&"MiddleClickAutoscroll".into()));
             }
         }
 
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
             Some(PumpBuilder::new(self.app.clone()))
+        }
+
+        fn render_process_handler(&self) -> Option<RenderProcessHandler> {
+            Some(crate::ubo::cef::render_handler())
+        }
+
+        fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
+            crate::ubo::cef::register_scheme(registrar);
         }
     }
 }
@@ -121,6 +130,7 @@ pub fn start(pump_due: Arc<Mutex<Option<Instant>>>, wake: Wake) -> Result<(), St
         return Err("Chromium could not start".into());
     }
     STARTED.store(true, Ordering::SeqCst);
+    crate::ubo::cef::register_factory();
     Ok(())
 }
 
@@ -282,6 +292,21 @@ wrap_display_handler! {
                 *self.handlers.shared.url.borrow_mut() = parsed;
                 (self.handlers.shared.redraw)();
             }
+        }
+
+        fn on_console_message(
+            &self,
+            _browser: Option<&mut Browser>,
+            _level: LogSeverity,
+            message: Option<&CefString>,
+            _source: Option<&CefString>,
+            _line: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            let text = message.map(|message| message.to_string()).unwrap_or_default();
+            if std::env::var_os("MIMIR_CONSOLE").is_some() {
+                eprintln!("mimir chromium console: {}", text.chars().take(300).collect::<String>());
+            }
+            0
         }
 
         fn on_fullscreen_mode_change(&self, _browser: Option<&mut Browser>, fullscreen: ::std::os::raw::c_int) {
@@ -552,6 +577,47 @@ wrap_download_handler! {
     }
 }
 
+wrap_request_handler! {
+    struct RequestBuilder {
+        handlers: Handlers,
+    }
+
+    impl RequestHandler {
+        fn on_open_urlfrom_tab(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut cef::Frame>,
+            target_url: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            _user_gesture: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            let new_tab = matches!(target_disposition, WindowOpenDisposition::NEW_BACKGROUND_TAB | WindowOpenDisposition::NEW_FOREGROUND_TAB | WindowOpenDisposition::NEW_WINDOW | WindowOpenDisposition::NEW_POPUP);
+            if !new_tab {
+                return 0;
+            }
+            if let Some(url) = target_url.and_then(|url| Url::parse(&url.to_string()).ok()) {
+                let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB;
+                self.handlers.shared.opened.borrow_mut().push((url, background));
+                (self.handlers.shared.redraw)();
+            }
+            1
+        }
+
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut cef::Frame>,
+            _request: Option<&mut cef::Request>,
+            _is_navigation: ::std::os::raw::c_int,
+            _is_download: ::std::os::raw::c_int,
+            _request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
+        ) -> Option<ResourceRequestHandler> {
+            crate::ubo::enabled().then(crate::ubo::cef::request_handler)
+        }
+    }
+}
+
 wrap_client! {
     struct ClientBuilder {
         render: RenderHandler,
@@ -561,6 +627,7 @@ wrap_client! {
         find: FindHandler,
         menu: ContextMenuHandler,
         download: DownloadHandler,
+        request: RequestHandler,
     }
 
     impl Client {
@@ -590,6 +657,10 @@ wrap_client! {
 
         fn download_handler(&self) -> Option<DownloadHandler> {
             Some(self.download.clone())
+        }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(self.request.clone())
         }
     }
 }
@@ -721,6 +792,7 @@ pub struct Page {
     zoom: Cell<f32>,
     zoom_site: RefCell<Option<String>>,
     look: RefCell<Option<(Option<String>, crate::sitetheme::Look)>>,
+    buttons: Cell<u32>,
     pub print_pending: Cell<bool>,
 }
 
@@ -755,7 +827,8 @@ fn new_client(shared: &Rc<Shared>) -> Client {
         LifeSpanBuilder::new(handlers.clone()),
         FindBuilder::new(handlers.clone()),
         MenuBuilder::new(handlers.clone()),
-        DownloadBuilder::new(handlers),
+        DownloadBuilder::new(handlers.clone()),
+        RequestBuilder::new(handlers),
     )
 }
 
@@ -765,17 +838,18 @@ impl Page {
         let mut client = new_client(&shared);
         let window_info = WindowInfo { windowless_rendering_enabled: true as _, ..Default::default() };
         let settings = BrowserSettings { windowless_frame_rate: 60, background_color: 0xFFFF_FFFF, ..Default::default() };
+        let mut extra = crate::ubo::cef::extra_info();
         let browser = browser_host_create_browser_sync(
             Some(&window_info),
             Some(&mut client),
             Some(&url.as_str().into()),
             Some(&settings),
-            None,
+            extra.as_mut(),
             None,
         )
         .ok_or("Chromium could not open the page")?;
         *shared.browser.borrow_mut() = Some(browser);
-        Ok(Self { shared, texture: RefCell::new(None), zoom: Cell::new(1.0), zoom_site: RefCell::new(None), look: RefCell::new(None), print_pending: Cell::new(false) })
+        Ok(Self { shared, texture: RefCell::new(None), zoom: Cell::new(1.0), zoom_site: RefCell::new(None), look: RefCell::new(None), buttons: Cell::new(0), print_pending: Cell::new(false) })
     }
 
     pub fn show_devtools(&self) -> bool {
@@ -797,6 +871,10 @@ impl Page {
 
     pub fn ready(&self) -> bool {
         self.shared.browser.borrow().is_some()
+    }
+
+    pub fn blocker_key(&self) -> Option<String> {
+        self.browser().map(|browser| crate::ubo::cef::tab_key(&browser))
     }
 
 
@@ -1045,8 +1123,12 @@ impl Page {
 
     pub fn mouse_move(&self, x: f32, y: f32, modifiers: u32) {
         if let Some(host) = self.host() {
-            host.send_mouse_move_event(Some(&self.mouse(x, y, modifiers)), false as _);
+            host.send_mouse_move_event(Some(&self.mouse(x, y, modifiers | self.buttons.get())), false as _);
         }
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.buttons.get() != 0
     }
 
     pub fn mouse_leave(&self) {
@@ -1065,7 +1147,12 @@ impl Page {
             if down {
                 host.set_focus(true as _);
             }
-            let modifiers = if down { modifiers | flag } else { modifiers };
+            if down {
+                self.buttons.set(self.buttons.get() | flag);
+            } else {
+                self.buttons.set(self.buttons.get() & !flag);
+            }
+            let modifiers = modifiers | self.buttons.get() | if down { flag } else { 0 };
             host.send_mouse_click_event(Some(&self.mouse(x, y, modifiers)), kind, (!down) as _, clicks);
         }
     }

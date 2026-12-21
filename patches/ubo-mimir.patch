@@ -1,0 +1,13 @@
+--- a/platform/chromium/vapi-scripting.js	2026-12-20 19:56:31.899600371 -0600
++++ b/platform/chromium/vapi-scripting.js	2026-12-20 19:56:31.908864562 -0600
+@@ -31,7 +31,9 @@
+ 
+     (function isolatedCode(){})();
+ 
+-    if ( mainCode ) {
++    if ( mainCode && typeof self.__mimirMain === 'function' ) {
++        self.__mimirMain(mainCode);
++    } else if ( mainCode ) {
+         const doc = document;
+         const container = doc.createElement('div');
+         const shadowRoot = container.attachShadow({ mode: 'closed' });

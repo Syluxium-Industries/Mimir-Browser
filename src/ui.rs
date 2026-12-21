@@ -9,7 +9,7 @@ use crate::downloads;
 use crate::search;
 use crate::codeview;
 use crate::languages;
-use crate::settings::{self, NewTab, Settings, Startup, Theme};
+use crate::settings::{Settings, Theme};
 
 pub enum Action {
     NewTab,
@@ -40,6 +40,9 @@ pub enum Action {
     PageShortcut(&'static str),
     FullScreen,
     Quit,
+    MinimizeWindow,
+    ToggleMaximize,
+    DragWindow,
     Home,
     ToggleBookmark(usize),
     OpenBookmark(url::Url),
@@ -117,8 +120,10 @@ pub struct UiState {
     pub notice: Option<String>,
     pub bookmarks: Bookmarks,
     pub drop_hover: bool,
+    pub autoscroll_at: Option<egui::Pos2>,
     pub settings: Settings,
     pub menu_peek: bool,
+    pub window_maximized: bool,
     last_page: Option<String>,
     pub find_open: bool,
     pub find_text: String,
@@ -466,6 +471,82 @@ fn truncate(text: &str, max: usize) -> String {
     }
 }
 
+
+const CONTROL_WIDTH: f32 = 44.0;
+const CONTROLS_WIDTH: f32 = CONTROL_WIDTH * 3.0;
+
+fn window_drag_area(ui: &mut egui::Ui, actions: &mut Vec<Action>) -> egui::Response {
+    let response = ui.interact(ui.max_rect(), egui::Id::new("mimir-window-drag").with(ui.id()), egui::Sense::click_and_drag());
+    if response.double_clicked() {
+        actions.push(Action::ToggleMaximize);
+    } else if response.drag_started_by(egui::PointerButton::Primary) {
+        actions.push(Action::DragWindow);
+    }
+    response
+}
+
+fn window_controls(ui: &mut egui::Ui, browser: &Browser, state: &mut UiState, actions: &mut Vec<Action>) {
+    let bar = ui.max_rect();
+    let stroke_color = ui.visuals().widgets.inactive.fg_stroke.color;
+    for index in 0..3 {
+        let rect = egui::Rect::from_min_size(egui::pos2(bar.max.x - CONTROL_WIDTH * (3 - index) as f32, bar.min.y), egui::vec2(CONTROL_WIDTH, bar.height()));
+        let response = ui.interact(rect, egui::Id::new(("mimir-window-control", index)), egui::Sense::click());
+        let painter = ui.painter();
+        let mut color = stroke_color;
+        if response.hovered() {
+            let fill = if index == 2 { egui::Color32::from_rgb(196, 43, 28) } else { ui.visuals().widgets.hovered.weak_bg_fill };
+            painter.rect_filled(rect, 0.0, fill);
+            if index == 2 {
+                color = egui::Color32::WHITE;
+            }
+        }
+        let stroke = egui::Stroke::new(1.2, color);
+        let center = rect.center();
+        match index {
+            0 => {
+                painter.line_segment([center + egui::vec2(-5.0, 0.0), center + egui::vec2(5.0, 0.0)], stroke);
+            },
+            1 if state.window_maximized => {
+                painter.rect_stroke(egui::Rect::from_center_size(center + egui::vec2(-1.5, 1.5), egui::vec2(8.0, 8.0)), 0.0, stroke, egui::StrokeKind::Middle);
+                painter.line_segment([center + egui::vec2(-2.5, -4.5), center + egui::vec2(5.5, -4.5)], stroke);
+                painter.line_segment([center + egui::vec2(5.5, -4.5), center + egui::vec2(5.5, 3.5)], stroke);
+            },
+            1 => {
+                painter.rect_stroke(egui::Rect::from_center_size(center, egui::vec2(10.0, 10.0)), 0.0, stroke, egui::StrokeKind::Middle);
+            },
+            _ => {
+                painter.line_segment([center + egui::vec2(-5.0, -5.0), center + egui::vec2(5.0, 5.0)], stroke);
+                painter.line_segment([center + egui::vec2(-5.0, 5.0), center + egui::vec2(5.0, -5.0)], stroke);
+            },
+        }
+        let hint = match index {
+            0 => "Minimise",
+            1 if state.window_maximized => "Restore",
+            1 => "Maximise",
+            _ => "Close",
+        };
+        if response.on_hover_text(hint).clicked() {
+            match index {
+                0 => actions.push(Action::MinimizeWindow),
+                1 => actions.push(Action::ToggleMaximize),
+                _ => request_quit(browser, state, actions),
+            }
+        }
+    }
+}
+
+fn hamburger(ui: &mut egui::Ui, browser: &Browser, state: &mut UiState, actions: &mut Vec<Action>, settings_changed: &mut bool, page: &browser::PageState) {
+    let menu = ui.menu_button(RichText::new("     ").size(16.0), |ui| {
+        main_menus(ui, browser, state, actions, settings_changed, page);
+    });
+    let rect = menu.response.rect;
+    let stroke = egui::Stroke::new(1.6, ui.visuals().widgets.inactive.fg_stroke.color);
+    for offset in [-5.0, 0.0, 5.0] {
+        let y = rect.center().y + offset;
+        ui.painter().line_segment([egui::pos2(rect.center().x - 7.0, y), egui::pos2(rect.center().x + 7.0, y)], stroke);
+    }
+    menu.response.on_hover_text("Menu");
+}
 
 fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool, hint: &str) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
@@ -1985,301 +2066,6 @@ fn toolbar_toggles(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
     changed
 }
 
-fn site_engines_section(ui: &mut egui::Ui, browser: &Browser) {
-    ui.add_space(18.0);
-    ui.label(RichText::new("Site Engines").strong().size(16.0));
-    ui.add_space(4.0);
-    let mut sites = browser.sites.borrow_mut();
-    let mut automatic = sites.automatic;
-    if ui.checkbox(&mut automatic, "Switch a site to Chromium by itself when it doesn't work in Servo").changed() {
-        let _ = sites.set_automatic(automatic);
-    }
-    ui.label(RichText::new("Mimir uses Servo first. Sites known to need Chromium, such as YouTube, open in Chromium. Sites Mimir switches by itself are tried in Servo again after 30 days.").small());
-    let mut remove = None;
-    let rows: Vec<(String, String)> = sites
-        .user
-        .iter()
-        .map(|(site, engine)| (site.clone(), format!("Always {}", if *engine == crate::engine::Engine::Servo { "Servo" } else { "Chromium" })))
-        .chain(sites.learned.iter().map(|learned| (learned.site.clone(), format!("Chromium, because {}", learned.reason))))
-        .collect();
-    if rows.is_empty() {
-        ui.label(RichText::new("No site rules yet.").small().weak());
-    }
-    egui::Grid::new("mimir-site-engines").num_columns(3).spacing([16.0, 4.0]).show(ui, |ui| {
-        for (site, rule) in &rows {
-            ui.label(RichText::new(site).monospace());
-            ui.label(rule);
-            if ui.small_button("Remove").clicked() {
-                remove = Some(site.clone());
-            }
-            ui.end_row();
-        }
-    });
-    if let Some(site) = remove {
-        let _ = sites.reset(&site);
-        browser.switched.borrow_mut().remove(&site);
-    }
-}
-
-fn site_themes_section(ui: &mut egui::Ui, browser: &Browser) {
-    ui.add_space(18.0);
-    ui.label(RichText::new("Site Themes").strong().size(16.0));
-    ui.add_space(4.0);
-    ui.label(RichText::new("Choose a theme for a site from Tools, Site Theme while the site is open.").small());
-    let rows: Vec<(String, &'static str)> = browser.themes.borrow().rules.iter().map(|(site, theme)| (site.clone(), theme.label())).collect();
-    if rows.is_empty() {
-        ui.label(RichText::new("No site themes yet.").small().weak());
-    }
-    let mut remove = None;
-    egui::Grid::new("mimir-site-themes").num_columns(3).spacing([16.0, 4.0]).show(ui, |ui| {
-        for (site, theme) in &rows {
-            ui.label(RichText::new(site).monospace());
-            ui.label(*theme);
-            if ui.small_button("Remove").clicked() {
-                remove = Some(site.clone());
-            }
-            ui.end_row();
-        }
-    });
-    if let Some(site) = remove {
-        browser.remove_site_theme(&site);
-    }
-}
-
-fn settings_page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<String>, browser: &Browser) -> bool {
-    let mut changed = false;
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_max_width(720.0);
-        ui.add_space(12.0);
-        ui.heading("Settings");
-        ui.label(RichText::new("Changes are saved as you make them.").small());
-        ui.add_space(16.0);
-
-        ui.label(RichText::new("Start-up").strong().size(16.0));
-        ui.add_space(4.0);
-        ui.label("When Mimir starts, open");
-        changed |= ui.radio_value(&mut settings.startup, Startup::Home, "My home page").changed();
-        changed |= ui.radio_value(&mut settings.startup, Startup::Blank, "A blank page").changed();
-        changed |= ui.radio_value(&mut settings.startup, Startup::Restore, "The tabs from last time").changed();
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label("Home page");
-            changed |= ui.add(egui::TextEdit::singleline(&mut settings.home).desired_width(380.0)).changed();
-            if let Some(current) = &current {
-                if ui.button("Use Current Page").clicked() {
-                    settings.home = current.clone();
-                    changed = true;
-                }
-            }
-            if ui.button("Restore Default").clicked() {
-                settings.home = Settings::default().home;
-                changed = true;
-            }
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("New tabs show");
-            changed |= ui.radio_value(&mut settings.new_tab, NewTab::Blank, "A blank page").changed();
-            changed |= ui.radio_value(&mut settings.new_tab, NewTab::Home, "My home page").changed();
-        });
-
-        ui.add_space(18.0);
-        ui.label(RichText::new("Search").strong().size(16.0));
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Search engine for the address bar");
-            egui::ComboBox::from_id_salt("mimir-engine").selected_text(settings.engine.clone()).show_ui(ui, |ui| {
-                for (name, _) in settings::ENGINES {
-                    changed |= ui.selectable_value(&mut settings.engine, name.to_string(), name).changed();
-                }
-            });
-        });
-        if settings.engine == "Custom" {
-            ui.horizontal(|ui| {
-                ui.label("Search address");
-                changed |= ui
-                    .add(
-                        egui::TextEdit::singleline(&mut settings.custom_search)
-                            .desired_width(420.0)
-                            .hint_text("https://example.com/search?q=%s"),
-                    )
-                    .changed();
-            });
-            if !settings.custom_search.contains("%s") {
-                ui.label(RichText::new("Put %s where the search words go. Until then, DuckDuckGo is used.").small());
-            }
-        }
-
-        ui.add_space(18.0);
-        ui.label(RichText::new("Appearance").strong().size(16.0));
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Theme");
-            changed |= ui.radio_value(&mut settings.theme, Theme::System, "Follow the system").changed();
-            changed |= ui.radio_value(&mut settings.theme, Theme::Light, "Light").changed();
-            changed |= ui.radio_value(&mut settings.theme, Theme::Dark, "Dark").changed();
-        });
-        changed |= ui.checkbox(&mut settings.force_dark, "Darken sites that have no dark look when the theme is dark").changed();
-        ui.horizontal(|ui| {
-            ui.label("Interface size");
-            let current = (settings.scale * 100.0).round();
-            let pending_id = egui::Id::unique("mimir-scale-pending");
-            let mut percent = ui.data_mut(|data| data.get_temp::<f32>(pending_id)).unwrap_or(current);
-            ui.add(egui::Slider::new(&mut percent, 75.0..=200.0).step_by(5.0).suffix("%"));
-            if ui.add_enabled((percent - current).abs() > 0.5, Button::new("Apply")).clicked() {
-                settings.scale = percent / 100.0;
-                changed = true;
-            }
-            if ui.add_enabled((current - 100.0).abs() > 0.5 || (percent - 100.0).abs() > 0.5, Button::new("Reset")).clicked() {
-                percent = 100.0;
-                settings.scale = 1.0;
-                changed = true;
-            }
-            ui.data_mut(|data| data.insert_temp(pending_id, percent));
-        });
-        ui.label(RichText::new("Interface size changes the menus, tabs and toolbars, not the web pages.").small());
-
-        ui.add_space(18.0);
-        ui.label(RichText::new("Toolbars").strong().size(16.0));
-        ui.add_space(4.0);
-        changed |= toolbar_toggles(ui, settings);
-        ui.label(RichText::new("With the menu bar hidden, press Alt to show it.").small());
-
-        site_engines_section(ui, browser);
-        site_themes_section(ui, browser);
-
-        ui.add_space(18.0);
-        ui.label(RichText::new("Downloads").strong().size(16.0));
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Save files to");
-            let shown = if settings.download_dir.trim().is_empty() { downloads::default_dir().display().to_string() } else { settings.download_dir.clone() };
-            ui.label(RichText::new(shown).monospace());
-            if ui.button("Choose...").clicked() {
-                if let Some(dir) = rfd::FileDialog::new().set_title("Save Downloads To").pick_folder() {
-                    settings.download_dir = dir.display().to_string();
-                    changed = true;
-                }
-            }
-            if !settings.download_dir.trim().is_empty() && ui.button("Use Default").clicked() {
-                settings.download_dir.clear();
-                changed = true;
-            }
-        });
-        changed |= ui.checkbox(&mut settings.ask_downloads, "Always ask where to save files").changed();
-        ui.horizontal(|ui| {
-            ui.label("Downloads at the same time");
-            changed |= ui.add(egui::DragValue::new(&mut settings.max_downloads).range(1..=10)).changed();
-            ui.label(RichText::new("more wait in the queue").small().weak());
-        });
-        ui.horizontal(|ui| {
-            ui.label("Connections per file");
-            changed |= ui.add(egui::DragValue::new(&mut settings.download_segments).range(1..=16)).changed();
-            ui.label(RichText::new("large files download in parallel pieces when the server allows it").small().weak());
-        });
-        ui.horizontal(|ui| {
-            ui.label("Speed limit for all downloads");
-            changed |= ui.add(egui::DragValue::new(&mut settings.download_limit_kb).range(0..=10_000_000).suffix(" KB/s").speed(32.0)).changed();
-            ui.label(RichText::new("0 means no limit").small().weak());
-        });
-        changed |= ui.checkbox(&mut settings.torrents_enabled, "Download BitTorrent files and magnet links").changed();
-        if settings.torrents_enabled {
-            ui.indent("mimir-torrent-options", |ui| {
-                changed |= ui.checkbox(&mut settings.seed_after_finish, "Keep sharing a torrent after it finishes").changed();
-                ui.label(RichText::new("When on, Mimir connects to other people's computers to download and share torrents. Private windows never use BitTorrent.").small().weak());
-            });
-        }
-        changed |= ui.checkbox(&mut settings.sort_downloads, "Sort finished downloads into folders by type").changed();
-        if settings.sort_downloads {
-            ui.label(RichText::new("A folder without a full path goes inside the download folder.").small().weak());
-            let mut remove = None;
-            egui::Grid::new("mimir-download-categories").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label(RichText::new("Type").small().strong());
-                ui.label(RichText::new("Folder").small().strong());
-                ui.label(RichText::new("File endings").small().strong());
-                ui.label("");
-                ui.end_row();
-                for (index, category) in settings.download_categories.iter_mut().enumerate() {
-                    changed |= ui.add(egui::TextEdit::singleline(&mut category.name).desired_width(90.0)).changed();
-                    ui.horizontal(|ui| {
-                        changed |= ui.add(egui::TextEdit::singleline(&mut category.folder).desired_width(170.0)).changed();
-                        if ui.small_button("Browse").clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().set_title("Folder for this type").pick_folder() {
-                                category.folder = dir.display().to_string();
-                                changed = true;
-                            }
-                        }
-                    });
-                    changed |= ui.add(egui::TextEdit::singleline(&mut category.extensions).desired_width(260.0)).changed();
-                    if ui.small_button("Remove").clicked() {
-                        remove = Some(index);
-                    }
-                    ui.end_row();
-                }
-            });
-            if let Some(index) = remove {
-                settings.download_categories.remove(index);
-                changed = true;
-            }
-            ui.horizontal(|ui| {
-                if ui.button("Add Type").clicked() {
-                    settings.download_categories.push(downloads::Category { name: "New".into(), folder: "New".into(), extensions: String::new() });
-                    changed = true;
-                }
-                if ui.button("Restore Default Types").clicked() {
-                    settings.download_categories = downloads::default_categories();
-                    changed = true;
-                }
-            });
-        }
-
-        ui.add_space(18.0);
-        ui.label(RichText::new("Text Editor").strong().size(16.0));
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Tab width");
-            for width in [2usize, 4, 8] {
-                changed |= ui.radio_value(&mut settings.tab_width, width, width.to_string()).changed();
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Indent with");
-            changed |= ui.radio_value(&mut settings.indent, "auto".to_string(), "Whatever the file uses").changed();
-            changed |= ui.radio_value(&mut settings.indent, "spaces".to_string(), "Spaces").changed();
-            changed |= ui.radio_value(&mut settings.indent, "tabs".to_string(), "Tabs").changed();
-        });
-        changed |= ui.checkbox(&mut settings.autocomplete, "Suggest words while typing").changed();
-        changed |= ui.checkbox(&mut settings.indent_guides, "Show indent guides").changed();
-        changed |= ui.checkbox(&mut settings.auto_close, "Close brackets and quotes as you type").changed();
-        changed |= ui.checkbox(&mut settings.minimap, "Show the document map beside text files").changed();
-        ui.horizontal(|ui| {
-            ui.label("Autosave");
-            for (seconds, label) in [(0u64, "Off"), (30, "After 30 seconds"), (60, "After 1 minute"), (300, "After 5 minutes")] {
-                changed |= ui.radio_value(&mut settings.autosave, seconds, label).changed();
-            }
-        });
-        changed |= ui.checkbox(&mut settings.autosave_leave, "Also save when leaving Mimir's window").changed();
-        changed |= ui.checkbox(&mut settings.remember_files, "Reopen text files and unsaved changes from last time").changed();
-        changed |= ui.checkbox(&mut settings.folder_panel, "Show the folder panel beside text files").changed();
-        ui.label(RichText::new("Autosave writes files that already have a name; new files still ask where to save.").small());
-
-
-        ui.add_space(18.0);
-        ui.label(RichText::new("Updates").strong().size(16.0));
-        ui.add_space(4.0);
-        changed |= ui.checkbox(&mut settings.auto_update, "Check for new versions of Mimir once a day").changed();
-        ui.label(RichText::new("Mimir asks the Mimir website whether a newer version exists. Nothing about you or your browsing is sent. Help > Check for Updates checks now.").small());
-
-        ui.add_space(24.0);
-        if ui.button("Restore All Settings to Default").clicked() {
-            *settings = Settings::default();
-            changed = true;
-        }
-        ui.add_space(24.0);
-    });
-    changed
-}
-
 fn request_close(browser: &Browser, state: &mut UiState, actions: &mut Vec<Action>, index: usize) {
     if browser.editor_at(index).is_some_and(|editor| editor.dirty) {
         state.confirm = Some(Confirm::CloseTab(index));
@@ -2809,6 +2595,18 @@ fn main_menus(ui: &mut egui::Ui, browser: &Browser, state: &mut UiState, actions
                 ui.label(RichText::new("Always light and Always dark pick the site's own light or dark look. Force dark also darkens sites that have no dark look.").small());
             });
         });
+        if state.settings.block_ads && crate::ubo::available() {
+            let site = page.url.as_ref().filter(|url| page.web && url.host_str().is_some() && matches!(url.scheme(), "http" | "https"));
+            let tab = browser.active().filter(|_| !page.chromium).and_then(|view| crate::ubo::tab_id(&format!("s{:?}", view.id())));
+            let known = site.and_then(|url| crate::blockerui::site_blocking(ui.ctx(), url, tab));
+            let mut blocking = known.unwrap_or(true);
+            if ui.add_enabled(known.is_some(), egui::Checkbox::new(&mut blocking, "Block Ads on This Site")).clicked() {
+                if let Some(url) = site {
+                    crate::blockerui::set_site_blocking(url, tab, blocking);
+                }
+                ui.close();
+            }
+        }
         if item_if(ui, page.url.is_some(), "Clear Cookies for This Site", "") {
             actions.push(Action::ClearSiteCookies);
         }
@@ -2855,6 +2653,10 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         });
     }
     let mut settings_changed = false;
+    crate::ubo::set_enabled(state.settings.block_ads);
+    if crate::blockerui::take_reload() {
+        actions.push(Action::Reload);
+    }
     downloads::set_preferences(
         (!state.settings.download_dir.trim().is_empty()).then(|| std::path::PathBuf::from(state.settings.download_dir.trim())),
         state.settings.ask_downloads,
@@ -3093,6 +2895,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     }
 
     let mut top: f32 = 0.0;
+    let frameless = !state.settings.menu_bar && !state.page_fullscreen;
 
     let show_menu = (state.settings.menu_bar || state.menu_peek) && !state.page_fullscreen;
     let menu = show_menu.then(|| Panel::top("menu").show(root, |ui| {
@@ -3131,19 +2934,15 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             let tabs = Panel::top("tabs").show(root, |ui| {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                if !state.settings.menu_bar {
-                    let menu = ui.menu_button(RichText::new("     ").size(16.0), |ui| {
-                        main_menus(ui, browser, state, &mut actions, &mut settings_changed, &page);
-                    });
-                    let rect = menu.response.rect;
-                    let stroke = egui::Stroke::new(1.6, ui.visuals().widgets.inactive.fg_stroke.color);
-                    for offset in [-5.0, 0.0, 5.0] {
-                        let y = rect.center().y + offset;
-                        ui.painter().line_segment([egui::pos2(rect.center().x - 7.0, y), egui::pos2(rect.center().x + 7.0, y)], stroke);
-                    }
-                    menu.response.on_hover_text("Menu");
+                if !state.settings.tabs_below {
+                    window_drag_area(ui, &mut actions);
                 }
-                egui::ScrollArea::horizontal().show(ui, |ui| {
+                if !state.settings.menu_bar && !state.settings.tabs_below {
+                    hamburger(ui, browser, state, &mut actions, &mut settings_changed, &page);
+                }
+                let reserved = if frameless && !state.settings.tabs_below { CONTROLS_WIDTH + 8.0 } else { 0.0 };
+                let no_drag_scroll = egui::containers::scroll_area::ScrollSource { drag: egui::containers::scroll_area::DragScroll::Never, ..egui::containers::scroll_area::ScrollSource::ALL };
+                egui::ScrollArea::horizontal().scroll_source(no_drag_scroll).max_width((ui.available_width() - reserved).max(80.0)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let count = infos.len();
@@ -3226,6 +3025,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     });
                 });
                 });
+                if frameless && !state.settings.tabs_below {
+                    window_controls(ui, browser, state, &mut actions);
+                }
             });
                         top = top.max(tabs.response.rect.max.y);
                         state.tab_strip = Some(tabs.response.rect);
@@ -3233,7 +3035,13 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             },
             1 => {
             let toolbar = Panel::top("toolbar").show(root, |ui| {
+                if frameless && state.settings.tabs_below {
+                    window_drag_area(ui, &mut actions);
+                }
                 ui.horizontal(|ui| {
+                    if !state.settings.menu_bar && state.settings.tabs_below {
+                        hamburger(ui, browser, state, &mut actions, &mut settings_changed, &page);
+                    }
                     if state.settings.show_back_forward {
                         if icon_button(ui, Icon::Back, can_back, "Back (Alt+Left)") {
                             actions.push(Action::Back);
@@ -3298,7 +3106,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                             .on_hover_text("The address bar and buttons control the selected pane. Click the main page to control it instead.");
                     }
                     let field = ui.add_sized(
-                        [ui.available_width() - if state.settings.show_star { 36.0 } else { 0.0 } - if download_items.is_empty() && torrent_count == 0 { 0.0 } else { 36.0 } - zoom_width, 26.0],
+                        [ui.available_width() - if state.settings.show_star { 36.0 } else { 0.0 } - if download_items.is_empty() && torrent_count == 0 { 0.0 } else { 36.0 } - zoom_width - if frameless && state.settings.tabs_below { CONTROLS_WIDTH + 8.0 } else { 0.0 }, 26.0],
                         egui::TextEdit::singleline(&mut state.location)
                             .id(location_id)
                             .hint_text(format!("Search with {} or enter address", if state.settings.engine == "Custom" { "your search engine" } else { state.settings.engine.as_str() })),
@@ -3357,6 +3165,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         download_anchor = Some(button.rect);
                     }
                 });
+                if frameless && state.settings.tabs_below {
+                    window_controls(ui, browser, state, &mut actions);
+                }
             });
                         toolbar.response.context_menu(|ui| {
                             settings_changed |= toolbar_toggles(ui, &mut state.settings);
@@ -3368,6 +3179,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     continue;
                 }
                 let bar = Panel::top("bookmarks").show(root, |ui| {
+                    let drag = window_drag_area(ui, &mut actions);
                     ui.horizontal_wrapped(|ui| {
                         if state.bookmarks.items.is_empty() {
                             ui.label(RichText::new("Bookmarks you add with the star appear here.").small());
@@ -3378,8 +3190,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                             }
                         }
                     });
+                    drag
                 });
-                bar.response.context_menu(|ui| {
+                bar.inner.context_menu(|ui| {
                     settings_changed |= toolbar_toggles(ui, &mut state.settings);
                 });
                 top = top.max(bar.response.rect.max.y);
@@ -3840,10 +3653,8 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         });
     } else if browser.settings_active() {
         let current = state.last_page.clone();
-        egui::CentralPanel::default().show(root, |ui| {
-            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(32, 8)).show(ui, |ui| {
-                settings_changed |= settings_page(ui, &mut state.settings, current, browser);
-            });
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+            settings_changed |= crate::settingsui::page(ui, &mut state.settings, current, browser);
         });
     } else if browser.active_crashed() {
         egui::CentralPanel::default().show(root, |ui| {
@@ -3887,6 +3698,16 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     match download_anchor {
         Some(anchor) if state.downloads_open => draw_downloads_popup(ctx, state, &mut actions, anchor),
         _ => {},
+    }
+
+    if let Some(at) = state.autoscroll_at {
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("mimir-autoscroll")));
+        let at = egui::pos2(at.x / ctx.pixels_per_point(), at.y / ctx.pixels_per_point());
+        painter.circle(at, 14.0, egui::Color32::from_white_alpha(230), egui::Stroke::new(1.0, egui::Color32::from_gray(90)));
+        let color = egui::Color32::from_gray(60);
+        painter.add(egui::Shape::convex_polygon(vec![egui::pos2(at.x, at.y - 10.0), egui::pos2(at.x - 5.0, at.y - 4.0), egui::pos2(at.x + 5.0, at.y - 4.0)], color, egui::Stroke::NONE));
+        painter.add(egui::Shape::convex_polygon(vec![egui::pos2(at.x, at.y + 10.0), egui::pos2(at.x + 5.0, at.y + 4.0), egui::pos2(at.x - 5.0, at.y + 4.0)], color, egui::Stroke::NONE));
+        painter.circle_filled(at, 2.0, color);
     }
 
     if state.drop_hover {

@@ -1,0 +1,268 @@
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 69c82946c..3dcd629e6 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -329,6 +329,9 @@ pub(crate) fn convert_request_to_csp_request(request: &Request) -> Option<csp::R
+     if request.is_internal_request == InternalRequest::Yes {
+         return None;
+     }
++    if servo_url::is_csp_bypassing_scheme(request.current_url().scheme()) {
++        return None;
++    }
+     let origin = match &request.origin {
+         Origin::Client => return None,
+         Origin::Origin(origin) => origin,
+@@ -572,12 +575,12 @@ pub async fn main_fetch(
+     let current_scheme = current_url.scheme();
+ 
+     // Intercept the request and maybe override the response.
+-    context
+-        .request_interceptor
+-        .lock()
+-        .await
+-        .intercept_request(request, &mut response, &fetch_params.timing_info)
+-        .await;
++    if !servo_url::is_csp_bypassing_scheme(current_scheme) {
++        let interceptor = context.request_interceptor.lock().await.clone();
++        interceptor
++            .intercept_request(request, &mut response, &fetch_params.timing_info)
++            .await;
++    }
+ 
+     let mut response = match response {
+         Some(response) => response,
+diff --git a/components/net/protocols/mod.rs b/components/net/protocols/mod.rs
+index fbc2d68fa..5b642b043 100644
+--- a/components/net/protocols/mod.rs
++++ b/components/net/protocols/mod.rs
+@@ -13,7 +13,7 @@ use http::StatusCode;
+ use log::error;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::filemanager_thread::RelativePos;
+-use net_traits::request::Request;
++use net_traits::request::{BodyChunkRequest, BodyChunkResponse, Request};
+ use net_traits::response::Response;
+ use net_traits::{DiscardFetch, NetworkError};
+ use rustc_hash::FxHashMap;
+@@ -22,6 +22,39 @@ use url::Position;
+ 
+ use crate::fetch::methods::{DoneChannel, FetchContext, RangeRequestBounds, fetch};
+ 
++pub fn request_body_bytes(request: &Request) -> impl Future<Output = Vec<u8>> + Send + 'static {
++    let stream = request.body.as_ref().map(|body| body.clone_stream());
++    async move {
++        let Some(stream) = stream else {
++            return Vec::new();
++        };
++        tokio::task::spawn_blocking(move || {
++            let (sender, receiver) = ipc_channel::ipc::channel::<BodyChunkResponse>().ok()?;
++            {
++                let lock = stream.lock();
++                let chan = lock.as_ref()?;
++                chan.send(BodyChunkRequest::Connect(sender)).ok()?;
++                chan.send(BodyChunkRequest::Chunk).ok()?;
++            }
++            let mut out = Vec::new();
++            loop {
++                match receiver.recv().ok()? {
++                    BodyChunkResponse::Chunk(bytes) => {
++                        out.extend_from_slice(&bytes);
++                        stream.lock().as_ref()?.send(BodyChunkRequest::Chunk).ok()?;
++                    },
++                    BodyChunkResponse::Done => return Some(out),
++                    BodyChunkResponse::Error => return None,
++                }
++            }
++        })
++        .await
++        .ok()
++        .flatten()
++        .unwrap_or_default()
++    }
++}
++
+ mod blob;
+ mod data;
+ mod file;
+@@ -70,6 +103,12 @@ pub trait ProtocolHandler: Send + Sync {
+     fn is_secure(&self) -> bool {
+         false
+     }
++
++    /// Specify if resources served by this protocol bypass the Content Security Policy of the
++    /// page that requests them.
++    fn bypasses_csp(&self) -> bool {
++        false
++    }
+ }
+ 
+ #[derive(Default)]
+@@ -112,6 +151,12 @@ impl ProtocolRegistry {
+         }
+ 
+         if let Entry::Vacant(entry) = self.handlers.entry(scheme.into()) {
++            if handler.is_secure() {
++                servo_url::register_secure_scheme(scheme);
++            }
++            if handler.bypasses_csp() {
++                servo_url::register_csp_bypassing_scheme(scheme);
++            }
+             entry.insert(Box::new(handler));
+             Ok(())
+         } else {
+@@ -142,6 +187,12 @@ impl ProtocolRegistry {
+                 continue;
+             }
+ 
++            if handler.is_secure() {
++                servo_url::register_secure_scheme(&scheme);
++            }
++            if handler.bypasses_csp() {
++                servo_url::register_csp_bypassing_scheme(&scheme);
++            }
+             self.handlers.entry(scheme).or_insert(handler);
+         }
+     }
+diff --git a/components/script/dom/security/csp.rs b/components/script/dom/security/csp.rs
+index 1ee0c47ae..ddebf426f 100644
+--- a/components/script/dom/security/csp.rs
++++ b/components/script/dom/security/csp.rs
+@@ -263,6 +263,9 @@ impl CspReporting for Option<CspList> {
+         let Some(csp_list) = self else {
+             return false;
+         };
++        if called_from_embedder_script(cx) {
++            return false;
++        }
+         let element = CspElement {
+             nonce: if el.is_nonceable() {
+                 Some(Cow::Owned(el.nonce_value().trim().to_owned()))
+@@ -557,3 +560,9 @@ pub(crate) fn parse_csp_list_from_metadata(headers: &Option<Serde<HeaderMap>>) -
+         PolicyDisposition::Report,
+     )
+ }
++
++pub(crate) const EMBEDDER_SCRIPT_PREFIX: &str = "mimir-ubo:";
++
++pub(crate) fn called_from_embedder_script(cx: &JSContext) -> bool {
++    describe_scripted_caller(cx).is_ok_and(|caller| caller.filename.starts_with(EMBEDDER_SCRIPT_PREFIX))
++}
+diff --git a/components/script/dom/xmlhttprequest/xmlhttprequest.rs b/components/script/dom/xmlhttprequest/xmlhttprequest.rs
+index 27ac6b460..f3d970827 100644
+--- a/components/script/dom/xmlhttprequest/xmlhttprequest.rs
++++ b/components/script/dom/xmlhttprequest/xmlhttprequest.rs
+@@ -1686,7 +1686,16 @@ impl XMLHttpRequest {
+             let deadline = (!timeout.is_zero()).then(|| self.fetch_time.get() + timeout);
+             loop {
+                 let message = match deadline {
+-                    None => script_port.recv().unwrap(),
++                    None => match script_port.recv() {
++                        Ok(message) => message,
++                        Err(_) => {
++                            self.process_partial_response(
++                                cx,
++                                XHRProgress::Errored(self.generation_id.get(), ErrorType::Network),
++                            );
++                            return Err(Error::Network(None));
++                        },
++                    },
+                     Some(deadline) => match script_port.recv_deadline(deadline) {
+                         Err(RecvTimeoutError::Timeout) => {
+                             // <https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send>
+@@ -1701,7 +1710,14 @@ impl XMLHttpRequest {
+                                 "Synchronous request timed out".into(),
+                             )));
+                         },
+-                        message => message.unwrap(),
++                        Ok(message) => message,
++                        Err(_) => {
++                            self.process_partial_response(
++                                cx,
++                                XHRProgress::Errored(self.generation_id.get(), ErrorType::Network),
++                            );
++                            return Err(Error::Network(None));
++                        },
+                     },
+                 };
+                 if !global.process_event(cx, message) {
+diff --git a/components/script/runtime/script_runtime.rs b/components/script/runtime/script_runtime.rs
+index 018be2cdd..37d83a3c3 100644
+--- a/components/script/runtime/script_runtime.rs
++++ b/components/script/runtime/script_runtime.rs
+@@ -384,6 +384,7 @@ unsafe extern "C" fn content_security_policy_allows(
+         let global = GlobalScope::from_current_realm(&mut realm);
+         // If we don't have any CSP checks to run, short-circuit all logic here
+         allowed = global.call_on_csp_list(|csp_list| csp_list.is_none()) ||
++            crate::dom::security::csp::called_from_embedder_script(cx) ||
+             match runtime_code {
+                 RuntimeCode::JS => {
+                     let parameter_strings = unsafe { Handle::from_raw(parameter_strings) };
+diff --git a/components/servo/lib.rs b/components/servo/lib.rs
+index feffa35fe..0c9e8443a 100644
+--- a/components/servo/lib.rs
++++ b/components/servo/lib.rs
+@@ -143,11 +143,13 @@ pub mod webxr {
+ pub mod protocol_handler {
+     pub use net::fetch::methods::{DoneChannel, FetchContext};
+     pub use net::filemanager_thread::FILE_CHUNK_SIZE;
+-    pub use net::protocols::{ProtocolHandler, ProtocolRegistry};
++    pub use net::protocols::{ProtocolHandler, ProtocolRegistry, request_body_bytes};
+     pub use net_traits::filemanager_thread::RelativePos;
+     pub use net_traits::http_status::HttpStatus;
+     pub use net_traits::request::Request;
+     pub use net_traits::response::{Response, ResponseBody};
++    pub use net_traits::request::Destination;
++    pub use servo_url::ServoUrl;
+     pub use net_traits::{NetworkError, ResourceFetchTiming};
+ 
+     pub use crate::webview_delegate::ProtocolHandlerRegistration;
+diff --git a/components/url/lib.rs b/components/url/lib.rs
+index b0e3d3bc1..0ba62e9bb 100644
+--- a/components/url/lib.rs
++++ b/components/url/lib.rs
+@@ -245,6 +245,10 @@ impl ServoUrl {
+             return true;
+         }
+ 
++        if is_secure_scheme(self.scheme()) {
++            return true;
++        }
++
+         // Step 3. Return the result of executing § 3.1 Is origin potentially trustworthy? on url’s origin.
+         self.origin().is_potentially_trustworthy()
+     }
+@@ -359,3 +363,34 @@ impl FromStr for ServoUrl {
+         Ok(url.into())
+     }
+ }
++
++static SECURE_SCHEMES: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
++
++/// Marks a custom scheme as potentially trustworthy, as the specification allows for schemes the
++/// user agent considers authenticated.
++pub fn register_secure_scheme(scheme: &str) {
++    if let Ok(mut schemes) = SECURE_SCHEMES.write() {
++        if !schemes.iter().any(|known| known == scheme) {
++            schemes.push(scheme.to_owned());
++        }
++    }
++}
++
++fn is_secure_scheme(scheme: &str) -> bool {
++    SECURE_SCHEMES.read().is_ok_and(|schemes| schemes.iter().any(|known| known == scheme))
++}
++
++static CSP_BYPASSING_SCHEMES: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
++
++/// Marks a custom scheme whose resources are not subject to the page's Content Security Policy.
++pub fn register_csp_bypassing_scheme(scheme: &str) {
++    if let Ok(mut schemes) = CSP_BYPASSING_SCHEMES.write() {
++        if !schemes.iter().any(|known| known == scheme) {
++            schemes.push(scheme.to_owned());
++        }
++    }
++}
++
++pub fn is_csp_bypassing_scheme(scheme: &str) -> bool {
++    CSP_BYPASSING_SCHEMES.read().is_ok_and(|schemes| schemes.iter().any(|known| known == scheme))
++}

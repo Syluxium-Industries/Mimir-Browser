@@ -14,6 +14,8 @@ for file in libcef.so libvk_swiftshader.so libvulkan.so.1 vk_swiftshader_icd.jso
     cp -a "$cef/$file" "$lib/"
 done
 cp -a "$cef/locales" "$lib/"
+cp -a "$root/vendor/ubo" "$lib/ubo"
+cp "$root/assets/fonts/Inter-LICENSE.txt" "$lib/INTER-FONT-LICENSE.txt"
 strip "$lib/libcef.so" "$lib/libvk_swiftshader.so" "$lib/libvulkan.so.1" 2>/dev/null || true
 cp "$cef/CREDITS.html" "$lib/CHROMIUM-CREDITS.html"
 cp "$root/LICENSE" "$lib/"

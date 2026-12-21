@@ -63,6 +63,7 @@ pub struct Running {
     page_visible: bool,
     mouse: PhysicalPosition<f64>,
     mouse_in_page: bool,
+    frameless: bool,
     modifiers: ModifiersState,
     title: String,
     started: std::time::Instant,
@@ -73,6 +74,11 @@ pub struct Running {
     fullscreen_before: Option<bool>,
     last_click: Option<(Instant, PhysicalPosition<f64>, u8, i32)>,
     held_link_click: Option<MouseButton>,
+    autoscroll: Option<(PhysicalPosition<f64>, Instant)>,
+    left_held: bool,
+    right_held: bool,
+    deferred_right: bool,
+    chord: Option<f64>,
     test_steps: Vec<String>,
     test_pause: Option<Instant>,
     repaint_at: Arc<Mutex<Option<Instant>>>,
@@ -155,10 +161,23 @@ impl ApplicationHandler<Wake> for App {
             preferences.devtools_server_listen_address = format!("127.0.0.1:{}", crate::instance::devtools_port());
             builder = builder.preferences(preferences);
         }
+        if crate::ubo::available() {
+            let mut protocols = servo::protocol_handler::ProtocolRegistry::default();
+            let _ = protocols.register(crate::ubo::SCHEME, crate::ubo::protocol::UboProtocol);
+            builder = builder.protocol_registry(protocols);
+        }
         let servo = builder.build();
         servo.setup_logging();
 
         let egui = EguiGlow::new(event_loop, offscreen.glow_gl_api(), None, None, false);
+        {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert("mimir-bold".into(), std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf"))));
+            let mut bold = vec!["mimir-bold".to_string()];
+            bold.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default());
+            fonts.families.insert(egui::FontFamily::Name("bold".into()), bold);
+            egui.egui_ctx.set_fonts(fonts);
+        }
         egui.egui_ctx.all_styles_mut(|style| {
             style.interaction.resize_grab_radius_side = 9.0;
         });
@@ -208,6 +227,12 @@ impl ApplicationHandler<Wake> for App {
         let theme_proxy = Mutex::new(self_proxy.clone());
         let system_theme = theme::watch(Arc::new(move || {
             if let Ok(proxy) = theme_proxy.lock() {
+                let _ = proxy.send_event(Wake::Chromium);
+            }
+        }));
+        let ubo_proxy = Mutex::new(self_proxy.clone());
+        crate::ubo::set_wake(Arc::new(move || {
+            if let Ok(proxy) = ubo_proxy.lock() {
                 let _ = proxy.send_event(Wake::Chromium);
             }
         }));
@@ -296,6 +321,7 @@ impl ApplicationHandler<Wake> for App {
             page_visible: true,
             mouse: PhysicalPosition::new(0.0, 0.0),
             mouse_in_page: false,
+            frameless: false,
             modifiers: ModifiersState::empty(),
             title: String::new(),
             started: std::time::Instant::now(),
@@ -308,6 +334,11 @@ impl ApplicationHandler<Wake> for App {
             fullscreen_before: None,
             last_click: None,
             held_link_click: None,
+            autoscroll: None,
+            left_held: false,
+            right_held: false,
+            deferred_right: false,
+            chord: None,
             test_pause: None,
             test_steps: std::env::var("MIMIR_TEST").map(|steps| steps.split(';').map(str::to_string).collect()).unwrap_or_default(),
             repaint_at,
@@ -320,7 +351,11 @@ impl ApplicationHandler<Wake> for App {
         if let App::Running(running) = self {
             match wake {
                 Wake::Servo => running.browser.servo.spin_event_loop(),
-                Wake::Chromium => running.browser.window.request_redraw(),
+                Wake::Chromium => {
+                    running.browser.apply_blocker_decisions();
+                    running.browser.servo.spin_event_loop();
+                    running.browser.window.request_redraw();
+                },
             }
         }
     }
@@ -438,6 +473,25 @@ impl ApplicationHandler<Wake> for App {
             },
             WindowEvent::CursorMoved { position, .. } => {
                 running.mouse = position;
+                if let Some(edge) = resize_edge(&running.browser.window, position, running.frameless) {
+                    running.browser.window.set_cursor(edge_cursor(edge));
+                    return;
+                }
+                if let Some(anchor) = running.chord {
+                    let steps = ((position.x - anchor) / 60.0).trunc() as i32;
+                    if steps != 0 {
+                        for _ in 0..steps.abs() {
+                            running.browser.zoom(steps.signum());
+                        }
+                        running.chord = Some(anchor + steps as f64 * 60.0);
+                        running.browser.window.request_redraw();
+                    }
+                    return;
+                }
+                if running.autoscroll.is_some() {
+                    running.browser.window.request_redraw();
+                    return;
+                }
                 if let Some((side, x, y)) = running.dock_point() {
                     if let Some(page) = running.browser.dock_chromium(side) {
                         let scale = page.scale();
@@ -451,6 +505,10 @@ impl ApplicationHandler<Wake> for App {
                     match running.page_point() {
                         Some(point) => {
                             running.mouse_in_page = true;
+                            page.mouse_move(point.x, point.y, chromium::modifiers(running.modifiers));
+                        },
+                        None if page.dragging() => {
+                            let point = running.page_point_unclamped();
                             page.mouse_move(point.x, point.y, chromium::modifiers(running.modifiers));
                         },
                         None if running.mouse_in_page => {
@@ -488,6 +546,18 @@ impl ApplicationHandler<Wake> for App {
                 }
             },
             WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed && button == winit::event::MouseButton::Left {
+                    if let Some(edge) = resize_edge(&running.browser.window, running.mouse, running.frameless) {
+                        let _ = running.browser.window.drag_resize_window(edge);
+                        return;
+                    }
+                }
+                if running.autoscroll.is_some() {
+                    if state == ElementState::Pressed {
+                        running.stop_autoscroll();
+                    }
+                    return;
+                }
                 if let Some((side, x, y)) = running.dock_point() {
                     let down = state == ElementState::Pressed;
                     if let Some(page) = running.browser.dock_chromium(side) {
@@ -523,8 +593,39 @@ impl ApplicationHandler<Wake> for App {
                     }
                     return;
                 }
+                if state == ElementState::Released && running.page_point().is_none() {
+                    if let Some(page) = running.browser.active_chromium().filter(|page| page.dragging()) {
+                        let point = running.page_point_unclamped();
+                        let code = match button {
+                            winit::event::MouseButton::Middle => 1,
+                            winit::event::MouseButton::Right => 2,
+                            _ => 0,
+                        };
+                        page.mouse_button(point.x, point.y, code, false, 1, chromium::modifiers(running.modifiers));
+                        return;
+                    }
+                }
                 if response.consumed {
+                    if state == ElementState::Released {
+                        match button {
+                            winit::event::MouseButton::Left => running.left_held = false,
+                            winit::event::MouseButton::Right => {
+                                running.right_held = false;
+                                running.deferred_right = false;
+                            },
+                            _ => {},
+                        }
+                        if !running.left_held && !running.right_held {
+                            running.chord = None;
+                        }
+                    }
                     return;
+                }
+                let chord_point = running.page_point().or_else(|| (running.chord.is_some() || running.deferred_right).then(|| running.page_point_unclamped()));
+                if let Some(point) = chord_point {
+                    if running.chord_button(button, state, point) {
+                        return;
+                    }
                 }
                 if let (Some(point), Some(page)) = (running.page_point(), running.browser.active_chromium()) {
                     let code = match button {
@@ -605,6 +706,10 @@ impl ApplicationHandler<Wake> for App {
                                     for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
                                         replay.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(action, button, point.into())));
                                     }
+                                    if button == MouseButton::Auxiliary {
+                                        browser.autoscroll_request.set(true);
+                                        browser.window.request_redraw();
+                                    }
                                 },
                             });
                             return;
@@ -675,6 +780,12 @@ impl ApplicationHandler<Wake> for App {
                 )));
             },
             WindowEvent::KeyboardInput { event, .. } => {
+                if running.autoscroll.is_some() {
+                    if event.state == ElementState::Pressed {
+                        running.stop_autoscroll();
+                    }
+                    return;
+                }
                 let is_alt = matches!(event.logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::Alt));
                 if event.state.is_pressed() {
                     running.alt_alone = is_alt && !event.repeat;
@@ -764,6 +875,115 @@ impl Running {
         })
     }
 
+    fn stop_autoscroll(&mut self) {
+        self.autoscroll = None;
+        self.ui.autoscroll_at = None;
+        self.browser.window.request_redraw();
+    }
+
+    fn tick_autoscroll(&mut self) {
+        if self.browser.autoscroll_request.take() {
+            if self.browser.active().is_some() {
+                self.autoscroll = Some((self.mouse, Instant::now()));
+                self.ui.autoscroll_at = Some(egui::pos2(self.mouse.x as f32, self.mouse.y as f32));
+            }
+        }
+        let Some((origin, last)) = self.autoscroll else {
+            return;
+        };
+        let (Some(webview), Some(point)) = (self.browser.active(), self.page_point().or_else(|| Some(self.page_point_unclamped()))) else {
+            self.stop_autoscroll();
+            return;
+        };
+        let now = Instant::now();
+        let elapsed = now.duration_since(last).as_secs_f64().min(0.1);
+        self.autoscroll = Some((origin, now));
+        let speed = |distance: f64| {
+            let beyond = distance.abs() - 12.0;
+            if beyond <= 0.0 { 0.0 } else { beyond * 7.0 * distance.signum() }
+        };
+        let dx = speed(self.mouse.x - origin.x) * elapsed;
+        let dy = speed(self.mouse.y - origin.y) * elapsed;
+        if dx != 0.0 || dy != 0.0 {
+            webview.notify_input_event(InputEvent::Wheel(WheelEvent::new(
+                WheelDelta { x: -dx, y: -dy, z: 0.0, mode: WheelMode::DeltaPixel },
+                point.into(),
+                keys::modifiers(self.modifiers),
+            )));
+        }
+        self.browser.window.request_redraw();
+    }
+
+    fn send_page_button(&self, point: DevicePoint, button: MouseButton, down: bool) {
+        if let Some(page) = self.browser.active_chromium() {
+            let code = match button {
+                MouseButton::Secondary => 2,
+                MouseButton::Auxiliary => 1,
+                _ => 0,
+            };
+            page.mouse_button(point.x, point.y, code, down, 1, chromium::modifiers(self.modifiers));
+        } else if let Some(webview) = self.browser.active() {
+            let action = if down { MouseButtonAction::Down } else { MouseButtonAction::Up };
+            webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(action, button, point.into())));
+        }
+    }
+
+    fn chord_button(&mut self, button: winit::event::MouseButton, state: ElementState, point: DevicePoint) -> bool {
+        use winit::event::MouseButton as Pressed;
+        let down = state == ElementState::Pressed;
+        match (button, down) {
+            (Pressed::Left, true) => {
+                self.left_held = true;
+                if self.right_held {
+                    self.deferred_right = false;
+                    self.chord = Some(self.mouse.x);
+                    return true;
+                }
+                false
+            },
+            (Pressed::Right, true) => {
+                self.right_held = true;
+                if self.left_held {
+                    self.send_page_button(point, MouseButton::Primary, false);
+                    self.chord = Some(self.mouse.x);
+                } else {
+                    self.deferred_right = true;
+                }
+                true
+            },
+            (Pressed::Right, false) => {
+                self.right_held = false;
+                if self.chord.is_some() {
+                    if !self.left_held {
+                        self.chord = None;
+                    }
+                    return true;
+                }
+                if std::mem::take(&mut self.deferred_right) {
+                    self.send_page_button(point, MouseButton::Secondary, true);
+                    self.send_page_button(point, MouseButton::Secondary, false);
+                    return true;
+                }
+                false
+            },
+            (Pressed::Left, false) => {
+                self.left_held = false;
+                if self.chord.is_some() {
+                    if !self.right_held {
+                        self.chord = None;
+                    }
+                    return true;
+                }
+                false
+            },
+            _ => false,
+        }
+    }
+
+    fn page_point_unclamped(&self) -> DevicePoint {
+        DevicePoint::new(self.mouse.x as f32 - self.page_rect.min.x, self.mouse.y as f32 - self.page_rect.min.y)
+    }
+
     fn page_point(&self) -> Option<DevicePoint> {
         if !self.page_visible {
             return None;
@@ -776,6 +996,13 @@ impl Running {
     }
 
     fn redraw(&mut self) -> bool {
+        self.tick_autoscroll();
+        let frameless = !self.ui.settings.menu_bar && !self.browser.page_fullscreen.get();
+        if frameless != self.frameless {
+            self.frameless = frameless;
+            self.browser.window.set_decorations(!frameless);
+        }
+        self.ui.window_maximized = self.browser.window.is_maximized();
         state_theme(&self.system_theme, &mut self.ui);
         if let Some(on) = self.browser.take_fullscreen_request() {
             let window = &self.browser.window;
@@ -923,7 +1150,10 @@ impl Running {
         }
         window_context.present();
 
-        if *page_visible && page_rect.contains(egui::pos2(mouse.x as f32, mouse.y as f32)) {
+        if let Some(edge) = resize_edge(&browser.window, *mouse, !state.settings.menu_bar && !browser.page_fullscreen.get()) {
+            browser.window.set_cursor_visible(true);
+            browser.window.set_cursor(edge_cursor(edge));
+        } else if *page_visible && page_rect.contains(egui::pos2(mouse.x as f32, mouse.y as f32)) {
             let cursor = match browser.active_chromium() {
                 Some(page) => page.shared.cursor.get().or(Some(winit::window::CursorIcon::Default)),
                 None => browser.page_cursor.get(),
@@ -1211,6 +1441,18 @@ impl Running {
                                 }
                             }
                             browser.window.request_redraw();
+                        }
+                    },
+                    Some(("cmouse", spec)) => {
+                        let parts: Vec<&str> = spec.split(',').collect();
+                        if let (&[kind, button, x, y], Some(page)) = (&parts[..], browser.active_chromium()) {
+                            if let (Ok(button), Ok(x), Ok(y)) = (button.parse::<u8>(), x.parse::<f32>(), y.parse::<f32>()) {
+                                match kind {
+                                    "down" => page.mouse_button(x, y, button, true, 1, 0),
+                                    "up" => page.mouse_button(x, y, button, false, 1, 0),
+                                    _ => page.mouse_move(x, y, 0),
+                                }
+                            }
                         }
                     },
                     Some(("dclick", place)) => {
@@ -1629,6 +1871,11 @@ impl Running {
                     browser.window.set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
                 },
                 Action::Quit => quit = true,
+                Action::MinimizeWindow => browser.window.set_minimized(true),
+                Action::ToggleMaximize => browser.window.set_maximized(!browser.window.is_maximized()),
+                Action::DragWindow => {
+                    let _ = browser.window.drag_window();
+                },
                 Action::RestartForUpdate => match crate::update::restart() {
                     Ok(()) => quit = true,
                     Err(error) => state.notice = Some(error),
@@ -1806,4 +2053,42 @@ fn open_special(browser: &Browser, text: &str) -> bool {
         },
     }
     true
+}
+
+fn resize_edge(window: &Window, mouse: PhysicalPosition<f64>, frameless: bool) -> Option<winit::window::ResizeDirection> {
+    use winit::window::ResizeDirection as Edge;
+    if !frameless || window.is_maximized() || window.fullscreen().is_some() {
+        return None;
+    }
+    let size = window.inner_size();
+    let margin = 6.0 * window.scale_factor();
+    let left = mouse.x < margin;
+    let right = mouse.x > size.width as f64 - margin;
+    let top = mouse.y < margin;
+    let bottom = mouse.y > size.height as f64 - margin;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(Edge::NorthWest),
+        (_, true, true, _) => Some(Edge::NorthEast),
+        (true, _, _, true) => Some(Edge::SouthWest),
+        (_, true, _, true) => Some(Edge::SouthEast),
+        (true, ..) => Some(Edge::West),
+        (_, true, ..) => Some(Edge::East),
+        (_, _, true, _) => Some(Edge::North),
+        (_, _, _, true) => Some(Edge::South),
+        _ => None,
+    }
+}
+
+fn edge_cursor(edge: winit::window::ResizeDirection) -> winit::window::CursorIcon {
+    use winit::window::{CursorIcon, ResizeDirection as Edge};
+    match edge {
+        Edge::NorthWest => CursorIcon::NwResize,
+        Edge::NorthEast => CursorIcon::NeResize,
+        Edge::SouthWest => CursorIcon::SwResize,
+        Edge::SouthEast => CursorIcon::SeResize,
+        Edge::West => CursorIcon::WResize,
+        Edge::East => CursorIcon::EResize,
+        Edge::North => CursorIcon::NResize,
+        Edge::South => CursorIcon::SResize,
+    }
 }
