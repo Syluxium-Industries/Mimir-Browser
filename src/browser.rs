@@ -290,6 +290,9 @@ impl Browser {
         servo.set_delegate(Rc::new(ServoEvents { state: devtools.clone(), wake: chromium_wake.clone() }));
         let user_content = Rc::new(UserContentManager::new(&servo));
         user_content.add_script(Rc::new(UserScript::new(include_str!("compat.js").to_string(), None)));
+        if !crate::instance::private() {
+            user_content.add_script(Rc::new(UserScript::new(crate::autofill::SCRIPT.to_string(), Some(std::path::PathBuf::from("mimir:autofill")))));
+        }
         if let Some(script) = crate::ubo::content_script() {
             user_content.add_script(Rc::new(UserScript::new(script, Some(std::path::PathBuf::from("mimir-ubo:content")))));
         }
@@ -1155,11 +1158,25 @@ impl Browser {
         }
         if let Ok(url) = Url::parse(&crate::extensions::background_url(host)) {
             let webview = WebViewBuilder::new(&self.servo, self.rendering_context()).url(url).hidpi_scale_factor(self.scale()).delegate(self.me()).build();
+            webview.hide();
             self.ext_bgs.borrow_mut().insert(host.to_string(), webview);
         }
     }
 
+    fn clear_removed_containers(&self) {
+        for id in crate::containers::take_removed() {
+            let manager = self.servo.site_data_manager();
+            let sites: Vec<String> = manager.site_data_in_partition(servo::StorageType::all(), Some(&id)).iter().map(|site| site.name()).collect();
+            let names: Vec<&str> = sites.iter().map(String::as_str).collect();
+            if !names.is_empty() {
+                manager.clear_site_data_in_partition(&names, servo::StorageType::all(), Some(&id));
+            }
+            manager.clear_cookies_in_partition(Some(&id), None);
+        }
+    }
+
     fn poll_extensions(&self) {
+        self.clear_removed_containers();
         if crate::extensions::runtime().is_none() {
             return;
         }
@@ -1273,6 +1290,7 @@ impl Browser {
                 crate::extensions::HostRequest::StartOffscreen(host, url) => {
                     if let Ok(url) = Url::parse(&url) {
                         let webview = WebViewBuilder::new(&self.servo, self.rendering_context()).url(url).hidpi_scale_factor(self.scale()).delegate(self.me()).build();
+                        webview.hide();
                         self.ext_offscreen.borrow_mut().insert(host, webview);
                     }
                 },
@@ -1441,6 +1459,7 @@ impl Browser {
         if crate::ubo::enabled() && self.ubo_bg.borrow().is_none() && crate::ubo::mark_started() {
             if let Ok(url) = Url::parse(crate::ubo::BACKGROUND_URL) {
                 let webview = WebViewBuilder::new(&self.servo, self.rendering_context()).url(url).hidpi_scale_factor(self.scale()).delegate(self.me()).build();
+                webview.hide();
                 *self.ubo_bg.borrow_mut() = Some(webview);
             }
         }

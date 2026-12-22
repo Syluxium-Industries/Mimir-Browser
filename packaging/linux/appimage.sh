@@ -33,6 +33,7 @@ here=$(dirname "$(readlink -f "$0")")
 exec "$here/usr/lib/mimir/mimir" "$@"
 RUN
 chmod 755 "$app/AppRun" "$lib/mimir"
+"$root/packaging/linux/check-private.sh" "$app"
 target="$out/Mimir-$version-x86_64.AppImage"
 rm -f "$target"
 ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$tool" --no-appstream "$app" "$target" >/dev/null

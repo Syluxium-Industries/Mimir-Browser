@@ -27,6 +27,12 @@ struct Store {
     generation: u64,
 }
 
+static REMOVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn take_removed() -> Vec<String> {
+    std::mem::take(&mut *REMOVED.lock().unwrap())
+}
+
 static STORE: Mutex<Store> = Mutex::new(Store { loaded: false, containers: Vec::new(), rules: BTreeMap::new(), next: 1, generation: 0 });
 
 fn path() -> Option<std::path::PathBuf> {
@@ -140,6 +146,7 @@ pub fn remove(id: &str) -> Option<Container> {
         if let Some(dir) = crate::instance::chromium_dir() {
             let _ = std::fs::remove_dir_all(dir.join("containers").join(id));
         }
+        REMOVED.lock().unwrap().push(id.to_string());
     }
     removed
 }

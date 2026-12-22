@@ -12,6 +12,7 @@ use crate::languages;
 use crate::settings::{Settings, Theme};
 
 pub enum Action {
+    LocationPaste(usize, usize, bool),
     NewTab,
     NewEditor,
     OpenFile,
@@ -132,6 +133,7 @@ pub struct UiState {
     pub tab_drag_between_windows: bool,
     pub popup_anchor: Option<egui::Rect>,
     pub notice_since: Option<(String, std::time::Instant)>,
+    pub pending_go: Option<String>,
     pub popup_rect: Option<egui::Rect>,
     pub popup_focus: bool,
     pub autoscroll_at: Option<egui::Pos2>,
@@ -730,6 +732,74 @@ fn short(text: &str, max: usize) -> String {
     truncate(&flat, max)
 }
 
+fn draw_autofill(ctx: &Context, browser: &Browser, top: f32, state: &UiState, page_visible: bool) {
+    let active = browser.active_tab_key();
+    if let Some(dropdown) = crate::autofill::dropdown() {
+        let showing = page_visible && dropdown.top && dropdown.tab == active && browser.page_menu.borrow().is_none();
+        if showing {
+            let scale = dropdown.dpr / ctx.pixels_per_point();
+            let left = state.page_origin.map(|origin| origin.x).unwrap_or(0.0);
+            let (x, y, width, height) = dropdown.rect;
+            let at = egui::pos2(left + x * scale, top + (y + height) * scale + 2.0);
+            let site = crate::autofill::site_label(&dropdown.origin);
+            egui::Area::new(egui::Id::new("mimir-autofill"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(at)
+                .constrain(true)
+                .show(ctx, |ui| {
+                    egui::Frame::menu(ui.style()).show(ui, |ui| {
+                        ui.set_min_width((width * scale).clamp(220.0, 420.0));
+                        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                            ui.label(RichText::new(format!("Saved for {site}")).small().weak());
+                            for (id, username) in &dropdown.logins {
+                                let name = if username.is_empty() { "(no username)".to_string() } else { username.clone() };
+                                if ui.add(egui::Button::new(name.clone()).frame(false)).clicked() {
+                                    crate::autofill::pick(&dropdown.token, *id);
+                                }
+                            }
+                        });
+                    });
+                });
+        }
+    }
+    if let Some(prompt) = crate::autofill::save_prompt() {
+        let right = ctx.content_rect().right();
+        let site = crate::autofill::site_label(&prompt.origin);
+        egui::Area::new(egui::Id::new("mimir-save-password"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(right - 380.0, top + 8.0))
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(360.0);
+                    let title = if prompt.update { format!("Update the saved password for {site}?") } else { format!("Save password for {site}?") };
+                    ui.label(RichText::new(title).strong());
+                    if !prompt.username.is_empty() {
+                        ui.label(RichText::new(&prompt.username).weak());
+                    }
+                    ui.label(RichText::new("It's encrypted on this computer.").small().weak());
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let save = if prompt.update { "Update" } else { "Save" };
+                        let mut problem = None;
+                        if ui.button(save).clicked() {
+                            problem = crate::autofill::answer(prompt.id, crate::autofill::Answer::Save).err();
+                        }
+                        if ui.button("Not Now").clicked() {
+                            let _ = crate::autofill::answer(prompt.id, crate::autofill::Answer::NotNow);
+                        }
+                        if !prompt.update && ui.button("Never for This Site").clicked() {
+                            let _ = crate::autofill::answer(prompt.id, crate::autofill::Answer::Never);
+                        }
+                        if let Some(problem) = problem {
+                            eprintln!("mimir: saving a password failed: {problem}");
+                        }
+                    });
+                });
+            });
+    }
+}
+
 fn draw_page_menu(ctx: &Context, browser: &Browser, top: f32, state: &UiState, actions: &mut Vec<Action>, active_index: usize) {
     let Some((hit, dock)) = browser.page_menu.borrow().as_ref().map(|pending| (pending.hit.clone(), pending.dock)) else {
         return;
@@ -816,6 +886,20 @@ fn draw_page_menu(ctx: &Context, browser: &Browser, top: f32, state: &UiState, a
                     if hit.editable {
                         if any {
                             ui.separator();
+                        }
+                        let origin = page.url.as_ref().and_then(|url| crate::passwords::origin_of(url.as_str()));
+                        if let (Some(origin), Some(tab)) = (origin, browser.active_tab_key()) {
+                            let logins = crate::passwords::logins_for(&origin);
+                            for (id, username) in &logins {
+                                let name = if username.is_empty() { "(no username)".to_string() } else { username.clone() };
+                                if item(ui, &format!("Fill Password: {name}"), "") {
+                                    crate::autofill::pick_for_tab(&tab, &origin, *id);
+                                    command = Some(PageCommand::Dismiss);
+                                }
+                            }
+                            if !logins.is_empty() {
+                                ui.separator();
+                            }
                         }
                         if hit.chromium {
                             if item_if(ui, hit.can_undo, "Undo", "Ctrl+Z") {
@@ -3304,6 +3388,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         state.downloads_open = true;
     }
     let location_id = egui::Id::unique("mimir-location");
+    if let Some(text) = state.pending_go.take() {
+        actions.push(Action::Go(text));
+    }
     let order: &[u8] = if state.page_fullscreen {
         &[]
     } else if state.settings.tabs_below {
@@ -3520,6 +3607,14 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         ui.label(RichText::new(badge).small().strong().color(ui.visuals().selection.bg_fill))
                             .on_hover_text("The address bar and buttons control the selected pane. Click the main page to control it instead.");
                     }
+                    let selection_id = egui::Id::unique("mimir-location-selection");
+                    let menu_frame_id = egui::Id::unique("mimir-location-menu-frame");
+                    let frame_number = ui.ctx().cumulative_frame_nr();
+                    let menu_was_open = ui.ctx().data(|data| data.get_temp::<u64>(menu_frame_id)).is_some_and(|seen| seen + 1 >= frame_number);
+                    if !menu_was_open && !ui.input(|input| input.pointer.secondary_pressed()) {
+                        let range = egui::text_edit::TextEditState::load(ui.ctx(), location_id).and_then(|edit| edit.cursor.char_range()).map(|range| (range.primary.index.0, range.secondary.index.0));
+                        ui.ctx().data_mut(|data| data.insert_temp(selection_id, range));
+                    }
                     let field = ui.add_sized(
                         [ui.available_width() - crate::extensionsui::toolbar_count() as f32 * 32.0 - if state.settings.show_star { 36.0 } else { 0.0 } - if download_items.is_empty() && torrent_count == 0 { 0.0 } else { 36.0 } - zoom_width - if frameless && state.settings.tabs_below { CONTROLS_WIDTH + 8.0 } else { 0.0 }, 26.0],
                         egui::TextEdit::singleline(&mut state.location)
@@ -3535,6 +3630,53 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         edit.store(ui.ctx(), location_id);
                     }
                     state.editing = field.has_focus();
+                    let field_menu = field.clone();
+                    field_menu.context_menu(|ui| {
+                        ui.ctx().data_mut(|data| data.insert_temp(menu_frame_id, frame_number));
+                        let count = state.location.chars().count();
+                        let saved: Option<(usize, usize)> = ui.ctx().data(|data| data.get_temp::<Option<(usize, usize)>>(selection_id)).flatten();
+                        let (start, end) = saved.map(|(a, b)| {
+                            let (a, b) = (a.min(count), b.min(count));
+                            (a.min(b), a.max(b))
+                        }).unwrap_or((count, count));
+                        let selected: String = state.location.chars().skip(start).take(end - start).collect();
+                        let has = start < end;
+                        let set_cursor = |ctx: &Context, at: usize| {
+                            let mut edit = egui::text_edit::TextEditState::load(ctx, location_id).unwrap_or_default();
+                            edit.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+                            edit.store(ctx, location_id);
+                        };
+                        if ui.add_enabled(has, Button::new("Cut")).clicked() {
+                            ui.ctx().copy_text(selected.clone());
+                            state.location = state.location.chars().take(start).chain(state.location.chars().skip(end)).collect();
+                            set_cursor(ui.ctx(), start);
+                            ui.ctx().memory_mut(|memory| memory.request_focus(location_id));
+                            ui.close();
+                        }
+                        if ui.add_enabled(has, Button::new("Copy")).clicked() {
+                            ui.ctx().copy_text(selected.clone());
+                            ui.close();
+                        }
+                        if ui.button("Paste").clicked() {
+                            actions.push(Action::LocationPaste(start, end, false));
+                            ui.close();
+                        }
+                        if ui.button("Paste and Go").clicked() {
+                            actions.push(Action::LocationPaste(start, end, true));
+                            ui.close();
+                        }
+                        if ui.add_enabled(has, Button::new("Delete")).clicked() {
+                            state.location = state.location.chars().take(start).chain(state.location.chars().skip(end)).collect();
+                            set_cursor(ui.ctx(), start);
+                            ui.ctx().memory_mut(|memory| memory.request_focus(location_id));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.add_enabled(count > 0, Button::new("Select All")).clicked() {
+                            state.focus_location = true;
+                            ui.close();
+                        }
+                    });
                     if field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
                         let picked = state.suggest_index.and_then(|index| state.suggestions.as_ref().and_then(|list| list.items.get(index)).map(|item| item.url.to_string()));
                         actions.push(Action::Go(picked.unwrap_or_else(|| state.location.clone())));
@@ -4166,6 +4308,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     if settings_changed {
         let _ = state.settings.save();
     }
+    draw_autofill(ctx, browser, top, state, page_visible);
     draw_page_menu(ctx, browser, top, state, &mut actions, active_index);
     match download_anchor {
         Some(anchor) if state.downloads_open => draw_downloads_popup(ctx, state, &mut actions, anchor),

@@ -30,6 +30,7 @@ struct Form {
 
 #[derive(Default)]
 struct State {
+    seen_changes: u64,
     list: Option<Result<Vec<Summary>, String>>,
     search: String,
     revealed: HashMap<u64, String>,
@@ -127,6 +128,26 @@ fn start_import(found: Found, passwords_wanted: bool) {
             }
         }
     });
+}
+
+fn never_card(ui: &mut egui::Ui, pal: &Pal) {
+    let sites = passwords::never_list();
+    if sites.is_empty() {
+        return;
+    }
+    settingsui::card(ui, pal, "Never saved", Some("Mimir doesn't offer to save passwords on these sites."), |ui| {
+        for site in sites {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(crate::autofill::site_label(&site)).size(14.0).color(pal.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if settingsui::secondary_button(ui, pal, "Remove", true) {
+                        passwords::remove_never(&site);
+                    }
+                });
+            });
+        }
+    });
+    ui.add_space(20.0);
 }
 
 fn import_card(ui: &mut egui::Ui, pal: &Pal, state: &mut State) {
@@ -227,7 +248,8 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal) -> bool {
     let ctx = ui.ctx().clone();
     let _ = CTX.set(ctx.clone());
     let mut state = STATE.lock().unwrap();
-    if state.list.is_none() {
+    if state.list.is_none() || state.seen_changes != passwords::changes() {
+        state.seen_changes = passwords::changes();
         state.list = Some(passwords::list());
     }
     if let Some(answer) = state.answer.take() {
@@ -384,6 +406,7 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal) -> bool {
             });
         }
     });
+    never_card(ui, pal);
     import_card(ui, pal, &mut state);
     if let Some(wanted) = wanted {
         if passwords::unlocked() {

@@ -85,6 +85,7 @@ pub struct Running {
     chord: Option<f64>,
     test_steps: Vec<String>,
     test_pause: Option<Instant>,
+    test_events: Vec<WindowEvent>,
     repaint_at: Arc<Mutex<Option<Instant>>>,
     settings_stamp: Option<std::time::SystemTime>,
     test_shot: Option<String>,
@@ -161,6 +162,15 @@ impl ApplicationHandler<Wake> for App {
         crate::ubo::set_enabled(loaded_settings.block_ads);
         let mut builder = ServoBuilder::default().event_loop_waker(Box::new(waker));
         if let Some((storage, cache)) = crate::instance::servo_dirs() {
+            let known: Vec<String> = crate::containers::list().into_iter().map(|container| container.id).collect();
+            for base in [storage.join("partitions"), cache.join("partitions")] {
+                for entry in std::fs::read_dir(&base).into_iter().flatten().flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("firefox-container-") && !known.contains(&name) {
+                        let _ = std::fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
             if std::fs::create_dir_all(&storage).is_ok() && std::fs::create_dir_all(&cache).is_ok() {
                 let mut opts = servo::Opts::default();
                 opts.storage_directory = Some(storage);
@@ -389,6 +399,7 @@ impl ApplicationHandler<Wake> for App {
             deferred_right: false,
             chord: None,
             test_pause: None,
+            test_events: Vec::new(),
             test_steps: std::env::var("MIMIR_TEST").map(|steps| steps.split(';').map(str::to_string).collect()).unwrap_or_default(),
             repaint_at,
             settings_stamp,
@@ -419,6 +430,16 @@ impl ApplicationHandler<Wake> for App {
         };
         #[cfg(target_os = "linux")]
         running.poll_drops();
+        let events = std::mem::take(&mut running.test_events);
+        if !events.is_empty() {
+            let id = running.browser.window.id();
+            for event in events {
+                self.window_event(event_loop, id, event);
+            }
+        }
+        let App::Running(running) = self else {
+            return;
+        };
         let now = Instant::now();
         let mut wait_until: Option<Instant> = None;
         if let Some(due) = running.browser.next_wake() {
@@ -1219,7 +1240,7 @@ impl Running {
             self.browser.page_fullscreen.set(on);
             self.ui.page_fullscreen = on;
         }
-        let Running { browser, window_context, egui, ui: state, top_px, page_rect, page_visible, title, started, snapshot, mouse, test_steps, test_pause, test_shot, dragged_tab, .. } = self;
+        let Running { browser, window_context, egui, ui: state, top_px, page_rect, page_visible, title, started, snapshot, mouse, test_steps, test_pause, test_shot, dragged_tab, test_events, .. } = self;
         #[cfg(target_os = "linux")]
         let dragger = &self.dragger;
         browser.poll_chromium();
@@ -1604,6 +1625,47 @@ impl Running {
                         eprintln!("mimir test: update check {} checked, updated {:?}, failed {:?}", report.checked, report.updated, report.failed);
                     },
                     Some(("notice", text)) => state.notice = Some(text.to_string()),
+                    Some(("pwadd", spec)) => {
+                        let mut parts = spec.splitn(3, ',');
+                        let (site, user, password) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+                        eprintln!("mimir test: password add {:?}", crate::passwords::add(site, user, password, "").map(|_| ()));
+                    },
+                    Some(("winclick", spec)) => {
+                        let parts: Vec<f64> = spec.split(',').filter_map(|part| part.parse().ok()).collect();
+                        if let [x, y, ..] = parts[..] {
+                            let button = if parts.get(2) == Some(&2.0) { winit::event::MouseButton::Right } else { winit::event::MouseButton::Left };
+                            let device_id = winit::event::DeviceId::dummy();
+                            test_events.push(WindowEvent::CursorMoved { device_id, position: winit::dpi::PhysicalPosition::new(x, y) });
+                            test_events.push(WindowEvent::MouseInput { device_id, state: ElementState::Pressed, button });
+                            test_events.push(WindowEvent::MouseInput { device_id, state: ElementState::Released, button });
+                        }
+                    },
+                    Some(("pwunlock", _)) => crate::passwords::test_unlock_fill(),
+                    Some(("pwlist", _)) => {
+                        for summary in crate::passwords::list().into_iter().flatten() {
+                            eprintln!("mimir test: saved {} {}", summary.url, summary.username);
+                        }
+                    },
+                    Some(("pwsave", _)) => {
+                        if let Some(prompt) = crate::autofill::save_prompt() {
+                            eprintln!("mimir test: save prompt {} update={}", prompt.origin, prompt.update);
+                            eprintln!("mimir test: save {:?}", crate::autofill::answer(prompt.id, crate::autofill::Answer::Save));
+                        } else {
+                            eprintln!("mimir test: no save prompt");
+                        }
+                    },
+                    Some(("cdelete", name)) => {
+                        if let Some(container) = crate::containers::list().into_iter().find(|container| container.name == name) {
+                            crate::containers::remove(&container.id);
+                        }
+                    },
+                    Some(("bmexport", path)) => {
+                        let _ = std::fs::write(path, state.bookmarks.export_html());
+                    },
+                    Some(("bmimport", path)) => {
+                        let text = std::fs::read_to_string(path).unwrap_or_default();
+                        eprintln!("mimir test: bookmark import {:?}", state.bookmarks.import_html(&text));
+                    },
                     Some(("towindow", index)) => {
                         if let Ok(index) = index.parse::<usize>() {
                             actions.push(Action::TabToWindow(index));
@@ -2209,6 +2271,25 @@ impl Running {
                     browser.switched.borrow_mut().remove(&site);
                 },
                 Action::Recover => browser.recover_active(),
+                Action::LocationPaste(start, end, go) => {
+                    let pasted = egui.egui_winit.clipboard_text().unwrap_or_default().replace(['\r', '\n'], " ").trim().to_string();
+                    if go {
+                        if !pasted.is_empty() {
+                            state.location = pasted.clone();
+                            state.pending_go = Some(pasted);
+                            browser.window.request_redraw();
+                        }
+                    } else {
+                        let current = state.location.clone();
+                        state.location = current.chars().take(start).chain(pasted.chars()).chain(current.chars().skip(end)).collect();
+                        let at = start + pasted.chars().count();
+                        let id = egui::Id::unique("mimir-location");
+                        let mut edit = egui::text_edit::TextEditState::load(&egui.egui_ctx, id).unwrap_or_default();
+                        edit.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+                        edit.store(&egui.egui_ctx, id);
+                        egui.egui_ctx.memory_mut(|memory| memory.request_focus(id));
+                    }
+                },
                 Action::Go(text) => {
                     let path = PathBuf::from(text.trim());
                     if open_special(browser, &text) {

@@ -221,6 +221,12 @@ pub fn runtime() -> Option<Arc<Runtime>> {
         .clone()
 }
 
+pub fn wake() {
+    if let Some(runtime) = runtime() {
+        runtime.wake();
+    }
+}
+
 pub fn set_wake(wake: Wake) {
     if let Some(runtime) = runtime() {
         *runtime.wake.lock().unwrap() = Some(wake);
@@ -1138,6 +1144,9 @@ impl Runtime {
     pub async fn call(self: &Arc<Self>, host: &str, ctx: &str, method: &str, args: Value, caller: Caller) -> Value {
         if method == "hello" && host == API_HOST {
             return self.hello(args, caller);
+        }
+        if host == API_HOST && method.starts_with("autofill.") {
+            return crate::autofill::call(method, &args, &caller).await;
         }
         let (kind, ext) = {
             let mut state = self.state.lock().unwrap();

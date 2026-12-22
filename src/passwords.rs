@@ -253,6 +253,135 @@ pub fn import(items: Vec<(String, String, String)>) -> Result<ImportResult, Stri
     })
 }
 
+static FILL_SESSION: AtomicBool = AtomicBool::new(false);
+
+fn same_site(saved: &str, origin: &str) -> bool {
+    if saved == origin {
+        return true;
+    }
+    let strip = |text: &str| text.replacen("://www.", "://", 1);
+    strip(saved) == strip(origin)
+}
+
+pub fn origin_of(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(parsed.origin().ascii_serialization())
+}
+
+pub fn logins_for(origin: &str) -> Vec<(u64, String)> {
+    if !vault_exists() {
+        return Vec::new();
+    }
+    with_vault(|vault| Ok(vault.logins.iter().filter(|login| same_site(&login.url, origin)).map(|login| (login.id, login.username.clone())).collect())).unwrap_or_default()
+}
+
+fn vault_exists() -> bool {
+    VAULT.lock().unwrap().is_some() || vault_path().is_some_and(|path| path.exists())
+}
+
+pub fn secret_for(id: u64, origin: &str) -> Option<(String, String)> {
+    with_vault(|vault| Ok(vault.logins.iter().find(|login| login.id == id && same_site(&login.url, origin)).map(|login| (login.username.clone(), login.password.clone())))).ok().flatten()
+}
+
+pub enum Known {
+    Same,
+    Changed(u64),
+    New,
+}
+
+pub fn compare(origin: &str, username: &str, password: &str) -> Known {
+    if !vault_exists() {
+        return Known::New;
+    }
+    with_vault(|vault| {
+        let matches: Vec<&Login> = vault.logins.iter().filter(|login| same_site(&login.url, origin)).collect();
+        if matches.iter().any(|login| login.password == password && (login.username == username || username.is_empty())) {
+            return Ok(Known::Same);
+        }
+        if let Some(login) = matches.iter().find(|login| login.username == username && !username.is_empty()) {
+            return Ok(Known::Changed(login.id));
+        }
+        if username.is_empty() && matches.len() == 1 {
+            return Ok(Known::Changed(matches[0].id));
+        }
+        Ok(Known::New)
+    })
+    .unwrap_or(Known::New)
+}
+
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+pub fn changes() -> u64 {
+    CHANGES.load(Ordering::SeqCst)
+}
+
+pub fn test_unlock_fill() {
+    FILL_SESSION.store(true, Ordering::SeqCst);
+}
+
+pub fn store_from_page(origin: &str, username: &str, password: &str, existing: Option<u64>) -> Result<(), String> {
+    match existing {
+        Some(id) => with_vault(|vault| {
+            let login = vault.logins.iter_mut().find(|login| login.id == id).ok_or("That password is no longer saved.")?;
+            login.password = password.to_string();
+            login.updated = now();
+            save(vault)
+        }),
+        None => add(origin, username, password, "").map(|_| ()),
+    }
+    .inspect(|_| {
+        CHANGES.fetch_add(1, Ordering::SeqCst);
+    })
+}
+
+fn never_path() -> Option<PathBuf> {
+    crate::bookmarks::data_dir().map(|dir| dir.join("never-save-passwords.txt"))
+}
+
+pub fn never_save(origin: &str) -> bool {
+    never_path().and_then(|path| std::fs::read_to_string(path).ok()).is_some_and(|text| text.lines().any(|line| same_site(line.trim(), origin)))
+}
+
+pub fn add_never(origin: &str) {
+    if let Some(path) = never_path() {
+        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        text.push_str(origin);
+        text.push('\n');
+        let _ = std::fs::write(path, text);
+    }
+}
+
+pub fn never_list() -> Vec<String> {
+    never_path().and_then(|path| std::fs::read_to_string(path).ok()).map(|text| text.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect()).unwrap_or_default()
+}
+
+pub fn remove_never(origin: &str) {
+    if let Some(path) = never_path() {
+        let text: String = never_list().into_iter().filter(|line| line != origin).map(|line| format!("{line}\n")).collect();
+        let _ = std::fs::write(path, text);
+    }
+}
+
+pub fn fill_ready() -> bool {
+    FILL_SESSION.load(Ordering::SeqCst) || unlocked()
+}
+
+pub fn unlock_for_filling(done: impl FnOnce(bool) + Send + 'static) {
+    if fill_ready() {
+        done(true);
+        return;
+    }
+    ask_system_password(move |result| {
+        if result.is_ok() {
+            FILL_SESSION.store(true, Ordering::SeqCst);
+        }
+        done(result.is_ok());
+    });
+}
+
 pub fn unlocked() -> bool {
     now() < UNLOCKED_UNTIL.load(Ordering::SeqCst)
 }
@@ -278,6 +407,12 @@ pub fn ask_system_password(done: impl FnOnce(Result<(), String>) + Send + 'stati
         return;
     }
     if ASKING.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(move || {
+            while ASKING.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            done(if unlocked() { Ok(()) } else { Err("Your system password was not confirmed.".into()) });
+        });
         return;
     }
     std::thread::spawn(move || {

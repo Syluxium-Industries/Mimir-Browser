@@ -43,10 +43,12 @@ Mimir checks for a new version once a day. When one is out, a small bubble offer
 ### Containers
 - Keep sites apart in containers (Personal, Work, Banking, Shopping, or your own): each container has its own cookies, sign-ins and site data, in both Servo and Chromium tabs.
 - Open a container tab from the File menu, or by right-clicking a link or tab. Container tabs show a coloured line, and sites can be set to always open in a container.
-- Firefox Multi-Account Containers can see and use Mimir's containers.
+- Firefox Multi-Account Containers can see Mimir's containers.
 
 ### Passwords
 - A password manager that keeps sign-ins encrypted with AES-256-GCM, with the key in the system keyring. Showing, copying or editing a saved password asks for your system password first.
+- Fills saved sign-ins in Servo and Chromium tabs: pick one from the list under a login box, or right-click the box and choose Fill Password. The first fill in a session asks for your system password, and a sign-in only fills on the site it was saved for.
+- After you sign in, Mimir offers to save a new password or update a changed one, with Never for This Site to stop asking.
 - Import bookmarks from other browsers on the same computer (tested with Firefox).
 
 ### Tabs, windows and split view

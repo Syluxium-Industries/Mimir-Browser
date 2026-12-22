@@ -23,6 +23,7 @@ cp "$root"/assets/icons/mimir-*.png "$stage/icons/"
 cp "$root/packaging/linux/install.sh" "$stage/"
 chmod 755 "$stage/install.sh" "$stage/mimir"
 echo "$version" > "$stage/VERSION"
+"$root/packaging/linux/check-private.sh" "$stage"
 tar -C "$out" -cf - "$name" | xz -T0 -6 > "$out/$name.tar.xz"
 (cd "$out" && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256")
 echo "$out/$name.tar.xz"

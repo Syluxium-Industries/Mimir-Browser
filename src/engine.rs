@@ -220,7 +220,7 @@ pub const PROBE_SCRIPT: &str = r#"(() => {
   const text = ((body && body.innerText) || "").trim();
   const low = text.slice(0, 6000).toLowerCase();
   const unsupported = /(browser (is|isn't|is not) (not )?supported|unsupported browser|update your browser|upgrade your browser|use a supported browser|switch to a supported browser|browser is out of date|browser is too old|requires a (newer|modern|more recent) browser|not supported (by|in|on) (this|your) browser|your browser (doesn't|does not|can't|cannot) (support|play)|browser can't play this video|please use (chrome|firefox|edge|a different browser))/.test(low);
-  const visual = document.querySelectorAll("img,canvas,svg,video,iframe,picture").length;
+  const visual = document.querySelectorAll("img,canvas,svg,video,iframe,picture,input:not([type=hidden]),textarea,select,button").length;
   const scripts = document.scripts.length;
   const state = window.__mimirState || { errors: 0, messages: [] };
   const nodes = document.getElementsByTagName("*").length;

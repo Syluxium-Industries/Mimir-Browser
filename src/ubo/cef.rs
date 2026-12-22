@@ -48,6 +48,7 @@ pub fn extra_info() -> Option<DictionaryValue> {
         info.set_string(Some(&SCRIPT_KEY.into()), Some(&script.as_str().into()));
     }
     crate::extensions::cef::add_loader(&mut info);
+    crate::extensions::cef::add_autofill(&mut info);
     (info.size() > 0).then_some(info)
 }
 
@@ -347,6 +348,7 @@ wrap_task! {
 
 static SCRIPTS: Mutex<Option<HashMap<i32, String>>> = Mutex::new(None);
 static LOADERS: Mutex<Option<HashMap<i32, String>>> = Mutex::new(None);
+static AUTOFILLS: Mutex<Option<HashMap<i32, String>>> = Mutex::new(None);
 
 wrap_v8_handler! {
     struct CompileBuilder;
@@ -391,6 +393,11 @@ wrap_render_process_handler! {
                 let loader = CefString::from(&info.string(Some(&loader_key.into()))).to_string();
                 LOADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(browser.identifier(), loader);
             }
+            let autofill_key = crate::extensions::cef::AUTOFILL_KEY;
+            if info.has_key(Some(&autofill_key.into())) != 0 {
+                let script = CefString::from(&info.string(Some(&autofill_key.into()))).to_string();
+                AUTOFILLS.lock().unwrap().get_or_insert_with(HashMap::new).insert(browser.identifier(), script);
+            }
             if info.has_key(Some(&SCRIPT_KEY.into())) == 0 {
                 return;
             }
@@ -408,6 +415,9 @@ wrap_render_process_handler! {
             if let Some(map) = LOADERS.lock().unwrap().as_mut() {
                 map.remove(&browser.identifier());
             }
+            if let Some(map) = AUTOFILLS.lock().unwrap().as_mut() {
+                map.remove(&browser.identifier());
+            }
         }
 
         fn on_context_created(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
@@ -420,6 +430,12 @@ wrap_render_process_handler! {
             }
             let script = SCRIPTS.lock().unwrap().as_ref().and_then(|map| map.get(&browser.identifier()).cloned());
             let loader = LOADERS.lock().unwrap().as_ref().and_then(|map| map.get(&browser.identifier()).cloned());
+            let autofill = AUTOFILLS.lock().unwrap().as_ref().and_then(|map| map.get(&browser.identifier()).cloned());
+            if let Some(autofill) = autofill {
+                let mut result = None;
+                let mut error = None;
+                context.eval(Some(&autofill.as_str().into()), Some(&"mimir:autofill".into()), 1, Some(&mut result), Some(&mut error));
+            }
             if script.is_none() && loader.is_none() {
                 return;
             }

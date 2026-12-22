@@ -37,6 +37,15 @@ pub fn register_factory_on(context: &RequestContext) {
     context.register_scheme_handler_factory(Some(&SCHEME.into()), Some(&"".into()), Some(&mut factory));
 }
 
+pub const AUTOFILL_KEY: &str = "mimir_autofill";
+
+pub fn add_autofill(info: &mut DictionaryValue) {
+    if crate::instance::private() {
+        return;
+    }
+    info.set_string(Some(&AUTOFILL_KEY.into()), Some(&crate::autofill::SCRIPT.into()));
+}
+
 pub fn add_loader(info: &mut DictionaryValue) {
     if !super::any_enabled() {
         return;
@@ -74,10 +83,11 @@ wrap_scheme_handler_factory! {
             request: Option<&mut Request>,
         ) -> Option<ResourceHandler> {
             let referrer = request.map(|request| CefString::from(&request.referrer_url()).to_string()).unwrap_or_default();
+            let frame_origin = frame.as_ref().map(|frame| CefString::from(&frame.url()).to_string()).and_then(|url| crate::passwords::origin_of(&url));
             let caller = Caller {
                 tab: browser.map(|browser| crate::ubo::cef::tab_key(browser)),
                 frame: frame.map(|frame| CefString::from(&frame.identifier()).to_string()),
-                origin: origin_of(&referrer),
+                origin: frame_origin.or_else(|| origin_of(&referrer)),
             };
             Some(HandlerBuilder::new(Arc::new(Mutex::new(Reply::default())), Arc::new(caller)))
         }
