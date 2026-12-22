@@ -54,6 +54,10 @@ impl EventLoopWaker for Waker {
 pub struct Running {
     #[cfg(target_os = "linux")]
     drops: Option<std::sync::mpsc::Receiver<crate::waylanddrop::DropEvent>>,
+    #[cfg(target_os = "linux")]
+    dragger: Option<crate::waylanddrop::Dragger>,
+    dragged_tab: Option<usize>,
+    exit_requested: bool,
     egui: EguiGlow,
     browser: Rc<Browser>,
     window_context: Rc<WindowRenderingContext>,
@@ -154,20 +158,49 @@ impl ApplicationHandler<Wake> for App {
         let repaint_proxy = Mutex::new(waker.0.clone());
         let self_proxy = waker.0.clone();
         let loaded_settings = Settings::load();
+        crate::ubo::set_enabled(loaded_settings.block_ads);
         let mut builder = ServoBuilder::default().event_loop_waker(Box::new(waker));
+        if let Some((storage, cache)) = crate::instance::servo_dirs() {
+            if std::fs::create_dir_all(&storage).is_ok() && std::fs::create_dir_all(&cache).is_ok() {
+                let mut opts = servo::Opts::default();
+                opts.storage_directory = Some(storage);
+                opts.cache_directory = Some(cache);
+                builder = builder.opts(opts);
+            }
+        }
+        let mut preferences = servo::Preferences::default();
+        preferences.dom_webgl2_enabled = true;
+        preferences.dom_geolocation_enabled = true;
+        preferences.dom_indexeddb_enabled = true;
+        preferences.dom_offscreen_canvas_enabled = true;
+        preferences.dom_intersection_observer_enabled = true;
+        preferences.dom_storage_manager_api_enabled = true;
+        preferences.dom_composition_event_enabled = true;
+        preferences.dom_adoptedstylesheet_enabled = true;
+        if std::env::var_os("MIMIR_GEOLOCATION_TEST").is_some() {
+            preferences.dom_geolocation_test_position_enabled = true;
+            preferences.dom_geolocation_test_latitude = 35.4676;
+            preferences.dom_geolocation_test_longitude = -97.5164;
+            preferences.dom_geolocation_test_accuracy = 25.0;
+        }
         if std::env::var_os("MIMIR_REMOTE_DEVTOOLS").is_some() {
-            let mut preferences = servo::Preferences::default();
             preferences.devtools_server_enabled = true;
             preferences.devtools_server_listen_address = format!("127.0.0.1:{}", crate::instance::devtools_port());
-            builder = builder.preferences(preferences);
         }
-        if crate::ubo::available() {
+        builder = builder.preferences(preferences);
+        {
             let mut protocols = servo::protocol_handler::ProtocolRegistry::default();
-            let _ = protocols.register(crate::ubo::SCHEME, crate::ubo::protocol::UboProtocol);
+            if crate::ubo::available() {
+                let _ = protocols.register(crate::ubo::SCHEME, crate::ubo::protocol::UboProtocol);
+            }
+            if crate::extensions::runtime().is_some() {
+                let _ = protocols.register(crate::extensions::SCHEME, crate::extensions::protocol::ExtensionProtocol);
+            }
             builder = builder.protocol_registry(protocols);
         }
         let servo = builder.build();
         servo.setup_logging();
+        crate::extensions::install_header_hooks();
 
         let egui = EguiGlow::new(event_loop, offscreen.glow_gl_api(), None, None, false);
         {
@@ -209,7 +242,7 @@ impl ApplicationHandler<Wake> for App {
             }
         });
         #[cfg(target_os = "linux")]
-        let drops = match (display.as_raw(), handle.as_raw()) {
+        let (drops, dragger) = match (display.as_raw(), handle.as_raw()) {
             (winit::raw_window_handle::RawDisplayHandle::Wayland(display), winit::raw_window_handle::RawWindowHandle::Wayland(surface)) => {
                 let drop_proxy = Mutex::new(self_proxy.clone());
                 crate::waylanddrop::start(
@@ -221,8 +254,10 @@ impl ApplicationHandler<Wake> for App {
                         }
                     }),
                 )
+                .map(|(drops, dragger)| (Some(drops), Some(dragger)))
+                .unwrap_or((None, None))
             },
-            _ => None,
+            _ => (None, None),
         };
         let theme_proxy = Mutex::new(self_proxy.clone());
         let system_theme = theme::watch(Arc::new(move || {
@@ -233,6 +268,12 @@ impl ApplicationHandler<Wake> for App {
         let ubo_proxy = Mutex::new(self_proxy.clone());
         crate::ubo::set_wake(Arc::new(move || {
             if let Ok(proxy) = ubo_proxy.lock() {
+                let _ = proxy.send_event(Wake::Chromium);
+            }
+        }));
+        let extension_proxy = Mutex::new(self_proxy.clone());
+        crate::extensions::set_wake(Arc::new(move || {
+            if let Ok(proxy) = extension_proxy.lock() {
                 let _ = proxy.send_event(Wake::Chromium);
             }
         }));
@@ -264,6 +305,10 @@ impl ApplicationHandler<Wake> for App {
         crate::torrent::set_enabled(loaded_settings.torrents_enabled);
         let browser = Browser::new(window, servo, offscreen, chromium_wake, pump_due.clone());
         let mut ui = UiState::default();
+        #[cfg(target_os = "linux")]
+        {
+            ui.tab_drag_between_windows = dragger.is_some();
+        }
         ui.bookmarks = Bookmarks::load();
         ui.settings = loaded_settings;
         let settings_stamp = settings::stamp();
@@ -331,6 +376,10 @@ impl ApplicationHandler<Wake> for App {
             system_theme,
             #[cfg(target_os = "linux")]
             drops,
+            #[cfg(target_os = "linux")]
+            dragger,
+            dragged_tab: None,
+            exit_requested: false,
             fullscreen_before: None,
             last_click: None,
             held_link_click: None,
@@ -492,6 +541,10 @@ impl ApplicationHandler<Wake> for App {
                     running.browser.window.request_redraw();
                     return;
                 }
+                if let (Some((x, y)), Some((_, popup, ..))) = (running.popup_point(), running.browser.extension_popup()) {
+                    popup.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(DevicePoint::new(x, y).into())));
+                    return;
+                }
                 if let Some((side, x, y)) = running.dock_point() {
                     if let Some(page) = running.browser.dock_chromium(side) {
                         let scale = page.scale();
@@ -557,6 +610,38 @@ impl ApplicationHandler<Wake> for App {
                         running.stop_autoscroll();
                     }
                     return;
+                }
+                if let Some((_, popup, ..)) = running.browser.extension_popup() {
+                    match running.popup_point() {
+                        Some((x, y)) => {
+                            let mapped = match button {
+                                winit::event::MouseButton::Left => MouseButton::Primary,
+                                winit::event::MouseButton::Right => MouseButton::Secondary,
+                                winit::event::MouseButton::Middle => MouseButton::Auxiliary,
+                                winit::event::MouseButton::Back => MouseButton::Back,
+                                winit::event::MouseButton::Forward => MouseButton::Forward,
+                                winit::event::MouseButton::Other(value) => MouseButton::Other(value),
+                            };
+                            let action = if state == ElementState::Pressed { MouseButtonAction::Down } else { MouseButtonAction::Up };
+                            if state == ElementState::Pressed {
+                                running.egui.egui_ctx.memory_mut(|memory| {
+                                    if let Some(id) = memory.focused() {
+                                        memory.surrender_focus(id);
+                                    }
+                                });
+                                popup.set_focused(true);
+                                running.ui.popup_focus = true;
+                            }
+                            popup.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(action, mapped, DevicePoint::new(x, y).into())));
+                            return;
+                        },
+                        None if state == ElementState::Pressed && !running.on_popup_anchor() => {
+                            running.browser.close_extension_popup();
+                            running.ui.popup_rect = None;
+                            running.ui.popup_focus = false;
+                        },
+                        None => {},
+                    }
                 }
                 if let Some((side, x, y)) = running.dock_point() {
                     let down = state == ElementState::Pressed;
@@ -728,6 +813,18 @@ impl ApplicationHandler<Wake> for App {
                 webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(action, button, point.into())));
             },
             WindowEvent::MouseWheel { delta, .. } => {
+                if running.popup_point().is_none() && running.pointer_over_overlay() {
+                    running.browser.window.request_redraw();
+                    return;
+                }
+                if let (Some((x, y)), Some((_, popup, ..))) = (running.popup_point(), running.browser.extension_popup()) {
+                    let (dx, dy) = match delta {
+                        MouseScrollDelta::LineDelta(dx, dy) => ((dx * 76.0) as f64, (dy * 76.0) as f64),
+                        MouseScrollDelta::PixelDelta(delta) => (delta.x, delta.y),
+                    };
+                    popup.notify_input_event(InputEvent::Wheel(WheelEvent::new(WheelDelta { x: dx, y: dy, z: 0.0, mode: WheelMode::DeltaPixel }, DevicePoint::new(x, y).into(), keys::modifiers(running.modifiers))));
+                    return;
+                }
                 if let Some((side, x, y)) = running.dock_point() {
                     if let Some(page) = running.browser.dock_chromium(side) {
                         let scale = page.scale();
@@ -804,6 +901,37 @@ impl ApplicationHandler<Wake> for App {
                     running.browser.window.request_redraw();
                     return;
                 }
+                if event.state.is_pressed() && !event.repeat {
+                    if let Some((host, command)) = crate::extensionsui::match_shortcut(&event.logical_key, running.modifiers) {
+                        if command.starts_with("_execute_") && command.ends_with("action") {
+                            crate::extensionsui::queue_click(&host);
+                        } else if command == "_execute_sidebar_action" {
+                            crate::extensions::open_side_panel(&host);
+                        } else {
+                            crate::extensions::command(&host, &command, running.browser.active_tab_key().as_deref());
+                        }
+                        running.browser.window.request_redraw();
+                        return;
+                    }
+                }
+                if running.ui.popup_focus {
+                    if let Some((_, popup, ..)) = running.browser.extension_popup() {
+                        if event.state.is_pressed() && matches!(event.logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)) {
+                            running.browser.close_extension_popup();
+                            running.ui.popup_rect = None;
+                            running.ui.popup_focus = false;
+                            return;
+                        }
+                        if !running.egui.egui_ctx.egui_wants_keyboard_input() {
+                            if let Some(key_event) = keys::to_servo(&event, running.modifiers) {
+                                popup.notify_input_event(InputEvent::Keyboard(key_event));
+                            }
+                            return;
+                        }
+                    } else {
+                        running.ui.popup_focus = false;
+                    }
+                }
                 if let Some(side) = running.ui.dock_focus.filter(|side| running.browser.dock_is_web(*side)) {
                     if running.egui.egui_ctx.egui_wants_keyboard_input() || is_browser_shortcut(&event, running.modifiers) {
                         return;
@@ -862,8 +990,77 @@ impl Running {
                     self.browser.window.request_redraw();
                 },
                 crate::waylanddrop::DropEvent::Dropped(paths) => self.dropped(paths),
+                crate::waylanddrop::DropEvent::Links(links) => {
+                    self.ui.drop_hover = false;
+                    for link in links {
+                        if let Ok(url) = url::Url::parse(&link) {
+                            self.browser.open_tab(url);
+                        }
+                    }
+                    self.browser.window.request_redraw();
+                },
+                crate::waylanddrop::DropEvent::TabDropped(payload, x) => {
+                    let place = self.ui.tab_rects.iter().filter(|rect| (rect.center().x as f64) < x).count();
+                    self.ui.drop_hover = false;
+                    let target = serde_json::from_str::<serde_json::Value>(&payload).ok().and_then(|value| value.get("target").and_then(|target| target.as_str()).map(str::to_string));
+                    if let Some(target) = target {
+                        if std::path::Path::new(&target).is_absolute() {
+                            self.dropped(vec![PathBuf::from(target)]);
+                        } else if let Ok(url) = url::Url::parse(&target) {
+                            self.browser.open_tab(url);
+                            let last = self.browser.count().saturating_sub(1);
+                            if place < last {
+                                self.browser.move_tab(last, place);
+                            }
+                        }
+                    }
+                    self.browser.window.request_redraw();
+                },
+                crate::waylanddrop::DropEvent::DragFinished => {
+                    if let Some(index) = self.dragged_tab.take() {
+                        if self.browser.count() <= 1 {
+                            self.exit_requested = true;
+                        } else {
+                            self.browser.close_tab(index);
+                        }
+                        self.browser.window.request_redraw();
+                    }
+                },
+                crate::waylanddrop::DropEvent::DragCancelled => {
+                    if let Some(index) = self.dragged_tab.take() {
+                        if self.browser.count() > 1 {
+                            tab_to_window(&self.browser, &mut self.ui, index);
+                        } else if let Ok(target) = movable_target(&self.browser, index) {
+                            match crate::instance::spawn_with(crate::instance::private(), Some(target)) {
+                                Ok(()) => self.exit_requested = true,
+                                Err(error) => self.ui.notice = Some(format!("Could not move the window: {error}")),
+                            }
+                        }
+                        self.browser.window.request_redraw();
+                    }
+                },
             }
         }
+    }
+
+    fn pointer_over_overlay(&self) -> bool {
+        let ppp = self.egui.egui_ctx.pixels_per_point();
+        let point = egui::pos2(self.mouse.x as f32 / ppp, self.mouse.y as f32 / ppp);
+        self.egui.egui_ctx.layer_id_at(point).is_some_and(|layer| matches!(layer.order, egui::Order::Middle | egui::Order::Foreground | egui::Order::Tooltip | egui::Order::Debug))
+    }
+
+    fn popup_point(&self) -> Option<(f32, f32)> {
+        let rect = self.ui.popup_rect?;
+        let ppp = self.egui.egui_ctx.pixels_per_point();
+        let point = egui::pos2(self.mouse.x as f32, self.mouse.y as f32);
+        let physical = egui::Rect::from_min_max((rect.min.to_vec2() * ppp).to_pos2(), (rect.max.to_vec2() * ppp).to_pos2());
+        physical.contains(point).then(|| (point.x - physical.min.x, point.y - physical.min.y))
+    }
+
+    fn on_popup_anchor(&self) -> bool {
+        let ppp = self.egui.egui_ctx.pixels_per_point();
+        let point = egui::pos2(self.mouse.x as f32 / ppp, self.mouse.y as f32 / ppp);
+        self.ui.popup_anchor.is_some_and(|rect| rect.contains(point))
     }
 
     fn dock_point(&self) -> Option<(crate::browser::Side, f32, f32)> {
@@ -996,6 +1193,9 @@ impl Running {
     }
 
     fn redraw(&mut self) -> bool {
+        if self.exit_requested {
+            return true;
+        }
         self.tick_autoscroll();
         let frameless = !self.ui.settings.menu_bar && !self.browser.page_fullscreen.get();
         if frameless != self.frameless {
@@ -1019,7 +1219,9 @@ impl Running {
             self.browser.page_fullscreen.set(on);
             self.ui.page_fullscreen = on;
         }
-        let Running { browser, window_context, egui, ui: state, top_px, page_rect, page_visible, title, started, snapshot, mouse, test_steps, test_pause, test_shot, .. } = self;
+        let Running { browser, window_context, egui, ui: state, top_px, page_rect, page_visible, title, started, snapshot, mouse, test_steps, test_pause, test_shot, dragged_tab, .. } = self;
+        #[cfg(target_os = "linux")]
+        let dragger = &self.dragger;
         browser.poll_chromium();
         if state.settings.auto_update
             && crate::instance::primary()
@@ -1118,6 +1320,49 @@ impl Running {
                     });
                 }
             }
+            if let Some(url) = browser.ext_side.borrow_mut().take() {
+                let open = browser.docks.borrow().iter().position(|dock| dock.side == browser::Side::Right && matches!(&dock.content, browser::Content::Web(view) if view.url().is_some_and(|known| known.as_str() == url)));
+                if open.is_some() {
+                    browser.close_dock(browser::Side::Right);
+                } else if let Ok(parsed) = url::Url::parse(&url) {
+                    let surface = Rc::new(window_context.offscreen_context(browser.window.inner_size()));
+                    browser.dock_url(parsed, browser::Side::Right, surface);
+                }
+            }
+            if let Some((host, url)) = browser.ext_popup.borrow_mut().take() {
+                let surface = Rc::new(window_context.offscreen_context(browser.window.inner_size()));
+                browser.open_extension_popup(&host, &url, surface);
+                state.popup_focus = true;
+            }
+            state.popup_rect = None;
+            if let Some((_, webview, surface, (width, height))) = browser.extension_popup() {
+                let screen = ctx.content_rect();
+                let anchor = state.popup_anchor.unwrap_or(egui::Rect::from_min_size(egui::pos2(screen.right() - 40.0, 64.0), egui::vec2(28.0, 26.0)));
+                let size = egui::vec2(width.min(screen.width() - 16.0), height.min(screen.height() - anchor.bottom() - 16.0).max(40.0));
+                let left = (anchor.right() - size.x).clamp(8.0, (screen.right() - size.x - 8.0).max(8.0));
+                let rect = egui::Rect::from_min_size(egui::pos2(left, anchor.bottom() + 4.0), size);
+                state.popup_rect = Some(rect);
+                let wanted = Size2D::new(rect.width(), rect.height()) * pixels_per_point;
+                if wanted.width >= 1.0 && wanted.height >= 1.0 && wanted != webview.size() {
+                    webview.resize(PhysicalSize::new(wanted.width as u32, wanted.height as u32));
+                }
+                let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("mimir-extension-popup"));
+                let painter = ctx.layer_painter(layer);
+                painter.rect_filled(rect.expand(6.0).translate(egui::vec2(0.0, 3.0)), 10.0, egui::Color32::from_black_alpha(60));
+                painter.rect_filled(rect.expand(1.0), 6.0, ctx.global_style().visuals.window_stroke.color);
+                painter.rect_filled(rect, 4.0, egui::Color32::WHITE);
+                let _ = surface.make_current();
+                webview.paint();
+                if let Some(blit) = surface.render_to_parent_callback() {
+                    painter.add(egui::PaintCallback {
+                        rect,
+                        callback: Arc::new(CallbackFn::new(move |info, painter| {
+                            let clip = info.viewport_in_pixels();
+                            blit(painter.gl(), Rect::new(Point2D::new(clip.left_px, clip.from_bottom_px), Size2D::new(clip.width_px, clip.height_px)));
+                        })),
+                    });
+                }
+            }
             let _ = browser.offscreen.make_current();
             frame = Some(drawn.actions);
         });
@@ -1131,6 +1376,40 @@ impl Running {
         } else {
             None
         };
+        let captures: Vec<(u64, String, u8)> = std::mem::take(&mut *browser.ext_captures.borrow_mut());
+        if !captures.is_empty() {
+            let size = window_context.size();
+            let rect = servo::DeviceIntRect::from_size(servo::DeviceIntSize::new(size.width as i32, size.height as i32));
+            let image = window_context.read_to_image(rect);
+            for (id, format, quality) in captures {
+                let result = image.as_ref().and_then(|image| {
+                    let area = *page_rect;
+                    let x = area.min.x.max(0.0) as u32;
+                    let y = area.min.y.max(0.0) as u32;
+                    let width = (area.width() as u32).min(image.width().saturating_sub(x));
+                    let height = (area.height() as u32).min(image.height().saturating_sub(y));
+                    if width == 0 || height == 0 {
+                        return None;
+                    }
+                    let cropped = image::imageops::crop_imm(image, x, y, width, height).to_image();
+                    let mut bytes = Vec::new();
+                    let mime = if format == "jpeg" {
+                        let rgb = image::DynamicImage::ImageRgba8(cropped).to_rgb8();
+                        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut std::io::Cursor::new(&mut bytes), quality).encode_image(&rgb).ok()?;
+                        "image/jpeg"
+                    } else {
+                        cropped.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).ok()?;
+                        "image/png"
+                    };
+                    use base64::Engine;
+                    Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+                });
+                crate::extensions::finish_request(id, match result {
+                    Some(data) => serde_json::json!({ "r": data }),
+                    None => serde_json::json!({ "error": "The tab could not be captured." }),
+                });
+            }
+        }
         if let Some(path) = test_shot.take().or(due_shot) {
             {
                 let size = window_context.size();
@@ -1312,6 +1591,19 @@ impl Running {
                     },
                     Some(("dl", "pauseall")) => crate::downloads::pause_all(true),
                     Some(("dl", "resumeall")) => crate::downloads::pause_all(false),
+                    Some(("extinstall", path)) => match crate::extensions::install_file(std::path::Path::new(path)) {
+                        Ok(ext) => eprintln!("mimir test: installed {} {} as {}", ext.name, ext.version, ext.host),
+                        Err(error) => eprintln!("mimir test: install failed: {error}"),
+                    },
+                    Some(("extlink", link)) => match crate::extensions::install_url(link) {
+                        Ok(ext) => eprintln!("mimir test: installed {} {} as {}", ext.name, ext.version, ext.host),
+                        Err(error) => eprintln!("mimir test: install failed: {error}"),
+                    },
+                    Some(("extupdate", _)) => {
+                        let report = crate::extensions::updates::check_now();
+                        eprintln!("mimir test: update check {} checked, updated {:?}, failed {:?}", report.checked, report.updated, report.failed);
+                    },
+                    Some(("notice", text)) => state.notice = Some(text.to_string()),
                     Some(("towindow", index)) => {
                         if let Ok(index) = index.parse::<usize>() {
                             actions.push(Action::TabToWindow(index));
@@ -1579,6 +1871,13 @@ impl Running {
                         let _ = std::fs::write(path, state.bookmarks.export_html());
                     },
                     Some(("tab", text)) => actions.push(Action::GoNewTab(text.to_string())),
+                    Some(("ctab", rest)) => {
+                        if let Some((name, url)) = rest.split_once('|') {
+                            if let (Some(container), Ok(url)) = (crate::containers::list().into_iter().find(|container| container.name == name), url::Url::parse(url)) {
+                                actions.push(Action::OpenInContainer(url, container.id));
+                            }
+                        }
+                    },
                     Some(("activate", index)) => {
                         if let Ok(index) = index.parse::<usize>() {
                             actions.push(Action::Activate(index));
@@ -1602,7 +1901,11 @@ impl Running {
         for action in actions {
             match action {
                 Action::NewTab => {
-                    if state.settings.new_tab == NewTab::Home {
+                    if let Some(url) = crate::extensions::new_tab_override().and_then(|url| url::Url::parse(&url).ok()) {
+                        state.location.clear();
+                        browser.open_tab(url);
+                        state.focus_location = true;
+                    } else if state.settings.new_tab == NewTab::Home {
                         let home = state.settings.home_url();
                         state.location = browser::display_url(&home);
                         browser.open_tab(home);
@@ -1732,19 +2035,89 @@ impl Running {
                 },
                 Action::DockNav(side, step) => browser.dock_navigate(side, step),
                 Action::MoveTab(from, to) => browser.move_tab(from, to),
-                Action::TabToWindow(index) => {
-                    let dirty = browser.editor_at(index).is_some_and(|editor| editor.dirty);
-                    let target = browser
-                        .url_at(index)
-                        .map(|url| url.to_string())
-                        .or_else(|| browser.editor_at(index).and_then(|editor| editor.path.as_ref().map(|path| path.display().to_string())));
-                    match target {
-                        Some(_) if dirty => state.notice = Some("Save the file first, then move it to a new window.".into()),
-                        Some(target) => match crate::instance::spawn_with(crate::instance::private(), Some(target)) {
-                            Ok(()) => browser.close_tab(index),
-                            Err(error) => state.notice = Some(format!("Could not open a new window: {error}")),
-                        },
-                        None => state.notice = Some("Terminals and file transfers stay in this window. Dock them to a side instead.".into()),
+                Action::TabToWindow(index) => tab_to_window(browser, state, index),
+                Action::ExtensionClick(host, rect) => {
+                    if browser.extension_popup().is_some_and(|(open, ..)| open == host) {
+                        browser.close_extension_popup();
+                        state.popup_rect = None;
+                    } else {
+                        let tab_key = browser.active_tab_key();
+                        let tab = tab_key.as_deref().and_then(crate::extensions::tab_id);
+                        let action = crate::extensions::action(&host);
+                        let popup = tab
+                            .and_then(|tab| action.popup.get(&tab).cloned())
+                            .or(action.popup_all.clone())
+                            .or_else(|| crate::extensions::find(&host).and_then(|ext| ext.action_popup()))
+                            .unwrap_or_default();
+                        if crate::extensions::opens_side_panel_on_click(&host) {
+                            crate::extensions::open_side_panel(&host);
+                        } else if popup.is_empty() {
+                            crate::extensions::action_clicked(&host, tab_key.as_deref());
+                        } else {
+                            let url = if popup.contains("://") { popup } else { crate::extensions::ext_url(&host, &popup) };
+                            let surface = Rc::new(window_context.offscreen_context(browser.window.inner_size()));
+                            browser.open_extension_popup(&host, &url, surface);
+                            state.popup_anchor = Some(rect);
+                            state.popup_focus = true;
+                        }
+                    }
+                },
+                Action::ExtensionOptions(host) => {
+                    if let Some(page) = crate::extensions::find(&host).and_then(|ext| ext.options_page()) {
+                        if let Ok(url) = url::Url::parse(&crate::extensions::ext_url(&host, &page)) {
+                            browser.open_tab(url);
+                        }
+                    }
+                },
+                Action::ExtensionDisable(host) => {
+                    if let Err(error) = crate::extensions::set_enabled(&host, false) {
+                        state.notice = Some(error);
+                    }
+                },
+                Action::NewContainerTab(id) => {
+                    let url = crate::extensions::new_tab_override().and_then(|url| url::Url::parse(&url).ok()).unwrap_or_else(browser::blank);
+                    browser.open_tab_in(url, Some(id), false);
+                    state.focus_location = true;
+                },
+                Action::OpenInContainer(url, id) => browser.open_tab_in(url, Some(id), false),
+                Action::ReopenInContainer(index, id) => {
+                    if let Some(url) = browser.url_at(index) {
+                        let target = browser.count();
+                        browser.open_tab_in(url, id, false);
+                        if browser.count() > target {
+                            browser.close_tab(index);
+                            browser.move_tab(browser.count() - 1, index);
+                        }
+                    }
+                },
+                Action::ExtensionMenu(host, id, info) => {
+                    crate::extensions::menu_clicked(&host, &id, info, browser.active_tab_key().as_deref());
+                },
+                Action::ExtensionRemove(host) => {
+                    crate::extensionsui::ask_remove(&host);
+                    if let Ok(url) = url::Url::parse("about:settings") {
+                        browser.open_tab(url);
+                    }
+                },
+                Action::StartTabDrag(index) => {
+                    let mut started_drag = false;
+                    #[cfg(target_os = "linux")]
+                    if let Some(dragger) = dragger.as_ref() {
+                        match movable_target(browser, index) {
+                            Ok(target) => {
+                                if dragger.start_drag(serde_json::json!({ "target": target }).to_string()) {
+                                    *dragged_tab = Some(index);
+                                    started_drag = true;
+                                    let pos = egui.egui_ctx.input(|input| input.pointer.latest_pos()).unwrap_or_default();
+                                    egui.egui_winit.egui_input_mut().events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+                                    egui.egui_winit.egui_input_mut().events.push(egui::Event::PointerGone);
+                                }
+                            },
+                            Err(message) => state.notice = Some(message),
+                        }
+                    }
+                    if !started_drag && browser.count() > 1 && dragged_tab.is_none() && state.notice.is_none() {
+                        tab_to_window(browser, state, index);
                     }
                 },
                 Action::CheckUpdates => {
@@ -2090,5 +2463,28 @@ fn edge_cursor(edge: winit::window::ResizeDirection) -> winit::window::CursorIco
         Edge::East => CursorIcon::EResize,
         Edge::North => CursorIcon::NResize,
         Edge::South => CursorIcon::SResize,
+    }
+}
+
+fn movable_target(browser: &Browser, index: usize) -> Result<String, String> {
+    let dirty = browser.editor_at(index).is_some_and(|editor| editor.dirty);
+    let target = browser
+        .url_at(index)
+        .map(|url| url.to_string())
+        .or_else(|| browser.editor_at(index).and_then(|editor| editor.path.as_ref().map(|path| path.display().to_string())));
+    match target {
+        Some(_) if dirty => Err("Save the file first, then move it to another window.".into()),
+        Some(target) => Ok(target),
+        None => Err("Terminals and file transfers stay in this window. Dock them to a side instead.".into()),
+    }
+}
+
+fn tab_to_window(browser: &Browser, state: &mut UiState, index: usize) {
+    match movable_target(browser, index) {
+        Ok(target) => match crate::instance::spawn_with(crate::instance::private(), Some(target)) {
+            Ok(()) => browser.close_tab(index),
+            Err(error) => state.notice = Some(format!("Could not open a new window: {error}")),
+        },
+        Err(message) => state.notice = Some(message),
     }
 }

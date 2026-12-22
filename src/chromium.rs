@@ -59,7 +59,9 @@ wrap_app! {
         }
 
         fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
-            crate::ubo::cef::register_scheme(registrar);
+            let mut registrar = registrar;
+            crate::ubo::cef::register_scheme(registrar.as_deref_mut());
+            crate::extensions::cef::register_scheme(registrar);
         }
     }
 }
@@ -131,6 +133,7 @@ pub fn start(pump_due: Arc<Mutex<Option<Instant>>>, wake: Wake) -> Result<(), St
     }
     STARTED.store(true, Ordering::SeqCst);
     crate::ubo::cef::register_factory();
+    crate::extensions::cef::register_factory();
     Ok(())
 }
 
@@ -185,6 +188,7 @@ pub struct Shared {
     pub title: RefCell<String>,
     pub url: RefCell<Option<Url>>,
     pub loading: Cell<bool>,
+    pub container: RefCell<Option<String>>,
     pub can_back: Cell<bool>,
     pub can_forward: Cell<bool>,
     pub cursor: Cell<Option<CursorIcon>>,
@@ -613,7 +617,7 @@ wrap_request_handler! {
             _request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
         ) -> Option<ResourceRequestHandler> {
-            crate::ubo::enabled().then(crate::ubo::cef::request_handler)
+            (crate::ubo::enabled() || crate::extensions::blocking_active()).then(crate::ubo::cef::request_handler)
         }
     }
 }
@@ -804,6 +808,7 @@ fn new_shared(url: &Url, scale: f32, redraw: Wake) -> Rc<Shared> {
             title: RefCell::default(),
             url: RefCell::new(Some(url.clone())),
             loading: Cell::new(true),
+            container: RefCell::new(None),
             can_back: Cell::new(false),
             can_forward: Cell::new(false),
             cursor: Cell::new(None),
@@ -834,7 +839,13 @@ fn new_client(shared: &Rc<Shared>) -> Client {
 
 impl Page {
     pub fn new(url: &Url, scale: f32, redraw: Wake) -> Result<Self, String> {
+        Self::new_in(url, scale, redraw, None)
+    }
+
+    pub fn new_in(url: &Url, scale: f32, redraw: Wake, container: Option<&str>) -> Result<Self, String> {
         let shared = new_shared(url, scale, redraw);
+        *shared.container.borrow_mut() = container.map(str::to_string);
+        let mut context = container.and_then(container_context);
         let mut client = new_client(&shared);
         let window_info = WindowInfo { windowless_rendering_enabled: true as _, ..Default::default() };
         let settings = BrowserSettings { windowless_frame_rate: 60, background_color: 0xFFFF_FFFF, ..Default::default() };
@@ -845,9 +856,11 @@ impl Page {
             Some(&url.as_str().into()),
             Some(&settings),
             extra.as_mut(),
-            None,
+            context.as_mut(),
         )
         .ok_or("Chromium could not open the page")?;
+        crate::ubo::tab_opened(&crate::ubo::cef::tab_key(&browser));
+        crate::extensions::tab_opened(&crate::ubo::cef::tab_key(&browser));
         *shared.browser.borrow_mut() = Some(browser);
         Ok(Self { shared, texture: RefCell::new(None), zoom: Cell::new(1.0), zoom_site: RefCell::new(None), look: RefCell::new(None), buttons: Cell::new(0), print_pending: Cell::new(false) })
     }
@@ -1301,4 +1314,137 @@ fn windows_key_code(event: &winit::event::KeyEvent) -> i32 {
         KeyCode::Quote => 0xDE,
         _ => 0,
     }
+}
+
+pub struct CookieChange<'a> {
+    pub url: &'a str,
+    pub name: &'a str,
+    pub value: &'a str,
+    pub domain: Option<&'a str>,
+    pub path: &'a str,
+    pub secure: bool,
+    pub http_only: bool,
+    pub expires: Option<f64>,
+    pub remove: bool,
+}
+
+pub fn mirror_cookie(change: CookieChange) {
+    mirror_cookie_in(change, None);
+}
+
+pub fn mirror_cookie_in(change: CookieChange, store: Option<&str>) {
+    if !STARTED.load(Ordering::SeqCst) {
+        return;
+    }
+    let manager = match store {
+        Some(store) => container_cookie_manager(store),
+        None => cookie_manager_get_global_manager(None),
+    };
+    let Some(manager) = manager else {
+        return;
+    };
+    if change.remove {
+        manager.delete_cookies(Some(&change.url.into()), Some(&change.name.into()), None);
+        return;
+    }
+    let mut cookie = Cookie::default();
+    cookie.name = change.name.into();
+    cookie.value = change.value.into();
+    cookie.domain = change.domain.unwrap_or_default().into();
+    cookie.path = change.path.into();
+    cookie.secure = change.secure as _;
+    cookie.httponly = change.http_only as _;
+    if let Some(seconds) = change.expires {
+        cookie.has_expires = 1;
+        cookie.expires = Basetime { val: ((seconds as i64) + 11_644_473_600) * 1_000_000 };
+    }
+    manager.set_cookie(Some(&change.url.into()), Some(&cookie), None);
+}
+
+wrap_cookie_visitor! {
+    struct CookieCollector {
+        found: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        store: String,
+    }
+
+    impl CookieVisitor {
+        fn visit(
+            &self,
+            cookie: Option<&Cookie>,
+            _count: ::std::os::raw::c_int,
+            _total: ::std::os::raw::c_int,
+            _delete_cookie: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(cookie) = cookie {
+                let domain = cookie.domain.to_string();
+                let expires = (cookie.has_expires != 0).then(|| (cookie.expires.val / 1_000_000 - 11_644_473_600) as f64);
+                self.found.lock().unwrap().push(serde_json::json!({
+                    "name": cookie.name.to_string(),
+                    "value": cookie.value.to_string(),
+                    "domain": domain, "hostOnly": !domain.starts_with('.'),
+                    "path": cookie.path.to_string(),
+                    "secure": cookie.secure != 0, "httpOnly": cookie.httponly != 0,
+                    "sameSite": "unspecified", "session": expires.is_none(), "expirationDate": expires, "storeId": self.store.clone(),
+                }));
+            }
+            1
+        }
+    }
+}
+
+pub fn visit_cookies(urls: Vec<String>, done: Box<dyn FnOnce(Vec<serde_json::Value>) + Send>) {
+    visit_cookies_in(urls, None, done);
+}
+
+pub fn visit_cookies_in(urls: Vec<String>, store: Option<&str>, done: Box<dyn FnOnce(Vec<serde_json::Value>) + Send>) {
+    let manager = STARTED.load(Ordering::SeqCst).then(|| match store {
+        Some(store) => container_cookie_manager(store),
+        None => cookie_manager_get_global_manager(None),
+    }).flatten();
+    let Some(manager) = manager else {
+        done(Vec::new());
+        return;
+    };
+    let found = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    if urls.is_empty() {
+        let mut visitor = CookieCollector::new(found.clone(), store.unwrap_or(crate::containers::DEFAULT_STORE).to_string());
+        manager.visit_all_cookies(Some(&mut visitor));
+    }
+    for url in &urls {
+        let mut visitor = CookieCollector::new(found.clone(), store.unwrap_or(crate::containers::DEFAULT_STORE).to_string());
+        manager.visit_url_cookies(Some(&url.as_str().into()), 1, Some(&mut visitor));
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let list = std::mem::take(&mut *found.lock().unwrap());
+        done(list);
+    });
+}
+
+thread_local! {
+    static CONTEXTS: RefCell<std::collections::HashMap<String, RequestContext>> = RefCell::new(std::collections::HashMap::new());
+}
+
+pub fn container_context(id: &str) -> Option<RequestContext> {
+    if !STARTED.load(Ordering::SeqCst) || crate::instance::private() {
+        return None;
+    }
+    if let Some(found) = CONTEXTS.with(|map| map.borrow().get(id).cloned()) {
+        return Some(found);
+    }
+    let folder = crate::instance::chromium_dir()?.join("containers").join(id);
+    std::fs::create_dir_all(&folder).ok()?;
+    let settings = RequestContextSettings { cache_path: folder.to_string_lossy().as_ref().into(), persist_session_cookies: 1, ..Default::default() };
+    let context = request_context_create_context(Some(&settings), None)?;
+    crate::ubo::cef::register_factory_on(&context);
+    crate::extensions::cef::register_factory_on(&context);
+    CONTEXTS.with(|map| map.borrow_mut().insert(id.to_string(), context.clone()));
+    Some(context)
+}
+
+pub fn container_cookie_manager(id: &str) -> Option<CookieManager> {
+    if id == crate::containers::DEFAULT_STORE {
+        return cookie_manager_get_global_manager(None);
+    }
+    container_context(id)?.cookie_manager(None)
 }

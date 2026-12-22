@@ -1,5 +1,717 @@
+diff --git a/components/constellation/broadcastchannel.rs b/components/constellation/broadcastchannel.rs
+index ff8d729cc..dcdc88f04 100644
+--- a/components/constellation/broadcastchannel.rs
++++ b/components/constellation/broadcastchannel.rs
+@@ -16,10 +16,14 @@ pub(crate) struct BroadcastChannels {
+     /// A map of broadcast routers to their Generic sender.
+     routers: FxHashMap<BroadcastChannelRouterId, GenericCallback<BroadcastChannelMsg>>,
+ 
+-    /// A map of origin to a map of channel name to a list of relevant routers.
+-    channels: HashMap<ImmutableOrigin, HashMap<String, Vec<BroadcastChannelRouterId>>>,
++    /// A map of origin and storage partition to a map of channel name to a list of
++    /// relevant routers. Channels are not shared between storage partitions.
++    channels: HashMap<ChannelKey, HashMap<String, Vec<BroadcastChannelRouterId>>>,
+ }
+ 
++/// An origin and the storage partition it is used in (`None` for the default partition).
++pub(crate) type ChannelKey = (ImmutableOrigin, Option<String>);
++
+ impl BroadcastChannels {
+     /// Add a new broadcast router.
+     #[servo_tracing::instrument(skip_all)]
+@@ -53,7 +57,7 @@ impl BroadcastChannels {
+         &mut self,
+         router_id: BroadcastChannelRouterId,
+         channel_name: String,
+-        origin: ImmutableOrigin,
++        origin: ChannelKey,
+     ) {
+         let channels = self.channels.entry(origin).or_default();
+         let routers = channels.entry(channel_name).or_default();
+@@ -66,7 +70,7 @@ impl BroadcastChannels {
+         &mut self,
+         router_id: BroadcastChannelRouterId,
+         channel_name: String,
+-        origin: ImmutableOrigin,
++        origin: ChannelKey,
+     ) {
+         if let Some(channels) = self.channels.get_mut(&origin) {
+             let is_empty = if let Some(routers) = channels.get_mut(&channel_name) {
+@@ -95,8 +99,9 @@ impl BroadcastChannels {
+         &self,
+         router_id: BroadcastChannelRouterId,
+         message: BroadcastChannelMsg,
++        partition: Option<String>,
+     ) {
+-        if let Some(channels) = self.channels.get(&message.origin) {
++        if let Some(channels) = self.channels.get(&(message.origin.clone(), partition)) {
+             let routers = match channels.get(&message.channel_name) {
+                 Some(routers) => routers,
+                 None => return warn!("Broadcast to channel name without active routers."),
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index e4b8ec7a8..e652e8494 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -186,6 +186,7 @@ use webgpu::canvas_context::WebGpuExternalImageMap;
+ use webgpu_traits::{WebGPU, WebGPURequest};
+ 
+ use super::embedder::ConstellationToEmbedderMsg;
++use crate::partitions::StoragePartitions;
+ use crate::broadcastchannel::BroadcastChannels;
+ use crate::browsingcontext::{
+     AllBrowsingContextsIterator, BrowsingContext, FullyActiveBrowsingContextsIterator,
+@@ -410,6 +411,9 @@ pub struct Constellation<STF, SWF> {
+     /// browsing.
+     pub(crate) private_storage_threads: StorageThreads,
+ 
++    /// The resource and storage threads of the non-default storage partitions.
++    pub(crate) partitions: Arc<StoragePartitions>,
++
+     /// A channel for the constellation to send messages to the font
+     /// cache thread.
+     pub(crate) system_font_service: Arc<SystemFontServiceProxy>,
+@@ -434,7 +438,7 @@ pub struct Constellation<STF, SWF> {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#shared-worker-manager>
+     shared_worker_managers: HashMap<
+-        (ImmutableOrigin, bool),
++        (ImmutableOrigin, bool, Option<String>),
+         (ScriptEventLoopId, GenericSender<SharedWorkerManagerMessage>),
+     >,
+     shared_worker_manager_hosts: HashMap<ScriptEventLoopId, SharedWorkerManagerHost>,
+@@ -608,6 +612,9 @@ pub struct InitialConstellationState {
+     /// A channel to the storage thread.
+     pub private_storage_threads: StorageThreads,
+ 
++    /// The threads of the non-default storage partitions.
++    pub partitions: Arc<StoragePartitions>,
++
+     /// A channel to the time profiler thread.
+     pub time_profiler_chan: time::ProfilerChan,
+ 
+@@ -750,6 +757,7 @@ where
+                     private_resource_threads: state.private_resource_threads,
+                     public_storage_threads: state.public_storage_threads,
+                     private_storage_threads: state.private_storage_threads,
++                    partitions: state.partitions,
+                     system_font_service: state.system_font_service,
+                     sw_managers: Default::default(),
+                     message_ports: Default::default(),
+@@ -904,6 +912,38 @@ where
+             .map(ConstellationWebView::browsing_context_group)
+     }
+ 
++    /// The resource and storage threads for pipelines in the given storage partition.
++    pub(crate) fn resource_and_storage_threads(
++        &self,
++        is_private: bool,
++        partition: Option<&str>,
++    ) -> Result<(ResourceThreads, StorageThreads), SendError> {
++        if let Some(partition) = partition {
++            return self
++                .partitions
++                .threads_for(partition)
++                .ok_or(SendError::Disconnected);
++        }
++        Ok(if is_private {
++            (
++                self.private_resource_threads.clone(),
++                self.private_storage_threads.clone(),
++            )
++        } else {
++            (
++                self.public_resource_threads.clone(),
++                self.public_storage_threads.clone(),
++            )
++        })
++    }
++
++    /// The storage partition of the given pipeline, `None` for the default partition.
++    fn partition_of_pipeline(&self, pipeline_id: PipelineId) -> Option<String> {
++        self.pipelines
++            .get(&pipeline_id)
++            .and_then(|pipeline| pipeline.event_loop.partition().map(str::to_owned))
++    }
++
+     fn get_event_loop(
+         &self,
+         host: &Host,
+@@ -1008,7 +1048,11 @@ where
+             return Ok(event_loop);
+         }
+ 
+-        let event_loop = EventLoop::spawn(self, is_private)?;
++        let partition = self
++            .webviews
++            .get(&webview_id)
++            .and_then(|webview| webview.partition.clone());
++        let event_loop = EventLoop::spawn(self, is_private, partition)?;
+         if let Some(registered_domain_name) = registered_domain_name {
+             self.set_event_loop(&event_loop, registered_domain_name, &webview_id);
+         }
+@@ -1572,6 +1616,12 @@ where
+                 self.handle_set_network_online_state(online);
+             },
+             EmbedderToConstellationMessage::StoreCacheToDisk(sender) => {
++                for (resource_threads, _) in self.partitions.running() {
++                    let (partition_sender, partition_receiver) =
++                        generic_channel::channel().expect("Failed to create generic channel!");
++                    resource_threads.store_cache_to_disk(partition_sender);
++                    let _ = partition_receiver.recv();
++                }
+                 self.public_resource_threads.store_cache_to_disk(sender);
+             },
+         }
+@@ -1773,8 +1823,12 @@ where
+                 {
+                     return warn!("Attempt to add channel name from an unexpected origin.");
+                 }
+-                self.broadcast_channels
+-                    .new_broadcast_channel_name_in_router(router_id, channel_name, origin);
++                let partition = self.partition_of_pipeline(source_pipeline_id);
++                self.broadcast_channels.new_broadcast_channel_name_in_router(
++                    router_id,
++                    channel_name,
++                    (origin, partition),
++                );
+             },
+             ScriptToConstellationMessage::RemoveBroadcastChannelNameInRouter(
+                 router_id,
+@@ -1787,8 +1841,12 @@ where
+                 {
+                     return warn!("Attempt to remove channel name from an unexpected origin.");
+                 }
+-                self.broadcast_channels
+-                    .remove_broadcast_channel_name_in_router(router_id, channel_name, origin);
++                let partition = self.partition_of_pipeline(source_pipeline_id);
++                self.broadcast_channels.remove_broadcast_channel_name_in_router(
++                    router_id,
++                    channel_name,
++                    (origin, partition),
++                );
+             },
+             ScriptToConstellationMessage::NewClientStorageConnection(origin, client) => {
+                 self.handle_new_client_storage_connection(source_pipeline_id, origin, client);
+@@ -1812,8 +1870,9 @@ where
+                         "Attempt to schedule broadcast from an origin not matching the origin of the msg."
+                     );
+                 }
++                let partition = self.partition_of_pipeline(source_pipeline_id);
+                 self.broadcast_channels
+-                    .schedule_broadcast(router_id, message);
++                    .schedule_broadcast(router_id, message, partition);
+             },
+             ScriptToConstellationMessage::PipelineExited => {
+                 self.handle_pipeline_exited(source_pipeline_id, PipelineExitSource::Constellation);
+@@ -2262,11 +2321,7 @@ where
+         let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+             return;
+         };
+-        let storage_threads = if pipeline.event_loop.is_private() {
+-            &self.private_storage_threads
+-        } else {
+-            &self.public_storage_threads
+-        };
++        let storage_threads = pipeline.event_loop.storage_threads();
+         if let Err(error) = generic_channel::GenericSend::send(
+             storage_threads,
+             ClientStorageThreadMessage::NewConnection {
+@@ -2309,18 +2364,11 @@ where
+         }
+         let origin = request.creation.init.origin.clone();
+         let is_private = pipeline.event_loop.is_private();
+-        let key = (origin.clone(), is_private);
+-        let resource_threads = if is_private {
+-            self.private_resource_threads.clone()
+-        } else {
+-            self.public_resource_threads.clone()
+-        };
++        let partition = pipeline.event_loop.partition().map(str::to_owned);
++        let key = (origin.clone(), is_private, partition);
++        let resource_threads = pipeline.event_loop.resource_threads().clone();
+         request.creation.init.resource_threads = resource_threads.clone();
+-        request.creation.init.storage_threads = if is_private {
+-            self.private_storage_threads.clone()
+-        } else {
+-            self.public_storage_threads.clone()
+-        };
++        request.creation.init.storage_threads = pipeline.event_loop.storage_threads().clone();
+         request.creation.init.script_to_constellation_chan = self.script_sender.clone();
+         request.creation.init.pipeline_id = pipeline_id;
+         request.creation.init.online = self.online;
+@@ -2988,6 +3036,11 @@ where
+                 continue;
+             }
+ 
++            // Storage is not shared between storage partitions.
++            if pipeline.event_loop.partition() != source_pipeline.event_loop.partition() {
++                continue;
++            }
++
+             // https://html.spec.whatwg.org/multipage/#concept-storage-broadcast
+             // "Step 3. Let remoteStorages be all Storage objects excluding storage whose:
+             // type is storage's type
+@@ -3117,6 +3170,11 @@ where
+ 
+         // At this point, there are no active pipelines,
+         // so we can safely block on other threads, without worrying about deadlock.
++        debug!("Exiting storage partition threads.");
++        for (resource_threads, storage_threads) in self.partitions.shut_down() {
++            exit_partition_threads(&resource_threads, &storage_threads);
++        }
++
+         // Channels to receive signals when threads are done exiting.
+         let (core_ipc_sender, core_ipc_receiver) =
+             generic_channel::oneshot().expect("Failed to create IPC channel!");
+@@ -3734,6 +3792,7 @@ where
+             webview_id,
+             viewport_details,
+             user_content_manager_id,
++            partition,
+         }: NewWebViewDetails,
+     ) {
+         let pipeline_id = PipelineId::new();
+@@ -3750,6 +3809,7 @@ where
+             browsing_context_id,
+             user_content_manager_id,
+         );
++        new_webview.partition = partition;
+         new_webview.add_pending_change(SessionHistoryChange {
+             webview_id,
+             browsing_context_id,
+@@ -4106,6 +4166,7 @@ where
+             webview_id: new_webview_id,
+             viewport_details,
+             user_content_manager_id,
++            ..
+         } = match webview_id_receiver.recv() {
+             Ok(Some(new_webview_details)) => new_webview_details,
+             Ok(None) | Err(_) => {
+@@ -4169,6 +4230,13 @@ where
+             user_content_manager_id,
+         );
+ 
++        // Auxiliary WebViews share the browsing context group, and with it the event
++        // loops, of their opener, so they must also share its storage partition.
++        new_webview.partition = self
++            .webviews
++            .get(&opener_webview_id)
++            .and_then(|webview| webview.partition.clone());
++
+         // Inherit the opener's theme, which is also what script does. This
+         // ensures that the two states are in sync.
+         let opener_theme = self
+@@ -6892,3 +6960,58 @@ where
+         }
+     }
+ }
++
++/// Ask the resource and storage threads of a storage partition to exit, and wait
++/// until they have saved their data.
++fn exit_partition_threads(resource_threads: &ResourceThreads, storage_threads: &StorageThreads) {
++    let (core_sender, core_receiver) =
++        generic_channel::oneshot().expect("Failed to create IPC channel!");
++    let (client_storage_sender, client_storage_receiver) =
++        generic_channel::channel().expect("Failed to create generic channel!");
++    let (cache_storage_sender, cache_storage_receiver) =
++        generic_channel::channel().expect("Failed to create generic channel!");
++    let (indexeddb_sender, indexeddb_receiver) =
++        generic_channel::channel().expect("Failed to create generic channel!");
++    let (web_storage_sender, web_storage_receiver) =
++        generic_channel::channel().expect("Failed to create generic channel!");
++
++    let core_sent = resource_threads
++        .send(net_traits::CoreResourceMsg::Exit(core_sender))
++        .is_ok();
++    let client_storage_sent = generic_channel::GenericSend::send(
++        storage_threads,
++        ClientStorageThreadMessage::Exit(client_storage_sender),
++    )
++    .is_ok();
++    let cache_storage_sent = generic_channel::GenericSend::send(
++        storage_threads,
++        CacheStorageThreadMessage::Exit(cache_storage_sender),
++    )
++    .is_ok();
++    let indexeddb_sent = storage_threads
++        .send(IndexedDBThreadMsg::Sync(SyncOperation::Exit(
++            indexeddb_sender,
++        )))
++        .is_ok();
++    let web_storage_sent = generic_channel::GenericSend::send(
++        storage_threads,
++        WebStorageThreadMsg::Exit(web_storage_sender),
++    )
++    .is_ok();
++
++    if core_sent && core_receiver.recv().is_err() {
++        warn!("Exit partition resource thread failed");
++    }
++    if client_storage_sent && client_storage_receiver.recv().is_err() {
++        warn!("Exit partition client storage thread failed");
++    }
++    if cache_storage_sent && cache_storage_receiver.recv().is_err() {
++        warn!("Exit partition cache storage thread failed");
++    }
++    if indexeddb_sent && indexeddb_receiver.recv().is_err() {
++        warn!("Exit partition indexeddb thread failed");
++    }
++    if web_storage_sent && web_storage_receiver.recv().is_err() {
++        warn!("Exit partition web storage thread failed");
++    }
++}
+diff --git a/components/constellation/constellation_webview.rs b/components/constellation/constellation_webview.rs
+index baaa3e4bb..e08f18005 100644
+--- a/components/constellation/constellation_webview.rs
++++ b/components/constellation/constellation_webview.rs
+@@ -103,6 +103,10 @@ pub(crate) struct ConstellationWebView {
+     /// ready to take place, at which point the Constellation informs the renderer that it
+     /// can start the process of taking the screenshot.
+     screenshot_readiness_requests: Vec<ScreenshotReadinessRequest>,
++
++    /// The storage partition of this `WebView`, `None` for the default partition.
++    /// Auxiliary `WebView`s share their opener's partition.
++    pub partition: Option<String>,
+ }
+ 
+ impl ConstellationWebView {
+@@ -130,6 +134,7 @@ impl ConstellationWebView {
+             has_system_focus: true,
+             accessibility_active: false,
+             screenshot_readiness_requests: Default::default(),
++            partition: None,
+         }
+     }
+ 
+diff --git a/components/constellation/event_loop.rs b/components/constellation/event_loop.rs
+index 10771bf49..3857ccfbc 100644
+--- a/components/constellation/event_loop.rs
++++ b/components/constellation/event_loop.rs
+@@ -16,6 +16,7 @@ use embedder_traits::resources::ResourceBytes;
+ use layout_api::ScriptThreadFactory;
+ use log::error;
+ use media::WindowGLContext;
++use net_traits::ResourceThreads;
+ use script_traits::{InitialScriptState, ScriptThreadMessage};
+ use serde::{Deserialize, Serialize};
+ use servo_base::generic_channel::{GenericReceiver, GenericSender, SendError};
+@@ -25,6 +26,7 @@ use servo_config::opts::{self, Opts};
+ #[cfg(feature = "multiprocess")]
+ use servo_config::prefs::{self, Preferences};
+ use servo_constellation_traits::ServiceWorkerManagerFactory;
++use storage_traits::StorageThreads;
+ 
+ use crate::Constellation;
+ 
+@@ -33,6 +35,12 @@ pub struct EventLoop {
+     script_chan: GenericSender<ScriptThreadMessage>,
+     id: ScriptEventLoopId,
+     is_private: bool,
++    /// The storage partition of the pipelines in this event loop, `None` for the default one.
++    partition: Option<String>,
++    /// The resource threads used by this event loop.
++    resource_threads: ResourceThreads,
++    /// The storage threads used by this event loop.
++    storage_threads: StorageThreads,
+     /// When running in another process, this is an `IpcSender` to the BackgroundHangMonitor
+     /// on the other side of the process boundary. When running in the same process, the
+     /// BackgroundHangMonitor is shared among all [`EventLoop`]s so this will be `None`.
+@@ -54,6 +62,7 @@ impl EventLoop {
+     pub(crate) fn spawn<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
+         constellation: &mut Constellation<STF, SWF>,
+         is_private: bool,
++        partition: Option<String>,
+     ) -> Result<Rc<Self>, SendError> {
+         let (script_chan, script_port) =
+             servo_base::generic_channel::channel().expect("Pipeline script chan");
+@@ -62,16 +71,8 @@ impl EventLoop {
+         let eventloop_waker = constellation.embedder_proxy.event_loop_waker.clone();
+         let script_to_embedder_sender = ScriptToEmbedderChan::new(embedder_chan, eventloop_waker);
+ 
+-        let resource_threads = if is_private {
+-            constellation.private_resource_threads.clone()
+-        } else {
+-            constellation.public_resource_threads.clone()
+-        };
+-        let storage_threads = if is_private {
+-            constellation.private_storage_threads.clone()
+-        } else {
+-            constellation.public_storage_threads.clone()
+-        };
++        let (resource_threads, storage_threads) =
++            constellation.resource_and_storage_threads(is_private, partition.as_deref())?;
+ 
+         let event_loop_id = ScriptEventLoopId::new();
+         let initial_script_state = InitialScriptState {
+@@ -105,13 +106,14 @@ impl EventLoop {
+         };
+ 
+         #[cfg(feature = "multiprocess")]
+-        let event_loop = if opts::get().multiprocess {
++        let mut event_loop = if opts::get().multiprocess {
+             Self::spawn_in_process(constellation, initial_script_state, is_private)?
+         } else {
+             Self::spawn_in_thread(constellation, initial_script_state, is_private)
+         };
+         #[cfg(not(feature = "multiprocess"))]
+-        let event_loop = Self::spawn_in_thread(constellation, initial_script_state, is_private);
++        let mut event_loop = Self::spawn_in_thread(constellation, initial_script_state, is_private);
++        event_loop.partition = partition;
+ 
+         let event_loop = Rc::new(event_loop);
+         constellation.add_event_loop(&event_loop);
+@@ -125,6 +127,8 @@ impl EventLoop {
+     ) -> Self {
+         let script_chan = initial_script_state.constellation_to_script_sender.clone();
+         let id = initial_script_state.id;
++        let resource_threads = initial_script_state.resource_threads.clone();
++        let storage_threads = initial_script_state.storage_threads.clone();
+         let background_hang_monitor_register = constellation
+             .background_monitor_register
+             .clone()
+@@ -141,6 +145,9 @@ impl EventLoop {
+             script_chan,
+             id,
+             is_private,
++            partition: None,
++            resource_threads,
++            storage_threads,
+             background_hang_monitor_sender: None,
+             dont_send_or_sync: PhantomData,
+         }
+@@ -154,6 +161,8 @@ impl EventLoop {
+     ) -> Result<Self, SendError> {
+         let script_chan = initial_script_state.constellation_to_script_sender.clone();
+         let id = initial_script_state.id;
++        let resource_threads = initial_script_state.resource_threads.clone();
++        let storage_threads = initial_script_state.storage_threads.clone();
+ 
+         let (background_hand_monitor_sender, backgrond_hand_monitor_receiver) =
+             servo_base::generic_channel::channel().expect("Sampler chan");
+@@ -181,6 +190,9 @@ impl EventLoop {
+             script_chan,
+             id,
+             is_private,
++            partition: None,
++            resource_threads,
++            storage_threads,
+             background_hang_monitor_sender: Some(background_hand_monitor_sender),
+             dont_send_or_sync: PhantomData,
+         })
+@@ -194,6 +206,18 @@ impl EventLoop {
+         self.is_private
+     }
+ 
++    pub(crate) fn partition(&self) -> Option<&str> {
++        self.partition.as_deref()
++    }
++
++    pub(crate) fn resource_threads(&self) -> &ResourceThreads {
++        &self.resource_threads
++    }
++
++    pub(crate) fn storage_threads(&self) -> &StorageThreads {
++        &self.storage_threads
++    }
++
+     /// Send a message to the event loop.
+     pub fn send(&self, msg: ScriptThreadMessage) -> Result<(), SendError> {
+         self.script_chan.send(msg)
+diff --git a/components/constellation/lib.rs b/components/constellation/lib.rs
+index 77cbafb7b..1fdfe6a2a 100644
+--- a/components/constellation/lib.rs
++++ b/components/constellation/lib.rs
+@@ -16,6 +16,7 @@ mod constellation_webview;
+ mod embedder;
+ mod event_loop;
+ mod logging;
++mod partitions;
+ mod pipeline;
+ #[cfg(feature = "multiprocess")]
+ mod process_manager;
+@@ -32,5 +33,9 @@ pub use crate::event_loop::EventLoop;
+ #[cfg(feature = "multiprocess")]
+ pub use crate::event_loop::NewScriptEventLoopProcessInfo;
+ pub use crate::logging::{FromEmbedderLogger, FromScriptLogger};
++pub use crate::partitions::{
++    PARTITIONS_DIRECTORY, PartitionThreadsFactory, StoragePartitions, normalize_partition_key,
++    partition_directory_name,
++};
+ #[cfg(feature = "multiprocess")]
+ pub use crate::sandboxing::{UnprivilegedContent, content_process_sandbox_profile};
+diff --git a/components/constellation/partitions.rs b/components/constellation/partitions.rs
+new file mode 100644
+index 000000000..0a6b5eca9
+--- /dev/null
++++ b/components/constellation/partitions.rs
+@@ -0,0 +1,165 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Storage partitions. A `WebView` can be assigned a partition key, and every
++//! partition gets its own resource threads (cookies, HTTP cache, HSTS and auth
++//! caches) and storage threads (web storage, IndexedDB, Cache API), so that
++//! WebViews in different partitions do not share any site data. The default
++//! partition (no key) uses the regular public threads.
++
++use std::collections::HashMap;
++use std::path::{Path, PathBuf};
++use std::sync::Mutex;
++
++use net_traits::ResourceThreads;
++use storage_traits::StorageThreads;
++
++/// Creates the threads of a partition, given its key and the name of its directory.
++pub type PartitionThreadsFactory =
++    Box<dyn Fn(&str, &str) -> (ResourceThreads, StorageThreads) + Send>;
++
++/// The name of the subdirectory (of the storage and cache directories) that holds
++/// the data of all non-default partitions.
++pub const PARTITIONS_DIRECTORY: &str = "partitions";
++
++/// The set of storage partitions known to a `Servo` instance.
++pub struct StoragePartitions {
++    storage_directory: Option<PathBuf>,
++    state: Mutex<PartitionsState>,
++}
++
++struct PartitionsState {
++    factory: PartitionThreadsFactory,
++    threads: HashMap<String, (ResourceThreads, StorageThreads)>,
++    shut_down: bool,
++}
++
++impl StoragePartitions {
++    /// Create a new set of partitions. `storage_directory` is the persistent storage
++    /// directory, if any, and is used to find partitions that have data on disk.
++    pub fn new(factory: PartitionThreadsFactory, storage_directory: Option<PathBuf>) -> Self {
++        Self {
++            storage_directory,
++            state: Mutex::new(PartitionsState {
++                factory,
++                threads: HashMap::new(),
++                shut_down: false,
++            }),
++        }
++    }
++
++    /// Return the threads of the given partition, starting them if needed. Returns
++    /// `None` once the partitions have been shut down.
++    pub fn threads_for(&self, key: &str) -> Option<(ResourceThreads, StorageThreads)> {
++        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
++        if state.shut_down {
++            return None;
++        }
++        if let Some(threads) = state.threads.get(key) {
++            return Some(threads.clone());
++        }
++        let threads = (state.factory)(key, &partition_directory_name(key));
++        state.threads.insert(key.to_owned(), threads.clone());
++        Some(threads)
++    }
++
++    /// The threads of all partitions that are currently running.
++    pub fn running(&self) -> Vec<(ResourceThreads, StorageThreads)> {
++        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
++        state.threads.values().cloned().collect()
++    }
++
++    /// The keys of all partitions that are running or have data on disk.
++    pub fn known_keys(&self) -> Vec<String> {
++        let mut keys: Vec<String> = {
++            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
++            state.threads.keys().cloned().collect()
++        };
++        if let Some(directory) = &self.storage_directory {
++            keys.extend(partitions_on_disk(directory));
++        }
++        keys.sort();
++        keys.dedup();
++        keys
++    }
++
++    /// Stop handing out threads and return the threads of all running partitions,
++    /// so that they can be asked to exit.
++    pub fn shut_down(&self) -> Vec<(ResourceThreads, StorageThreads)> {
++        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
++        state.shut_down = true;
++        state.threads.drain().map(|(_, threads)| threads).collect()
++    }
++}
++
++/// An empty key is the default partition.
++pub fn normalize_partition_key(key: Option<String>) -> Option<String> {
++    key.filter(|key| !key.is_empty())
++}
++
++/// Encode a partition key into a directory name: ASCII letters, digits, `-` and `_`
++/// are kept and every other byte is written as `%XX`.
++pub fn partition_directory_name(key: &str) -> String {
++    let mut name = String::with_capacity(key.len());
++    for byte in key.bytes() {
++        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
++            name.push(byte as char);
++        } else {
++            name.push_str(&format!("%{byte:02X}"));
++        }
++    }
++    name
++}
++
++fn partition_key_from_directory_name(name: &str) -> Option<String> {
++    let bytes = name.as_bytes();
++    let mut key = Vec::with_capacity(bytes.len());
++    let mut index = 0;
++    while index < bytes.len() {
++        if bytes[index] == b'%' {
++            let hex = name.get(index + 1..index + 3)?;
++            key.push(u8::from_str_radix(hex, 16).ok()?);
++            index += 3;
++        } else {
++            key.push(bytes[index]);
++            index += 1;
++        }
++    }
++    let key = String::from_utf8(key).ok()?;
++    (!key.is_empty() && partition_directory_name(&key) == name).then_some(key)
++}
++
++fn partitions_on_disk(storage_directory: &Path) -> Vec<String> {
++    let Ok(entries) = std::fs::read_dir(storage_directory.join(PARTITIONS_DIRECTORY)) else {
++        return Vec::new();
++    };
++    entries
++        .filter_map(Result::ok)
++        .filter(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_dir()))
++        .filter_map(|entry| partition_key_from_directory_name(entry.file_name().to_str()?))
++        .collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn directory_names_round_trip() {
++        for key in ["firefox-container-2", "a b/c", "..", "Ünïcode", "x%41"] {
++            let name = partition_directory_name(key);
++            assert!(!name.contains('/') && !name.contains('.'));
++            assert_eq!(
++                partition_key_from_directory_name(&name).as_deref(),
++                Some(key)
++            );
++        }
++        assert_eq!(
++            partition_directory_name("firefox-container-2"),
++            "firefox-container-2"
++        );
++        assert_eq!(partition_key_from_directory_name("bad%4"), None);
++        assert_eq!(partition_key_from_directory_name("%61"), None);
++    }
++}
 diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
-index 69c82946c..3dcd629e6 100644
+index 69c82946c..689e2f081 100644
 --- a/components/net/fetch/methods.rs
 +++ b/components/net/fetch/methods.rs
 @@ -329,6 +329,9 @@ pub(crate) fn convert_request_to_csp_request(request: &Request) -> Option<csp::R
@@ -31,6 +743,194 @@ index 69c82946c..3dcd629e6 100644
  
      let mut response = match response {
          Some(response) => response,
+@@ -607,6 +610,8 @@ pub async fn main_fetch(
+             else if (same_origin && request.response_tainting == ResponseTainting::Basic) ||
+                 // request's current URL's scheme is "data"
+                 current_scheme == "data" ||
++                // Mimir extension pages read cross-origin responses the way extensions do in other browsers.
++                matches!(&request.origin, net_traits::request::Origin::Origin(servo_url::ImmutableOrigin::Tuple(scheme, ..)) if scheme == "mimir-ext") ||
+                 // Note: Although it is not part of the specification, we make an exception here
+                 // for custom protocols that are explicitly marked as active for fetch.
+                 context.protocols.is_fetchable(current_scheme) ||
+diff --git a/components/net/header_hooks.rs b/components/net/header_hooks.rs
+new file mode 100644
+index 000000000..89044b56c
+--- /dev/null
++++ b/components/net/header_hooks.rs
+@@ -0,0 +1,120 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Embedder hooks that can rewrite HTTP request headers right before a request
++//! is sent on the network, and response headers as soon as they arrive.
++
++use std::sync::OnceLock;
++
++use http::{HeaderMap, Method};
++use net_traits::request::{Destination, Origin, Referrer, Request, RequestMode};
++use servo_base::id::WebViewId;
++use servo_url::ServoUrl;
++
++/// Information about the request a header hook is called for.
++#[derive(Debug)]
++pub struct HeaderHookInfo<'a> {
++    /// The URL of the current hop (after redirects).
++    pub url: &'a ServoUrl,
++    /// The request method.
++    pub method: &'a Method,
++    /// The request destination (resource kind).
++    pub destination: Destination,
++    /// True for navigation requests (top-level documents and frames).
++    pub is_navigation: bool,
++    /// True for top-level document navigations.
++    pub is_main_frame: bool,
++    /// True for CORS preflight (`OPTIONS`) requests sent by the fetch algorithm.
++    pub is_preflight: bool,
++    /// True for the WebSocket opening handshake.
++    pub is_websocket: bool,
++    /// ASCII serialization of the request origin, if it is known.
++    pub initiator: Option<String>,
++    /// The referrer URL, if any.
++    pub referrer: Option<&'a ServoUrl>,
++    /// The webview the request belongs to, if known.
++    pub webview_id: Option<WebViewId>,
++    /// The response status code; `None` for the request hook.
++    pub status: Option<u16>,
++}
++
++pub type HeaderHook = Box<dyn Fn(&HeaderHookInfo, &mut HeaderMap) + Send + Sync>;
++
++static REQUEST_HEADER_HOOK: OnceLock<HeaderHook> = OnceLock::new();
++static RESPONSE_HEADER_HOOK: OnceLock<HeaderHook> = OnceLock::new();
++
++/// Install the request header hook. Can only be set once; returns false if a
++/// hook was already installed.
++pub fn set_request_header_hook(hook: HeaderHook) -> bool {
++    REQUEST_HEADER_HOOK.set(hook).is_ok()
++}
++
++/// Install the response header hook. Can only be set once; returns false if a
++/// hook was already installed.
++pub fn set_response_header_hook(hook: HeaderHook) -> bool {
++    RESPONSE_HEADER_HOOK.set(hook).is_ok()
++}
++
++/// Preflights are recognised by `Access-Control-Request-Method`, which is a
++/// forbidden request header that content cannot set itself.
++fn is_preflight(request: &Request) -> bool {
++    request.method == Method::OPTIONS &&
++        request
++            .headers
++            .contains_key(http::header::ACCESS_CONTROL_REQUEST_METHOD)
++}
++
++fn hook_info<'a>(
++    request: &'a Request,
++    url: &'a ServoUrl,
++    is_preflight: bool,
++    status: Option<u16>,
++) -> HeaderHookInfo<'a> {
++    let is_navigation = request.mode == RequestMode::Navigate;
++    let initiator = match &request.origin {
++        Origin::Origin(origin) => Some(origin.ascii_serialization().into_owned()),
++        Origin::Client => None,
++    };
++    let referrer = match &request.referrer {
++        Referrer::NoReferrer => None,
++        Referrer::Client(url) | Referrer::ReferrerUrl(url) => Some(url),
++    };
++    HeaderHookInfo {
++        url,
++        method: &request.method,
++        destination: request.destination,
++        is_navigation,
++        is_main_frame: is_navigation && request.destination == Destination::Document,
++        is_preflight,
++        is_websocket: matches!(request.mode, RequestMode::WebSocket { .. }),
++        initiator,
++        referrer,
++        webview_id: request.target_webview_id,
++        status,
++    }
++}
++
++/// Run the request header hook, if any, on `request.headers`.
++pub(crate) fn apply_request_header_hook(request: &mut Request) {
++    let Some(hook) = REQUEST_HEADER_HOOK.get() else {
++        return;
++    };
++    let url = request.current_url();
++    let is_preflight = is_preflight(request);
++    let mut headers = std::mem::take(&mut request.headers);
++    hook(&hook_info(request, &url, is_preflight, None), &mut headers);
++    request.headers = headers;
++}
++
++/// Run the response header hook, if any, on `headers` received for `request`.
++pub(crate) fn apply_response_header_hook(request: &Request, status: u16, headers: &mut HeaderMap) {
++    let Some(hook) = RESPONSE_HEADER_HOOK.get() else {
++        return;
++    };
++    let url = request.current_url();
++    hook(
++        &hook_info(request, &url, is_preflight(request), Some(status)),
++        headers,
++    );
++}
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index f35fc8df6..f2b3c56cb 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -100,6 +100,7 @@ use crate::devtools::{
+ };
+ use crate::embedder::NetToEmbedderMsg;
+ use crate::fetch::cors_cache::CorsCache;
++use crate::header_hooks::{apply_request_header_hook, apply_response_header_hook};
+ use crate::fetch::fetch_params::FetchParams;
+ use crate::fetch::headers::{SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUser};
+ use crate::fetch::methods::{
+@@ -2235,6 +2236,9 @@ async fn http_network_fetch(
+         let _ = fetch_terminated_sender.send(false);
+     }
+ 
++    // Let the embedder rewrite the final request headers before they go on the network.
++    apply_request_header_hook(request);
++
+     // Step 6. Let newConnection be "yes" if forceNewConnection is true; otherwise "no".
+ 
+     // Step 7. Switch on request’s mode:
+@@ -2301,10 +2305,17 @@ async fn http_network_fetch(
+             );
+ 
+             // This will only get the headers, the body is read later
+-            let (response_stream, msg) = match response_future.await {
++            let (mut response_stream, msg) = match response_future.await {
+                 Ok(wrapped_response) => wrapped_response,
+                 Err(error) => return Response::network_error(error),
+             };
++            // Let the embedder rewrite the response headers before anything acts on them.
++            let status = response_stream.status().as_u16();
++            apply_response_header_hook(
++                &fetch_params.request,
++                status,
++                response_stream.headers_mut(),
++            );
+             (response_stream, msg)
+         },
+     };
+diff --git a/components/net/lib.rs b/components/net/lib.rs
+index c5ca178e8..1f64debf5 100644
+--- a/components/net/lib.rs
++++ b/components/net/lib.rs
+@@ -12,6 +12,7 @@ mod decoder;
+ mod devtools;
+ mod disk_cache;
+ pub mod embedder;
++pub mod header_hooks;
+ pub mod filemanager_thread;
+ mod hosts;
+ pub mod hsts;
 diff --git a/components/net/protocols/mod.rs b/components/net/protocols/mod.rs
 index fbc2d68fa..5b642b043 100644
 --- a/components/net/protocols/mod.rs
@@ -123,6 +1023,138 @@ index fbc2d68fa..5b642b043 100644
              self.handlers.entry(scheme).or_insert(handler);
          }
      }
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index 3b7f676d6..d4e5380f9 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -126,6 +126,46 @@ pub fn new_resource_threads(
+     )
+ }
+ 
++/// Create the resource threads of a storage partition. The partition has its own cookie
++/// jar, HSTS list and auth cache, saved in `storage_directory` on exit, and its own HTTP
++/// cache, stored in `cache_directory`. `label` must be unique for each partition.
++#[expect(clippy::too_many_arguments)]
++pub fn new_partition_resource_threads(
++    devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
++    time_profiler_chan: ProfilerChan,
++    mem_profiler_chan: MemProfilerChan,
++    embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
++    storage_directory: PathBuf,
++    cache_directory: PathBuf,
++    certificate_path: Option<String>,
++    ignore_certificate_errors: bool,
++    protocols: Arc<ProtocolRegistry>,
++    label: &str,
++) -> ResourceThreads {
++    let _ = std::fs::create_dir_all(&storage_directory);
++    let _ = std::fs::create_dir_all(&cache_directory);
++    let ca_certificates = certificate_path
++        .and_then(|path| {
++            Some(CACertificates::Override(
++                load_root_cert_store_from_file(path).ok()?,
++            ))
++        })
++        .unwrap_or_default();
++    let (public_core, _) = new_core_resource_thread_with_reporter(
++        devtools_sender,
++        time_profiler_chan,
++        mem_profiler_chan,
++        embedder_proxy,
++        storage_directory,
++        cache_directory,
++        ca_certificates,
++        ignore_certificate_errors,
++        protocols,
++        format!("network-cache-reporter-{label}"),
++    );
++    ResourceThreads::new(public_core)
++}
++
+ /// Create a CoreResourceThread
+ #[expect(clippy::too_many_arguments)]
+ pub fn new_core_resource_thread(
+@@ -138,6 +178,33 @@ pub fn new_core_resource_thread(
+     ca_certificates: CACertificates<'static>,
+     ignore_certificate_errors: bool,
+     protocols: Arc<ProtocolRegistry>,
++) -> (CoreResourceThread, CoreResourceThread) {
++    new_core_resource_thread_with_reporter(
++        devtools_sender,
++        time_profiler_chan,
++        mem_profiler_chan,
++        embedder_proxy,
++        storage_directory,
++        cache_directory,
++        ca_certificates,
++        ignore_certificate_errors,
++        protocols,
++        String::from("network-cache-reporter"),
++    )
++}
++
++#[expect(clippy::too_many_arguments)]
++fn new_core_resource_thread_with_reporter(
++    devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
++    time_profiler_chan: ProfilerChan,
++    mem_profiler_chan: MemProfilerChan,
++    embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
++    storage_directory: PathBuf,
++    cache_directory: PathBuf,
++    ca_certificates: CACertificates<'static>,
++    ignore_certificate_errors: bool,
++    protocols: Arc<ProtocolRegistry>,
++    reporter_name: String,
+ ) -> (CoreResourceThread, CoreResourceThread) {
+     let (public_setup_chan, public_setup_port) = generic_channel::channel().unwrap();
+     let (private_setup_chan, private_setup_port) = generic_channel::channel().unwrap();
+@@ -183,7 +250,7 @@ pub fn new_core_resource_thread(
+                         cache_directory,
+                     )
+                 },
+-                String::from("network-cache-reporter"),
++                reporter_name,
+                 report_chan,
+                 CoreResourceMsg::CollectMemoryReport,
+             );
+diff --git a/components/net/websocket_loader.rs b/components/net/websocket_loader.rs
+index 909c98f80..cfceea24b 100644
+--- a/components/net/websocket_loader.rs
++++ b/components/net/websocket_loader.rs
+@@ -40,6 +40,7 @@ use tungstenite::{ClientRequestBuilder, Message};
+ use crate::async_runtime::spawn_task;
+ use crate::connector::TlsConfig;
+ use crate::cookie::ServoCookie;
++use crate::header_hooks::apply_response_header_hook;
+ use crate::hosts::replace_host;
+ use crate::http_loader::HttpState;
+ 
+@@ -368,6 +369,11 @@ pub(crate) async fn start_websocket(
+         result = connection => result?,
+     };
+ 
++    // Let the embedder rewrite the handshake response headers before they are processed.
++    let mut response = response;
++    let status = response.status().as_u16();
++    apply_response_header_hook(client, status, response.headers_mut());
++
+     let protocol_in_use = process_ws_response(&http_state, &response, &url, protocols)?;
+ 
+     if !initiated_close.load(Ordering::SeqCst) {
+diff --git a/components/script/dom/navigator/navigatorinfo.rs b/components/script/dom/navigator/navigatorinfo.rs
+index df2b4b466..488ba305f 100644
+--- a/components/script/dom/navigator/navigatorinfo.rs
++++ b/components/script/dom/navigator/navigatorinfo.rs
+@@ -70,7 +70,8 @@ pub(crate) fn UserAgent(user_agent: &str) -> DOMString {
+ 
+ #[expect(non_snake_case)]
+ pub(crate) fn AppVersion() -> DOMString {
+-    DOMString::from_static("4.0")
++    // Matches other engines; "4.0" sends some scripts down legacy Netscape 4 paths.
++    DOMString::from_static("5.0 (X11)")
+ }
+ 
+ #[expect(non_snake_case)]
 diff --git a/components/script/dom/security/csp.rs b/components/script/dom/security/csp.rs
 index 1ee0c47ae..ddebf426f 100644
 --- a/components/script/dom/security/csp.rs
@@ -147,6 +1179,21 @@ index 1ee0c47ae..ddebf426f 100644
 +pub(crate) fn called_from_embedder_script(cx: &JSContext) -> bool {
 +    describe_scripted_caller(cx).is_ok_and(|caller| caller.filename.starts_with(EMBEDDER_SCRIPT_PREFIX))
 +}
+diff --git a/components/script/dom/url/urlhelper.rs b/components/script/dom/url/urlhelper.rs
+index 12dc8ee60..f8b415c6f 100644
+--- a/components/script/dom/url/urlhelper.rs
++++ b/components/script/dom/url/urlhelper.rs
+@@ -15,6 +15,10 @@ pub(crate) struct UrlHelper;
+ #[expect(non_snake_case)]
+ impl UrlHelper {
+     pub(crate) fn Origin(url: &ServoUrl) -> USVString {
++        // Mimir extension pages report their tuple origin instead of "null".
++        if url.scheme() == "mimir-ext" {
++            return USVString(url.origin().ascii_serialization().into_owned());
++        }
+         USVString(quirks::origin(url.as_url()))
+     }
+     pub(crate) fn Href(url: &ServoUrl) -> USVString {
 diff --git a/components/script/dom/xmlhttprequest/xmlhttprequest.rs b/components/script/dom/xmlhttprequest/xmlhttprequest.rs
 index 27ac6b460..f3d970827 100644
 --- a/components/script/dom/xmlhttprequest/xmlhttprequest.rs
@@ -197,25 +1244,898 @@ index 018be2cdd..37d83a3c3 100644
              match runtime_code {
                  RuntimeCode::JS => {
                      let parameter_strings = unsafe { Handle::from_raw(parameter_strings) };
+diff --git a/components/script/scripting/script_execution.rs b/components/script/scripting/script_execution.rs
+index eb6808de4..9e451c9ad 100644
+--- a/components/script/scripting/script_execution.rs
++++ b/components/script/scripting/script_execution.rs
+@@ -12,15 +12,15 @@ use js::context::JSContext;
+ use js::gc::Handle;
+ use js::jsapi::{
+     ExceptionStackBehavior, HadFrontendErrors, Heap, JSObject, JSScript, ModuleErrorBehaviour,
+-    SetScriptPrivate,
++    PromiseState, SetScriptPrivate,
+ };
+ use js::jsval::{JSVal, PrivateValue, UndefinedValue};
+ use js::offthread::CompilationResult;
+ use js::panic::maybe_resume_unwind;
+ use js::rust::wrappers2::{
+     Compile1, ConvertFrontendErrorsToRuntimeErrors, InstantiateGlobalStencil,
+-    JS_ClearPendingException, JS_ExecuteScript, JS_GetScriptPrivate, ModuleEvaluate,
+-    ThrowOnModuleEvaluationFailure,
++    GetPromiseState, JS_ClearPendingException, JS_ExecuteScript, JS_GetScriptPrivate,
++    ModuleEvaluate, ThrowOnModuleEvaluationFailure,
+ };
+ use js::rust::{
+     CompileOptionsWrapper, HandleValue, MutableHandleValue, transform_str_to_source_text,
+@@ -380,6 +380,15 @@ impl GlobalScope {
+             // Step 8. If preventErrorReporting is false, then upon rejection of evaluationPromise
+             // with reason, report an exception given by reason for script's settings object's
+             // global object.
++            //
++            // A module that uses top-level await leaves the promise pending here. Checking it
++            // synchronously would report a bogus exception, so a later rejection is left to the
++            // unhandled rejection tracking instead.
++            if !evaluation_promise.get().is_null() &&
++                unsafe { GetPromiseState(evaluation_promise.handle()) } == PromiseState::Pending
++            {
++                return;
++            }
+             let throw_result = unsafe {
+                 ThrowOnModuleEvaluationFailure(
+                     cx,
 diff --git a/components/servo/lib.rs b/components/servo/lib.rs
-index feffa35fe..0c9e8443a 100644
+index feffa35fe..c9e8feb81 100644
 --- a/components/servo/lib.rs
 +++ b/components/servo/lib.rs
-@@ -143,11 +143,13 @@ pub mod webxr {
+@@ -143,11 +143,18 @@ pub mod webxr {
  pub mod protocol_handler {
      pub use net::fetch::methods::{DoneChannel, FetchContext};
      pub use net::filemanager_thread::FILE_CHUNK_SIZE;
 -    pub use net::protocols::{ProtocolHandler, ProtocolRegistry};
++    pub use net::header_hooks::{
++        HeaderHook, HeaderHookInfo, set_request_header_hook, set_response_header_hook,
++    };
++    pub use http::HeaderMap;
 +    pub use net::protocols::{ProtocolHandler, ProtocolRegistry, request_body_bytes};
      pub use net_traits::filemanager_thread::RelativePos;
      pub use net_traits::http_status::HttpStatus;
      pub use net_traits::request::Request;
      pub use net_traits::response::{Response, ResponseBody};
 +    pub use net_traits::request::Destination;
++    pub use net_traits::request::Origin as RequestOrigin;
 +    pub use servo_url::ServoUrl;
      pub use net_traits::{NetworkError, ResourceFetchTiming};
  
      pub use crate::webview_delegate::ProtocolHandlerRegistration;
+diff --git a/components/servo/network_manager.rs b/components/servo/network_manager.rs
+index 8d9d00d4c..a751579ea 100644
+--- a/components/servo/network_manager.rs
++++ b/components/servo/network_manager.rs
+@@ -3,9 +3,11 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::collections::HashSet;
++use std::sync::Arc;
+ 
+ use net_traits::ResourceThreads;
+ use servo_base::generic_channel;
++use servo_constellation::StoragePartitions;
+ use servo_constellation_traits::EmbedderToConstellationMessage;
+ 
+ use crate::proxies::ConstellationProxy;
+@@ -33,6 +35,7 @@ impl CacheEntry {
+ pub struct NetworkManager {
+     public_resource_threads: ResourceThreads,
+     private_resource_threads: ResourceThreads,
++    partitions: Arc<StoragePartitions>,
+     constellation_proxy: ConstellationProxy,
+ }
+ 
+@@ -40,11 +43,13 @@ impl NetworkManager {
+     pub(crate) fn new(
+         public_resource_threads: ResourceThreads,
+         private_resource_threads: ResourceThreads,
++        partitions: Arc<StoragePartitions>,
+         constellation_proxy: ConstellationProxy,
+     ) -> Self {
+         Self {
+             public_resource_threads,
+             private_resource_threads,
++            partitions,
+             constellation_proxy,
+         }
+     }
+@@ -55,17 +60,24 @@ impl NetworkManager {
+     /// (URL) for which the networking layer currently maintains cached
+     /// responses.
+     ///
+-    /// Both public and private browsing contexts are included in the result.
++    /// Public and private browsing contexts and running storage partitions are
++    /// included in the result.
+     ///
+     /// Note: The networking layer currently only implements an in-memory HTTP
+     /// cache. Support for an on-disk cache is under development.
+     pub fn cache_entries(&self) -> Vec<CacheEntry> {
+         let public_entries = self.public_resource_threads.cache_entries();
+         let private_entries = self.private_resource_threads.cache_entries();
++        let partition_entries = self
++            .partitions
++            .running()
++            .into_iter()
++            .flat_map(|(resource_threads, _)| resource_threads.cache_entries());
+ 
+         let unique_keys: HashSet<String> = public_entries
+             .into_iter()
+             .chain(private_entries)
++            .chain(partition_entries)
+             .map(|entry| entry.key)
+             .collect();
+ 
+@@ -75,13 +87,19 @@ impl NetworkManager {
+     /// Clears the network (HTTP) cache.
+     ///
+     /// This removes all cached network responses maintained by the networking
+-    /// layer for both public and private browsing contexts.
++    /// layer for public and private browsing contexts and all storage partitions,
++    /// including partitions that are not running but have a cache on disk.
+     ///
+     /// Note: The networking layer currently only implements an in-memory HTTP
+     /// cache. Support for an on-disk cache is under development.
+     pub fn clear_cache(&self) {
+         self.public_resource_threads.clear_cache();
+         self.private_resource_threads.clear_cache();
++        for partition in self.partitions.known_keys() {
++            if let Some((resource_threads, _)) = self.partitions.threads_for(&partition) {
++                resource_threads.clear_cache();
++            }
++        }
+     }
+ 
+     /// Set the network online state. This controls the value of [`navigator.onLine`]
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index ed82c7cf5..88e4ffd73 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -37,7 +37,7 @@ use net::embedder::NetToEmbedderMsg;
+ #[cfg(feature = "multiprocess")]
+ use net::image_cache::ImageCacheFactoryImpl;
+ use net::protocols::ProtocolRegistry;
+-use net::resource_thread::new_resource_threads;
++use net::resource_thread::{new_partition_resource_threads, new_resource_threads};
+ #[cfg(feature = "multiprocess")]
+ use net_traits::FetchThread;
+ use net_traits::ResourceThreads;
+@@ -84,6 +84,7 @@ use servo_constellation::UnprivilegedContent;
+ use servo_constellation::content_process_sandbox_profile;
+ use servo_constellation::{
+     Constellation, ConstellationToEmbedderMsg, FromEmbedderLogger, InitialConstellationState,
++    PARTITIONS_DIRECTORY, StoragePartitions,
+ };
+ #[cfg(feature = "multiprocess")]
+ use servo_constellation::{FromScriptLogger, NewScriptEventLoopProcessInfo};
+@@ -96,7 +97,7 @@ use servo_geometry::{
+ use servo_media::ServoMedia;
+ use servo_media::player::context::GlContext;
+ use servo_wakelock::DefaultWakeLockDelegate;
+-use storage::{DataDirectory, new_storage_threads};
++use storage::{DataDirectory, new_partition_storage_threads, new_storage_threads};
+ use storage_traits::StorageThreads;
+ #[cfg(feature = "multiprocess")]
+ use style::global_style_data::StyleThreadPool;
+@@ -1127,6 +1128,44 @@ impl Servo {
+         let private_storage_directory =
+             DataDirectory::temporary_with_fallback(opts.cache_directory.as_deref());
+ 
++        // Storage partitions keep their data in a subdirectory per partition of the
++        // storage and cache directories, and are started when first used.
++        let partitions = {
++            let devtools_sender = devtools_sender.clone();
++            let time_profiler_chan = time_profiler_chan.clone();
++            let mem_profiler_chan = mem_profiler_chan.clone();
++            let net_embedder_proxy = net_embedder_proxy.clone();
++            let storage_root = storage_directory.path();
++            let storage_directory = storage_directory.subdirectory(PARTITIONS_DIRECTORY);
++            let cache_directory = cache_directory.subdirectory(PARTITIONS_DIRECTORY);
++            let certificate_path = opts.certificate_path.clone();
++            let ignore_certificate_errors = opts.ignore_certificate_errors;
++            let protocols = protocols.clone();
++            Arc::new(StoragePartitions::new(
++                Box::new(move |_key, directory_name| {
++                    let resource_threads = new_partition_resource_threads(
++                        devtools_sender.clone(),
++                        time_profiler_chan.clone(),
++                        mem_profiler_chan.clone(),
++                        net_embedder_proxy.clone(),
++                        storage_directory.join(directory_name),
++                        cache_directory.join(directory_name),
++                        certificate_path.clone(),
++                        ignore_certificate_errors,
++                        protocols.clone(),
++                        directory_name,
++                    );
++                    let storage_threads = new_partition_storage_threads(
++                        mem_profiler_chan.clone(),
++                        &DataDirectory::from_path(storage_directory.join(directory_name)),
++                        directory_name,
++                    );
++                    (resource_threads, storage_threads)
++                }),
++                Some(storage_root),
++            ))
++        };
++
+         let (public_resource_threads, private_resource_threads, async_runtime) =
+             new_resource_threads(
+                 devtools_sender.clone(),
+@@ -1162,6 +1201,7 @@ impl Servo {
+             async_runtime,
+             public_storage_threads.clone(),
+             private_storage_threads.clone(),
++            partitions.clone(),
+             builder.image_decoder,
+         );
+ 
+@@ -1178,6 +1218,7 @@ impl Servo {
+             network_manager: Rc::new(RefCell::new(NetworkManager::new(
+                 public_resource_threads.clone(),
+                 private_resource_threads.clone(),
++                partitions.clone(),
+                 constellation_proxy.clone(),
+             ))),
+             site_data_manager: SiteDataManager::new(
+@@ -1185,6 +1226,7 @@ impl Servo {
+                 private_resource_threads,
+                 public_storage_threads,
+                 private_storage_threads,
++                partitions,
+             ),
+             _storage_directory: storage_directory,
+             _cache_directory: cache_directory,
+@@ -1396,6 +1438,7 @@ fn create_constellation(
+     async_runtime: Box<dyn net_traits::AsyncRuntime>,
+     public_storage_threads: StorageThreads,
+     private_storage_threads: StorageThreads,
++    partitions: Arc<StoragePartitions>,
+     image_codec: Arc<dyn ImageCodec>,
+ ) {
+     // Global configuration options, parsed from the command line.
+@@ -1425,6 +1468,7 @@ fn create_constellation(
+         private_resource_threads,
+         public_storage_threads,
+         private_storage_threads,
++        partitions,
+         time_profiler_chan,
+         mem_profiler_chan,
+         #[cfg(feature = "webxr")]
+diff --git a/components/servo/site_data_manager.rs b/components/servo/site_data_manager.rs
+index 59258015d..b41c1884b 100644
+--- a/components/servo/site_data_manager.rs
++++ b/components/servo/site_data_manager.rs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::{Cell, RefCell};
++use std::sync::Arc;
+ 
+ use bitflags::bitflags;
+ use cookie::Cookie;
+@@ -10,6 +11,7 @@ use log::warn;
+ use net_traits::pub_domains::registered_domain_name;
+ use net_traits::{CookieOperationId, ResourceThreads, SiteDescriptor};
+ use rustc_hash::FxHashMap;
++use servo_constellation::{StoragePartitions, normalize_partition_key};
+ use servo_url::ServoUrl;
+ use storage_traits::StorageThreads;
+ use storage_traits::webstorage_thread::{OriginDescriptor, WebStorageType};
+@@ -78,7 +80,7 @@ enum CookieOperationCallback {
+     Cookies(Box<dyn FnOnce(Vec<Cookie<'static>>)>),
+     Done(Box<dyn FnOnce()>),
+     DoneAfterResponses {
+-        remaining_responses: u8,
++        remaining_responses: usize,
+         callback: Box<dyn FnOnce()>,
+     },
+ }
+@@ -100,6 +102,7 @@ pub struct SiteDataManager {
+     private_resource_threads: ResourceThreads,
+     public_storage_threads: StorageThreads,
+     private_storage_threads: StorageThreads,
++    partitions: Arc<StoragePartitions>,
+     next_cookie_op_id: Cell<u64>,
+     pending_cookie_callbacks: RefCell<FxHashMap<CookieOperationId, CookieOperationCallback>>,
+ }
+@@ -110,17 +113,62 @@ impl SiteDataManager {
+         private_resource_threads: ResourceThreads,
+         public_storage_threads: StorageThreads,
+         private_storage_threads: StorageThreads,
++        partitions: Arc<StoragePartitions>,
+     ) -> Self {
+         Self {
+             public_resource_threads,
+             private_resource_threads,
+             public_storage_threads,
+             private_storage_threads,
++            partitions,
+             next_cookie_op_id: Cell::new(0),
+             pending_cookie_callbacks: RefCell::new(FxHashMap::default()),
+         }
+     }
+ 
++    /// The resource and storage threads of the given partition (`None` for the default
++    /// partition), or `None` if the partition can no longer be started.
++    fn threads_for_partition(
++        &self,
++        partition: Option<&str>,
++    ) -> Option<(ResourceThreads, StorageThreads)> {
++        match normalize_partition_key(partition.map(str::to_owned)) {
++            None => Some((
++                self.public_resource_threads.clone(),
++                self.public_storage_threads.clone(),
++            )),
++            Some(partition) => self.partitions.threads_for(&partition),
++        }
++    }
++
++    /// The threads of every group of site data: public, private and all storage
++    /// partitions that are running or have data on disk.
++    fn all_threads(&self) -> Vec<(ResourceThreads, StorageThreads)> {
++        let mut threads = vec![
++            (
++                self.public_resource_threads.clone(),
++                self.public_storage_threads.clone(),
++            ),
++            (
++                self.private_resource_threads.clone(),
++                self.private_storage_threads.clone(),
++            ),
++        ];
++        threads.extend(
++            self.partitions
++                .known_keys()
++                .iter()
++                .filter_map(|partition| self.partitions.threads_for(partition)),
++        );
++        threads
++    }
++
++    /// Return the keys of all non-default storage partitions that are in use or
++    /// have data on disk, sorted.
++    pub fn partitions(&self) -> Vec<String> {
++        self.partitions.known_keys()
++    }
++
+     /// Return a list of sites that have associated site data.
+     ///
+     /// The returned list is filtered by the provided `storage_types` bitflags.
+@@ -130,8 +178,26 @@ impl SiteDataManager {
+     ///
+     /// The returned list is sorted by site name.
+     ///
+-    /// Both public and private storage are included in the result.
++    /// Public and private storage and all storage partitions are included in the result.
+     pub fn site_data(&self, storage_types: StorageType) -> Vec<SiteData> {
++        Self::site_data_for_threads(&self.all_threads(), storage_types)
++    }
++
++    /// Like [`Self::site_data`], but only for the given storage partition (`None` for
++    /// the default partition).
++    pub fn site_data_in_partition(
++        &self,
++        storage_types: StorageType,
++        partition: Option<&str>,
++    ) -> Vec<SiteData> {
++        let threads: Vec<_> = self.threads_for_partition(partition).into_iter().collect();
++        Self::site_data_for_threads(&threads, storage_types)
++    }
++
++    fn site_data_for_threads(
++        threads: &[(ResourceThreads, StorageThreads)],
++        storage_types: StorageType,
++    ) -> Vec<SiteData> {
+         let mut all_sites: FxHashMap<String, StorageType> = FxHashMap::default();
+ 
+         let mut add_sites = |sites: Vec<SiteDescriptor>, storage_type: StorageType| {
+@@ -144,11 +210,9 @@ impl SiteDataManager {
+         };
+ 
+         if storage_types.contains(StorageType::Cookies) {
+-            let public_cookies = self.public_resource_threads.cookies();
+-            add_sites(public_cookies, StorageType::Cookies);
+-
+-            let private_cookies = self.private_resource_threads.cookies();
+-            add_sites(private_cookies, StorageType::Cookies);
++            for (resource_threads, _) in threads {
++                add_sites(resource_threads.cookies(), StorageType::Cookies);
++            }
+         }
+ 
+         let mut add_origins = |origins: Vec<OriginDescriptor>, storage_type: StorageType| {
+@@ -170,27 +234,21 @@ impl SiteDataManager {
+         };
+ 
+         if storage_types.contains(StorageType::Local) {
+-            let public_origins = self
+-                .public_storage_threads
+-                .webstorage_origins(WebStorageType::Local);
+-            add_origins(public_origins, StorageType::Local);
+-
+-            let private_origins = self
+-                .private_storage_threads
+-                .webstorage_origins(WebStorageType::Local);
+-            add_origins(private_origins, StorageType::Local);
++            for (_, storage_threads) in threads {
++                add_origins(
++                    storage_threads.webstorage_origins(WebStorageType::Local),
++                    StorageType::Local,
++                );
++            }
+         }
+ 
+         if storage_types.contains(StorageType::Session) {
+-            let public_origins = self
+-                .public_storage_threads
+-                .webstorage_origins(WebStorageType::Session);
+-            add_origins(public_origins, StorageType::Session);
+-
+-            let private_origins = self
+-                .private_storage_threads
+-                .webstorage_origins(WebStorageType::Session);
+-            add_origins(private_origins, StorageType::Session);
++            for (_, storage_threads) in threads {
++                add_origins(
++                    storage_threads.webstorage_origins(WebStorageType::Session),
++                    StorageType::Session,
++                );
++            }
+         }
+ 
+         let mut result: Vec<SiteData> = all_sites
+@@ -206,82 +264,143 @@ impl SiteDataManager {
+     /// Clear site data for the given sites.
+     ///
+     /// The clearing is restricted to the provided `storage_types` bitflags.
+-    /// Both public and private browsing data are affected.
++    /// Public and private browsing data and all storage partitions are affected.
+     pub fn clear_site_data(&self, sites: &[&str], storage_types: StorageType) {
+-        if storage_types.contains(StorageType::Cookies) {
+-            self.public_resource_threads.clear_cookies_for_sites(sites);
+-            self.private_resource_threads.clear_cookies_for_sites(sites);
+-        }
++        Self::clear_site_data_for_threads(&self.all_threads(), sites, storage_types);
++    }
+ 
+-        if storage_types.contains(StorageType::Local) {
+-            self.public_storage_threads
+-                .clear_webstorage_for_sites(WebStorageType::Local, sites);
+-            self.private_storage_threads
+-                .clear_webstorage_for_sites(WebStorageType::Local, sites);
+-        }
++    /// Like [`Self::clear_site_data`], but only for the given storage partition (`None`
++    /// for the default partition).
++    pub fn clear_site_data_in_partition(
++        &self,
++        sites: &[&str],
++        storage_types: StorageType,
++        partition: Option<&str>,
++    ) {
++        let threads: Vec<_> = self.threads_for_partition(partition).into_iter().collect();
++        Self::clear_site_data_for_threads(&threads, sites, storage_types);
++    }
+ 
+-        if storage_types.contains(StorageType::Session) {
+-            self.public_storage_threads
+-                .clear_webstorage_for_sites(WebStorageType::Session, sites);
+-            self.private_storage_threads
+-                .clear_webstorage_for_sites(WebStorageType::Session, sites);
++    fn clear_site_data_for_threads(
++        threads: &[(ResourceThreads, StorageThreads)],
++        sites: &[&str],
++        storage_types: StorageType,
++    ) {
++        for (resource_threads, storage_threads) in threads {
++            if storage_types.contains(StorageType::Cookies) {
++                resource_threads.clear_cookies_for_sites(sites);
++            }
++            if storage_types.contains(StorageType::Local) {
++                storage_threads.clear_webstorage_for_sites(WebStorageType::Local, sites);
++            }
++            if storage_types.contains(StorageType::Session) {
++                storage_threads.clear_webstorage_for_sites(WebStorageType::Session, sites);
++            }
+         }
+     }
+ 
+-    /// Clears all cookies from both the public and private cookie jars.
++    /// Clears all cookies from the public and private cookie jars and from all
++    /// storage partitions.
+     ///
+     /// An optional callback is provided for async operation.
+     pub fn clear_cookies(&self, callback: Option<Box<dyn FnOnce()>>) {
++        let resource_threads: Vec<_> = self.all_threads().into_iter().map(|(r, _)| r).collect();
++        self.clear_cookies_for_threads(&resource_threads, callback);
++    }
++
++    /// Clears all cookies of the given storage partition (`None` for the default
++    /// partition).
++    ///
++    /// An optional callback is provided for async operation.
++    pub fn clear_cookies_in_partition(
++        &self,
++        partition: Option<&str>,
++        callback: Option<Box<dyn FnOnce()>>,
++    ) {
++        let resource_threads: Vec<_> = self
++            .threads_for_partition(partition)
++            .into_iter()
++            .map(|(r, _)| r)
++            .collect();
++        self.clear_cookies_for_threads(&resource_threads, callback);
++    }
++
++    fn clear_cookies_for_threads(
++        &self,
++        resource_threads: &[ResourceThreads],
++        callback: Option<Box<dyn FnOnce()>>,
++    ) {
+         match callback {
+             None => {
+-                self.public_resource_threads.clear_cookies();
+-                self.private_resource_threads.clear_cookies();
++                for threads in resource_threads {
++                    threads.clear_cookies();
++                }
+             },
+             Some(callback) => {
++                if resource_threads.is_empty() {
++                    return callback();
++                }
+                 let id = self.next_operation_id();
+                 self.pending_cookie_callbacks.borrow_mut().insert(
+                     id,
+                     CookieOperationCallback::DoneAfterResponses {
+-                        remaining_responses: 2,
++                        remaining_responses: resource_threads.len(),
+                         callback,
+                     },
+                 );
+-                self.public_resource_threads.clear_cookies_async(id);
+-                self.private_resource_threads.clear_cookies_async(id);
++                for threads in resource_threads {
++                    threads.clear_cookies_async(id);
++                }
+             },
+         }
+     }
+ 
+     /// Delete all session cookies (cookies that have no expiry or max-age).
+     ///
+-    /// Session cookies from both the public and private browsing session cookies are removed.
++    /// Session cookies from the public and private browsing session cookies and from
++    /// all storage partitions are removed.
+     /// An optional callback is provided for async operation.
+     pub fn clear_session_cookies(&self, callback: Option<Box<dyn FnOnce()>>) {
++        let resource_threads: Vec<_> = self.all_threads().into_iter().map(|(r, _)| r).collect();
+         match callback {
+             None => {
+-                self.public_resource_threads.clear_session_cookies();
+-                self.private_resource_threads.clear_session_cookies();
++                for threads in &resource_threads {
++                    threads.clear_session_cookies();
++                }
+             },
+             Some(callback) => {
+                 let id = self.next_operation_id();
+                 self.pending_cookie_callbacks.borrow_mut().insert(
+                     id,
+                     CookieOperationCallback::DoneAfterResponses {
+-                        remaining_responses: 2,
++                        remaining_responses: resource_threads.len(),
+                         callback,
+                     },
+                 );
+-                self.public_resource_threads.clear_session_cookies_async(id);
+-                self.private_resource_threads
+-                    .clear_session_cookies_async(id);
++                for threads in &resource_threads {
++                    threads.clear_session_cookies_async(id);
++                }
+             },
+         }
+     }
+ 
+     /// Returns the cookies for the domain associated with the given [`Url`].
+     pub fn cookies_for_url(&self, url: Url, source: CookieSource) -> Vec<Cookie<'static>> {
+-        self.public_resource_threads
+-            .cookies_for_url(url.into(), source)
++        self.cookies_for_url_in_partition(url, source, None)
++    }
++
++    /// Returns the cookies for the domain associated with the given [`Url`] in the
++    /// given storage partition (`None` for the default partition).
++    pub fn cookies_for_url_in_partition(
++        &self,
++        url: Url,
++        source: CookieSource,
++        partition: Option<&str>,
++    ) -> Vec<Cookie<'static>> {
++        let Some((resource_threads, _)) = self.threads_for_partition(partition) else {
++            return Vec::new();
++        };
++        resource_threads.cookies_for_url(url.into(), source)
+     }
+ 
+     /// Asynchronously returns the cookies for the domain associated with the given [`Url`].
+@@ -291,12 +410,26 @@ impl SiteDataManager {
+         source: CookieSource,
+         callback: impl FnOnce(Vec<Cookie<'static>>) + 'static,
+     ) {
++        self.cookies_for_url_async_in_partition(url, source, None, callback);
++    }
++
++    /// Asynchronously returns the cookies for the domain associated with the given [`Url`]
++    /// in the given storage partition (`None` for the default partition).
++    pub fn cookies_for_url_async_in_partition(
++        &self,
++        url: Url,
++        source: CookieSource,
++        partition: Option<&str>,
++        callback: impl FnOnce(Vec<Cookie<'static>>) + 'static,
++    ) {
++        let Some((resource_threads, _)) = self.threads_for_partition(partition) else {
++            return callback(Vec::new());
++        };
+         let id = self.next_operation_id();
+         self.pending_cookie_callbacks
+             .borrow_mut()
+             .insert(id, CookieOperationCallback::Cookies(Box::new(callback)));
+-        self.public_resource_threads
+-            .cookies_for_url_async(id, url.into(), source);
++        resource_threads.cookies_for_url_async(id, url.into(), source);
+     }
+ 
+     /// Sets a cookie for the domain associated with the given [`Url`].
+@@ -308,20 +441,36 @@ impl SiteDataManager {
+         cookie: Cookie<'static>,
+         callback: Option<Box<dyn FnOnce()>>,
+     ) {
++        self.set_cookie_for_url_in_partition(url, cookie, None, callback);
++    }
++
++    /// Sets a cookie for the domain associated with the given [`Url`] in the given
++    /// storage partition (`None` for the default partition).
++    ///
++    /// An optional callback is provided for async operation.
++    pub fn set_cookie_for_url_in_partition(
++        &self,
++        url: Url,
++        cookie: Cookie<'static>,
++        partition: Option<&str>,
++        callback: Option<Box<dyn FnOnce()>>,
++    ) {
++        let Some((resource_threads, _)) = self.threads_for_partition(partition) else {
++            if let Some(callback) = callback {
++                callback();
++            }
++            return;
++        };
+         match callback {
+             None => {
+-                self.public_resource_threads.set_cookie_for_url_sync(
+-                    url.into(),
+-                    cookie,
+-                    CookieSource::HTTP,
+-                );
++                resource_threads.set_cookie_for_url_sync(url.into(), cookie, CookieSource::HTTP);
+             },
+             Some(callback) => {
+                 let id = self.next_operation_id();
+                 self.pending_cookie_callbacks
+                     .borrow_mut()
+                     .insert(id, CookieOperationCallback::Done(callback));
+-                self.public_resource_threads.set_cookie_for_url_async(
++                resource_threads.set_cookie_for_url_async(
+                     id,
+                     url.into(),
+                     cookie,
+diff --git a/components/servo/webview.rs b/components/servo/webview.rs
+index dc7f002d3..2c95285bb 100644
+--- a/components/servo/webview.rs
++++ b/components/servo/webview.rs
+@@ -148,6 +148,8 @@ pub(crate) struct WebViewInner {
+     back_forward_list_index: usize,
+     /// The current opened context menu.
+     open_context_menu: Cell<Option<EmbedderControlId>>,
++    /// The storage partition of this [`WebView`], `None` for the default partition.
++    partition: Option<String>,
+ }
+ 
+ impl Drop for WebViewInner {
+@@ -200,6 +202,7 @@ impl WebView {
+             back_forward_list_index: 0,
+             user_content_manager: builder.user_content_manager.clone(),
+             open_context_menu: Default::default(),
++            partition: builder.partition.clone(),
+         })));
+ 
+         let viewport_details = webview.viewport_details();
+@@ -224,6 +227,7 @@ impl WebView {
+             webview_id: webview.id(),
+             viewport_details,
+             user_content_manager_id,
++            partition: builder.partition.clone(),
+         };
+ 
+         // There are two possibilities here. Either the WebView is a new toplevel
+@@ -272,6 +276,7 @@ impl WebView {
+         let request = CreateNewWebViewRequest {
+             servo: self.servo(),
+             responder: AutomaticResponder::new(response_sender, None),
++            partition: self.partition(),
+         };
+         self.delegate().request_create_new(self.clone(), request);
+     }
+@@ -329,6 +334,12 @@ impl WebView {
+     }
+ 
+     /// Get the [`RenderingContext`] associated with this [`WebView`].
++    /// The storage partition of this [`WebView`], `None` for the default partition.
++    /// WebViews in different partitions do not share cookies, storage or the HTTP cache.
++    pub fn partition(&self) -> Option<String> {
++        self.inner().partition.clone()
++    }
++
+     pub fn rendering_context(&self) -> Rc<dyn RenderingContext> {
+         self.inner().rendering_context.clone()
+     }
+@@ -1188,6 +1199,7 @@ pub struct WebViewBuilder {
+     #[cfg(feature = "gamepad")]
+     gamepad_delegate: Option<Rc<dyn GamepadDelegate>>,
+     geolocation_delegate: Option<Rc<dyn GeolocationDelegate>>,
++    partition: Option<String>,
+ }
+ 
+ impl WebViewBuilder {
+@@ -1208,6 +1220,7 @@ impl WebViewBuilder {
+             #[cfg(feature = "gamepad")]
+             gamepad_delegate: None,
+             geolocation_delegate: None,
++            partition: None,
+         }
+     }
+ 
+@@ -1215,9 +1228,11 @@ impl WebViewBuilder {
+         servo: &Servo,
+         rendering_context: Rc<dyn RenderingContext>,
+         responder: AutomaticResponder<Option<NewWebViewDetails>>,
++        partition: Option<String>,
+     ) -> Self {
+         let mut builder = Self::new(servo, rendering_context);
+         builder.create_new_webview_responder = Some(responder);
++        builder.partition = partition;
+         builder
+     }
+ 
+@@ -1276,6 +1291,17 @@ impl WebViewBuilder {
+         self
+     }
+ 
++    /// Set the storage partition of the [`WebView`] being created. WebViews in different
++    /// partitions do not share cookies, web storage, IndexedDB, the Cache API or the HTTP
++    /// cache. `None` (or an empty string) is the default partition. Auxiliary WebViews
++    /// (popups) always use their opener's partition, so this is ignored for them.
++    pub fn partition(mut self, partition: Option<String>) -> Self {
++        if self.create_new_webview_responder.is_none() {
++            self.partition = servo_constellation::normalize_partition_key(partition);
++        }
++        self
++    }
++
+     /// Create the [`WebView`] using the configuration specified in this [`WebViewBuilder`].
+     pub fn build(self) -> WebView {
+         WebView::new(self)
+diff --git a/components/servo/webview_delegate.rs b/components/servo/webview_delegate.rs
+index fc903cd40..c5112b8b6 100644
+--- a/components/servo/webview_delegate.rs
++++ b/components/servo/webview_delegate.rs
+@@ -916,12 +916,19 @@ impl PromptDialog {
+ pub struct CreateNewWebViewRequest {
+     pub(crate) servo: Servo,
+     pub(crate) responder: AutomaticResponder<Option<NewWebViewDetails>>,
++    /// The storage partition of the opener, which the new `WebView` inherits.
++    pub(crate) partition: Option<String>,
+ }
+ 
+ impl CreateNewWebViewRequest {
+     /// Returns a [`WebViewBuilder`] that can be used to create a new auxiliary [`WebView`].
+     pub fn builder(self, rendering_context: Rc<dyn RenderingContext>) -> WebViewBuilder {
+-        WebViewBuilder::new_for_create_request(&self.servo, rendering_context, self.responder)
++        WebViewBuilder::new_for_create_request(
++            &self.servo,
++            rendering_context,
++            self.responder,
++            self.partition,
++        )
+     }
+ }
+ 
+diff --git a/components/shared/embedder/lib.rs b/components/shared/embedder/lib.rs
+index 11fd86fee..48b8e751e 100644
+--- a/components/shared/embedder/lib.rs
++++ b/components/shared/embedder/lib.rs
+@@ -1203,6 +1203,9 @@ pub struct NewWebViewDetails {
+     pub webview_id: WebViewId,
+     pub viewport_details: ViewportDetails,
+     pub user_content_manager_id: Option<UserContentManagerId>,
++    /// The storage partition of the new `WebView`, `None` for the default partition.
++    /// Ignored for auxiliary `WebView`s, which always use their opener's partition.
++    pub partition: Option<String>,
+ }
+ 
+ #[derive(Serialize, Deserialize, Debug)]
+diff --git a/components/storage/lib.rs b/components/storage/lib.rs
+index d2b4926e4..43526e4cb 100644
+--- a/components/storage/lib.rs
++++ b/components/storage/lib.rs
+@@ -15,5 +15,5 @@ pub use cache_storage::CacheStorageThreadFactory;
+ pub use client_storage::ClientStorageThreadFactory;
+ pub use data_directory::DataDirectory;
+ pub(crate) use indexeddb::IndexedDBThreadFactory;
+-pub use storage_thread::new_storage_threads;
++pub use storage_thread::{new_partition_storage_threads, new_storage_threads};
+ pub(crate) use webstorage::WebStorageThreadFactory;
+diff --git a/components/storage/storage_thread.rs b/components/storage/storage_thread.rs
+index f87ca9b00..018204a60 100644
+--- a/components/storage/storage_thread.rs
++++ b/components/storage/storage_thread.rs
+@@ -18,13 +18,16 @@ use crate::{
+ enum StorageThreadType {
+     Public,
+     Private,
++    /// A storage partition, persisted like the public threads; the string is its label.
++    Partition(String),
+ }
+ 
+ impl StorageThreadType {
+-    fn label(&self) -> &'static str {
++    fn label(&self) -> String {
+         match self {
+-            StorageThreadType::Private => "private",
+-            StorageThreadType::Public => "public",
++            StorageThreadType::Private => "private".to_owned(),
++            StorageThreadType::Public => "public".to_owned(),
++            StorageThreadType::Partition(label) => format!("partition-{label}"),
+         }
+     }
+ }
+@@ -45,7 +48,9 @@ fn new_storage_thread_group(
+     );
+ 
+     let storage_dir = match storage_thread_type {
+-        StorageThreadType::Public => Some(storage_directory.path()),
++        StorageThreadType::Public | StorageThreadType::Partition(_) => {
++            Some(storage_directory.path())
++        },
+         StorageThreadType::Private => None,
+     };
+     let web_storage: GenericSender<WebStorageThreadMsg> = WebStorageThreadFactory::new(
+@@ -81,3 +86,17 @@ pub fn new_storage_threads(
+ 
+     (private_storage_threads, public_storage_threads)
+ }
++
++/// Create the storage threads of a storage partition, which keep their data in
++/// `storage_directory`. `label` must be unique for each partition.
++pub fn new_partition_storage_threads(
++    mem_profiler_chan: MemProfilerChan,
++    storage_directory: &DataDirectory,
++    label: &str,
++) -> StorageThreads {
++    new_storage_thread_group(
++        StorageThreadType::Partition(label.to_owned()),
++        storage_directory,
++        mem_profiler_chan,
++    )
++}
 diff --git a/components/url/lib.rs b/components/url/lib.rs
 index b0e3d3bc1..0ba62e9bb 100644
 --- a/components/url/lib.rs
@@ -266,3 +2186,32 @@ index b0e3d3bc1..0ba62e9bb 100644
 +pub fn is_csp_bypassing_scheme(scheme: &str) -> bool {
 +    CSP_BYPASSING_SCHEMES.read().is_ok_and(|schemes| schemes.iter().any(|known| known == scheme))
 +}
+diff --git a/components/url/origin.rs b/components/url/origin.rs
+index 64a721496..d36fb3c11 100644
+--- a/components/url/origin.rs
++++ b/components/url/origin.rs
+@@ -61,6 +61,13 @@ impl ImmutableOrigin {
+             return Self::new_opaque_for_file();
+         }
+ 
++        // Mimir extension pages need a stable origin for storage and same-origin checks.
++        if url.scheme() == "mimir-ext" {
++            if let Some(host) = url.host() {
++                return ImmutableOrigin::Tuple(url.scheme().to_owned(), host.to_owned(), url.port().unwrap_or(0));
++            }
++        }
++
+         match url.origin() {
+             Origin::Opaque(_) => ImmutableOrigin::new_opaque(),
+             Origin::Tuple(scheme, host, port) => ImmutableOrigin::Tuple(scheme, host, port),
+@@ -206,6 +213,10 @@ impl ImmutableOrigin {
+     pub fn ascii_serialization(&self) -> Cow<'_, str> {
+         match self {
+             ImmutableOrigin::Opaque(_) => Cow::Borrowed("null"),
++            // Mimir extension origins have no port.
++            ImmutableOrigin::Tuple(scheme, host, 0) if scheme == "mimir-ext" => {
++                Cow::Owned(format!("{scheme}://{host}"))
++            },
+             ImmutableOrigin::Tuple(..) => {
+                 Cow::Owned(self.clone().into_url_origin().ascii_serialization())
+             },

@@ -129,6 +129,15 @@ impl Side {
     }
 }
 
+pub struct ExtPopup {
+    pub host: String,
+    pub webview: WebView,
+    pub surface: Rc<OffscreenRenderingContext>,
+    pub size: Rc<Cell<(f32, f32)>>,
+    pub measured: Cell<u8>,
+    pub next_measure: Cell<Option<Instant>>,
+}
+
 pub struct Docked {
     pub side: Side,
     pub content: Content,
@@ -228,8 +237,19 @@ pub struct Browser {
     pub page_cursor: Cell<Option<CursorIcon>>,
     pub sites: RefCell<SiteEngines>,
     pub themes: RefCell<SiteThemes>,
+    pub permissions: RefCell<crate::permissions::SitePermissions>,
+    prompts: RefCell<Vec<(WebViewId, String, servo::PermissionRequest)>>,
     pending_scripts: Rc<RefCell<Vec<(WebView, String)>>>,
     ubo_bg: RefCell<Option<WebView>>,
+    ext_bgs: RefCell<std::collections::HashMap<String, WebView>>,
+    ext_loader: Cell<bool>,
+    ext_started: Cell<bool>,
+    ext_known: RefCell<HashSet<String>>,
+    pub ext_popup: RefCell<Option<(String, String)>>,
+    pub ext_popup_view: RefCell<Option<ExtPopup>>,
+    pub ext_side: RefCell<Option<String>>,
+    pub ext_captures: RefCell<Vec<(u64, String, u8)>>,
+    ext_offscreen: RefCell<std::collections::HashMap<String, WebView>>,
     ubo_loads: RefCell<std::collections::HashMap<u64, WebResourceLoad>>,
     ubo_decisions: Arc<Mutex<Vec<(u64, crate::ubo::Decision)>>>,
     ubo_known: RefCell<HashSet<String>>,
@@ -288,8 +308,19 @@ impl Browser {
             page_cursor: Cell::new(Some(CursorIcon::Default)),
             sites: RefCell::new(SiteEngines::load()),
             themes: RefCell::new(SiteThemes::load()),
+            permissions: RefCell::new(crate::permissions::SitePermissions::load()),
+            prompts: RefCell::new(Vec::new()),
             pending_scripts: Rc::default(),
             ubo_bg: RefCell::new(None),
+            ext_bgs: RefCell::new(std::collections::HashMap::new()),
+            ext_loader: Cell::new(false),
+            ext_started: Cell::new(false),
+            ext_known: RefCell::new(HashSet::new()),
+            ext_popup: RefCell::new(None),
+            ext_popup_view: RefCell::new(None),
+            ext_side: RefCell::new(None),
+            ext_captures: RefCell::new(Vec::new()),
+            ext_offscreen: RefCell::new(std::collections::HashMap::new()),
             ubo_loads: RefCell::new(std::collections::HashMap::new()),
             ubo_decisions: Arc::default(),
             ubo_known: RefCell::new(HashSet::new()),
@@ -343,13 +374,19 @@ impl Browser {
     }
 
     fn build_webview_on(&self, url: Url, surface: Rc<dyn RenderingContext>) -> WebView {
+        self.build_webview_in(url, surface, None)
+    }
+
+    fn build_webview_in(&self, url: Url, surface: Rc<dyn RenderingContext>, container: Option<String>) -> WebView {
         let look = self.look_for(Some(&url));
         let webview = WebViewBuilder::new(&self.servo, surface)
             .url(url)
+            .partition(container)
             .user_content_manager(self.user_content.clone())
             .hidpi_scale_factor(self.scale())
             .delegate(self.me())
             .build();
+        crate::ubo::tab_opened(&servo_key(webview.id()));
         if let Some(look) = look {
             webview.notify_theme_change(if look.dark { Theme::Dark } else { Theme::Light });
         }
@@ -713,7 +750,79 @@ impl Browser {
         }
     }
 
+    fn new_container_page(&self, url: &Url, id: &str) -> Option<Content> {
+        if !self.sites.borrow().wants_chromium(url) {
+            return Some(Content::Web(self.build_webview_in(url.clone(), self.rendering_context(), Some(id.to_string()))));
+        }
+        self.new_container_chromium(url, id)
+    }
+
+    fn new_container_chromium(&self, url: &Url, id: &str) -> Option<Content> {
+        if let Err(error) = chromium::start(self.pump_due.clone(), self.chromium_wake.clone()) {
+            self.notices.borrow_mut().push(format!("Container tabs need Chromium, which is not available: {error}"));
+            return None;
+        }
+        if let Some(dark) = self.page_dark.get() {
+            chromium::set_color_scheme(dark);
+        }
+        match Page::new_in(url, self.window.scale_factor() as f32, self.chromium_wake.clone(), Some(id)) {
+            Ok(page) => Some(Content::Chromium(Box::new(page))),
+            Err(error) => {
+                self.notices.borrow_mut().push(format!("The container tab could not open: {error}"));
+                None
+            },
+        }
+    }
+
+    pub fn open_tab_in(&self, url: Url, container: Option<String>, background: bool) {
+        let container = container.filter(|id| id != crate::containers::DEFAULT_STORE && crate::containers::get(id).is_some());
+        let Some(id) = container else {
+            if background { self.open_tab_background(url) } else { self.open_plain_tab(url) }
+            return;
+        };
+        match self.new_container_page(&url, &id) {
+            Some(content) => {
+                if background {
+                    let active = self.active.get();
+                    self.tabs.borrow_mut().push(Tab { content });
+                    self.activate(active);
+                } else {
+                    self.add(content);
+                }
+            },
+            None => self.open_plain_tab(url),
+        }
+    }
+
+    pub fn container_at(&self, index: usize) -> Option<String> {
+        match &self.tabs.borrow().get(index)?.content {
+            Content::Chromium(page) => page.shared.container.borrow().clone(),
+            Content::Web(view) => view.partition().filter(|id| !id.is_empty()),
+            _ => None,
+        }
+    }
+
+    pub fn active_container(&self) -> Option<String> {
+        self.container_at(self.active.get())
+    }
+
+    pub fn container_for_key(&self, key: &str) -> Option<String> {
+        self.tabs.borrow().iter().find_map(|tab| match &tab.content {
+            Content::Chromium(page) if page.blocker_key().as_deref() == Some(key) => page.shared.container.borrow().clone(),
+            Content::Web(view) if servo_key(view.id()) == key => view.partition().filter(|id| !id.is_empty()),
+            _ => None,
+        })
+    }
+
     pub fn open_tab(&self, url: Url) {
+        if let Some(id) = crate::containers::rule_for(&url) {
+            self.open_tab_in(url, Some(id), false);
+            return;
+        }
+        self.open_plain_tab(url);
+    }
+
+    fn open_plain_tab(&self, url: Url) {
         match self.chromium_page(&url) {
             Some(content) => self.add(content),
             None => {
@@ -781,6 +890,19 @@ impl Browser {
             crate::downloads::download(url, self.page_state().url);
             return;
         }
+        if let Some(id) = crate::containers::rule_for(&url) {
+            if self.active_container().as_deref() != Some(id.as_str()) {
+                let fresh = self.page_state().url.is_none_or(|current| current.scheme() == "about" || current.as_str() == blank().as_str());
+                if fresh {
+                    if let Some(content) = self.new_container_page(&url, &id) {
+                        self.replace_active(content);
+                        return;
+                    }
+                }
+                self.open_tab_in(url, Some(id), false);
+                return;
+            }
+        }
         let wants_chromium = self.sites.borrow().wants_chromium(&url);
         let page = self.active_chromium().is_some();
         if page {
@@ -793,7 +915,11 @@ impl Browser {
         match self.active() {
             Some(webview) => {
                 if wants_chromium {
-                    if let Some(content) = self.new_chromium_page(&url) {
+                    let made = match self.active_container() {
+                        Some(container) => self.new_container_chromium(&url, &container),
+                        None => self.new_chromium_page(&url),
+                    };
+                    if let Some(content) = made {
                         self.replace_active(content);
                         return;
                     }
@@ -819,13 +945,18 @@ impl Browser {
         if chromium == self.site_uses_chromium() {
             return;
         }
+        let container = self.active_container();
         let content = if chromium {
-            match self.new_chromium_page(&url) {
+            let made = match &container {
+                Some(id) => self.new_container_chromium(&url, id),
+                None => self.new_chromium_page(&url),
+            };
+            match made {
                 Some(content) => content,
                 None => return,
             }
         } else {
-            Content::Web(self.build_webview(url))
+            Content::Web(self.build_webview_in(url, self.rendering_context(), container))
         };
         self.replace_active(content);
     }
@@ -946,6 +1077,351 @@ impl Browser {
 
     fn is_ubo_background(&self, webview: &WebView) -> bool {
         self.ubo_bg.borrow().as_ref().is_some_and(|bg| bg.id() == webview.id())
+            || self.ext_bgs.borrow().values().any(|bg| bg.id() == webview.id())
+            || self.ext_popup_view.borrow().as_ref().is_some_and(|popup| popup.webview.id() == webview.id())
+            || self.ext_offscreen.borrow().values().any(|view| view.id() == webview.id())
+    }
+
+    pub fn active_tab_key(&self) -> Option<String> {
+        if let Some(view) = self.active() {
+            return Some(servo_key(view.id()));
+        }
+        self.active_chromium().and_then(|page| page.blocker_key())
+    }
+
+    pub fn open_extension_popup(&self, host: &str, url: &str, surface: Rc<OffscreenRenderingContext>) {
+        let Ok(url) = Url::parse(url) else {
+            return;
+        };
+        self.close_extension_popup();
+        let webview = WebViewBuilder::new(&self.servo, surface.clone()).url(url).hidpi_scale_factor(self.scale()).delegate(self.me()).build();
+        webview.show();
+        webview.set_focused(true);
+        if let Some(dark) = self.page_dark.get() {
+            webview.notify_theme_change(if dark { Theme::Dark } else { Theme::Light });
+        }
+        *self.ext_popup_view.borrow_mut() = Some(ExtPopup { host: host.to_string(), webview, surface, size: Rc::new(Cell::new((360.0, 120.0))), measured: Cell::new(0), next_measure: Cell::new(None) });
+        self.window.request_redraw();
+    }
+
+    pub fn close_extension_popup(&self) {
+        let popup = self.ext_popup_view.borrow_mut().take();
+        drop(popup);
+        self.window.request_redraw();
+    }
+
+    pub fn extension_popup(&self) -> Option<(String, WebView, Rc<OffscreenRenderingContext>, (f32, f32))> {
+        let popup = self.ext_popup_view.borrow();
+        let popup = popup.as_ref()?;
+        let due = popup.next_measure.get().is_none_or(|when| Instant::now() >= when);
+        if due && !is_loading(&popup.webview) {
+            popup.next_measure.set(Some(Instant::now() + std::time::Duration::from_millis(if popup.measured.get() < 3 { 150 } else { 700 })));
+            popup.measured.set(popup.measured.get().saturating_add(1));
+            self.window.request_redraw();
+            let size = popup.size.clone();
+            let me = self.me.borrow().clone();
+            let script = "JSON.stringify([Math.max(document.documentElement.scrollWidth, document.body ? document.body.scrollWidth : 0, document.body ? document.body.offsetWidth : 0), Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0, document.body ? document.body.offsetHeight : 0)])".to_string();
+            popup.webview.evaluate_javascript(script, move |result| {
+                if let Ok(JSValue::String(text)) = result {
+                    if let Ok(serde_json::Value::Array(parts)) = serde_json::from_str::<serde_json::Value>(&text) {
+                        let width = parts.first().and_then(|value| value.as_f64()).unwrap_or(360.0) as f32;
+                        let height = parts.get(1).and_then(|value| value.as_f64()).unwrap_or(480.0) as f32;
+                        size.set((width.clamp(120.0, 800.0), height.clamp(40.0, 600.0)));
+                        if let Some(browser) = me.upgrade() {
+                            browser.window.request_redraw();
+                        }
+                    }
+                }
+            });
+        }
+        Some((popup.host.clone(), popup.webview.clone(), popup.surface.clone(), popup.size.get()))
+    }
+
+    fn ensure_extension_loader(&self) {
+        if self.ext_loader.get() || !crate::extensions::any_enabled() {
+            return;
+        }
+        self.ext_loader.set(true);
+        self.user_content.add_script(Rc::new(UserScript::new(crate::extensions::loader_script(), Some(std::path::PathBuf::from("mimir-ubo:extensions")))));
+    }
+
+    fn start_extension_background(&self, host: &str) {
+        let Some(ext) = crate::extensions::find(host).filter(|ext| ext.enabled) else {
+            return;
+        };
+        self.ensure_extension_loader();
+        if ext.manifest.get("background").is_none() || self.ext_bgs.borrow().contains_key(host) {
+            return;
+        }
+        if let Ok(url) = Url::parse(&crate::extensions::background_url(host)) {
+            let webview = WebViewBuilder::new(&self.servo, self.rendering_context()).url(url).hidpi_scale_factor(self.scale()).delegate(self.me()).build();
+            self.ext_bgs.borrow_mut().insert(host.to_string(), webview);
+        }
+    }
+
+    fn poll_extensions(&self) {
+        if crate::extensions::runtime().is_none() {
+            return;
+        }
+        if !self.ext_started.get() {
+            self.ext_started.set(true);
+            for ext in crate::extensions::enabled_list() {
+                self.start_extension_background(&ext.host);
+            }
+        }
+        let views = self.servo_views();
+        let mut keys: HashSet<String> = views.iter().map(|view| servo_key(view.id())).collect();
+        let mut pages = Vec::new();
+        for tab in self.tabs.borrow().iter() {
+            if let Content::Chromium(page) = &tab.content {
+                if let Some(key) = page.blocker_key() {
+                    keys.insert(key.clone());
+                    pages.push((key, page.url().map(|url| url.to_string()), page.title(), page.shared.loading.get()));
+                }
+            }
+        }
+        {
+            let mut known = self.ext_known.borrow_mut();
+            for key in keys.difference(&known.clone()) {
+                crate::extensions::tab_opened_in(key, self.container_for_key(key));
+                if let Some(view) = views.iter().find(|view| servo_key(view.id()) == *key) {
+                    let url = view.url().map(|url| url.to_string());
+                    crate::extensions::tab_updated(key, url.as_deref(), view.page_title().as_deref(), Some(is_loading(view)));
+                }
+            }
+            for key in known.difference(&keys) {
+                crate::extensions::tab_closed(key);
+            }
+            *known = keys;
+        }
+        for view in &views {
+            let url = view.url().map(|url| url.to_string());
+            crate::extensions::tab_updated(&servo_key(view.id()), url.as_deref(), view.page_title().as_deref(), Some(is_loading(view)));
+        }
+        for (key, url, title, loading) in &pages {
+            crate::extensions::tab_container(key, self.container_for_key(key));
+            crate::extensions::tab_updated(key, url.as_deref(), Some(title.as_str()).filter(|title| !title.is_empty()), Some(*loading));
+        }
+        if let Some(active) = self.active() {
+            crate::extensions::tab_activated(&servo_key(active.id()));
+        } else if let Some(key) = self.active_chromium().and_then(|page| page.blocker_key()) {
+            crate::extensions::tab_activated(&key);
+        }
+        let find_tab = |id: i64| -> Option<usize> {
+            let key = crate::extensions::tab_key(id)?;
+            self.tabs.borrow().iter().position(|tab| match &tab.content {
+                Content::Web(view) => servo_key(view.id()) == key,
+                Content::Chromium(page) => page.blocker_key().as_deref() == Some(key.as_str()),
+                _ => false,
+            })
+        };
+        for request in crate::extensions::take_requests() {
+            match request {
+                crate::extensions::HostRequest::OpenTab(url, _active) => {
+                    if let Ok(url) = Url::parse(&url) {
+                        self.open_tab(url);
+                    }
+                },
+                crate::extensions::HostRequest::OpenTabIn(url, active, container) => {
+                    if let Ok(url) = Url::parse(&url) {
+                        if container.is_some() {
+                            self.open_tab_in(url, container, !active);
+                        } else if active {
+                            self.open_tab(url);
+                        } else {
+                            self.open_tab_background(url);
+                        }
+                    }
+                },
+                crate::extensions::HostRequest::Navigate(id, url) => {
+                    let key = crate::extensions::tab_key(id);
+                    if let (Some(view), Ok(url)) = (views.iter().find(|view| Some(servo_key(view.id())) == key), Url::parse(&url)) {
+                        view.load(url);
+                    }
+                },
+                crate::extensions::HostRequest::Reload(id) => {
+                    let key = crate::extensions::tab_key(id);
+                    if let Some(view) = views.iter().find(|view| Some(servo_key(view.id())) == key) {
+                        view.reload();
+                    }
+                },
+                crate::extensions::HostRequest::Close(id) => {
+                    if let Some(index) = find_tab(id) {
+                        self.close_tab(index);
+                    }
+                },
+                crate::extensions::HostRequest::Activate(id) => {
+                    if let Some(index) = find_tab(id) {
+                        self.activate(index);
+                    }
+                },
+                crate::extensions::HostRequest::OpenPopup(target) => {
+                    let (host, url) = match target.split_once('|') {
+                        Some((host, url)) => (host.to_string(), url.to_string()),
+                        None => {
+                            let popup = crate::extensions::find(&target).and_then(|ext| ext.action_popup()).unwrap_or_default();
+                            (target.clone(), crate::extensions::ext_url(&target, &popup))
+                        },
+                    };
+                    *self.ext_popup.borrow_mut() = Some((host, url));
+                },
+                crate::extensions::HostRequest::Notify(_, _, title, message) => {
+                    let _ = std::process::Command::new("notify-send").arg("--app-name=Mimir").arg(title).arg(message).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+                },
+                crate::extensions::HostRequest::StartBackground(host) => self.start_extension_background(&host),
+                crate::extensions::HostRequest::OpenSidePanel(url) => *self.ext_side.borrow_mut() = Some(url),
+                crate::extensions::HostRequest::StartOffscreen(host, url) => {
+                    if let Ok(url) = Url::parse(&url) {
+                        let webview = WebViewBuilder::new(&self.servo, self.rendering_context()).url(url).hidpi_scale_factor(self.scale()).delegate(self.me()).build();
+                        self.ext_offscreen.borrow_mut().insert(host, webview);
+                    }
+                },
+                crate::extensions::HostRequest::Capture(id, format, quality) => {
+                    self.ext_captures.borrow_mut().push((id, format, quality));
+                    self.window.request_redraw();
+                },
+                crate::extensions::HostRequest::Cookies(id, op, details) if details.get("storeId").and_then(|value| value.as_str()).is_some_and(|store| store != "0" && store != crate::containers::DEFAULT_STORE) => {
+                    let store = details.get("storeId").and_then(|value| value.as_str()).unwrap_or_default().to_string();
+                    let text = |key: &str| details.get(key).and_then(|value| value.as_str()).map(str::to_string);
+                    match op.as_str() {
+                        "get" | "getAll" => {
+                            let urls: Vec<String> = text("url").into_iter().chain(text("domain").map(|domain| format!("https://{}/", domain.trim_start_matches('.')))).collect();
+                            let name = text("name");
+                            let single = op == "get";
+                            let mut servo_list: Vec<serde_json::Value> = Vec::new();
+                            for url in urls.iter().filter_map(|url| Url::parse(url).ok()) {
+                                for cookie in self.servo.site_data_manager().cookies_for_url_in_partition(url.clone(), servo::CookieSource::HTTP, Some(&store)) {
+                                    let mut value = cookie_json(&cookie, &url);
+                                    value["storeId"] = serde_json::json!(store);
+                                    servo_list.push(value);
+                                }
+                            }
+                            chromium::visit_cookies_in(urls, Some(&store), Box::new(move |list| {
+                                let mut merged = servo_list;
+                                for cookie in list {
+                                    if !merged.iter().any(|known| known["name"] == cookie["name"] && known["path"] == cookie["path"]) {
+                                        merged.push(cookie);
+                                    }
+                                }
+                                let list: Vec<serde_json::Value> = merged.into_iter().filter(|cookie| name.as_ref().is_none_or(|name| cookie["name"] == name.as_str())).collect();
+                                crate::extensions::finish_request(id, if single { serde_json::json!({ "r": list.into_iter().next() }) } else { serde_json::json!({ "r": list }) });
+                            }));
+                        },
+                        "set" | "remove" => {
+                            let url = text("url").unwrap_or_default();
+                            let name = text("name").unwrap_or_default();
+                            let value = text("value").unwrap_or_default();
+                            chromium::mirror_cookie_in(chromium::CookieChange {
+                                url: &url,
+                                name: &name,
+                                value: &value,
+                                domain: text("domain").as_deref(),
+                                path: text("path").as_deref().unwrap_or("/"),
+                                secure: details.get("secure").and_then(|value| value.as_bool()).unwrap_or(false),
+                                http_only: details.get("httpOnly").and_then(|value| value.as_bool()).unwrap_or(false),
+                                expires: details.get("expirationDate").and_then(|value| value.as_f64()),
+                                remove: op == "remove",
+                            }, Some(&store));
+                            if let Ok(parsed) = Url::parse(&url) {
+                                let mut built = cookie::Cookie::build((name.clone(), if op == "remove" { String::new() } else { value.clone() })).path(text("path").unwrap_or_else(|| "/".into()));
+                                if let Some(domain) = text("domain") {
+                                    built = built.domain(domain);
+                                }
+                                if op == "remove" {
+                                    built = built.max_age(cookie::time::Duration::seconds(-1));
+                                } else if let Some(seconds) = details.get("expirationDate").and_then(|value| value.as_f64()) {
+                                    if let Ok(time) = cookie::time::OffsetDateTime::from_unix_timestamp(seconds as i64) {
+                                        built = built.expires(time);
+                                    }
+                                }
+                                self.servo.site_data_manager().set_cookie_for_url_in_partition(parsed, built.build().into_owned(), Some(&store), None);
+                            }
+                            let cookie = serde_json::json!({ "name": name, "value": value, "domain": url::Url::parse(&url).ok().and_then(|url| url.host_str().map(str::to_string)).unwrap_or_default(), "path": text("path").unwrap_or_else(|| "/".into()), "storeId": store });
+                            crate::extensions::cookie_changed(None, cookie.clone(), op == "remove", "explicit");
+                            crate::extensions::finish_request(id, serde_json::json!({ "r": if op == "remove" { serde_json::json!({ "url": url, "name": name, "storeId": store }) } else { cookie } }));
+                        },
+                        _ => crate::extensions::finish_request(id, extension_cookies(&self.servo, &op, &details)),
+                    }
+                },
+                crate::extensions::HostRequest::Cookies(id, op, details) => {
+                    let result = extension_cookies(&self.servo, &op, &details);
+                    if op == "get" || op == "getAll" {
+                        let urls: Vec<String> = match details.get("url").and_then(|value| value.as_str()) {
+                            Some(url) => vec![url.to_string()],
+                            None => details.get("domain").and_then(|value| value.as_str()).map(|domain| vec![format!("https://{}/", domain.trim_start_matches('.')), format!("http://{}/", domain.trim_start_matches('.'))]).unwrap_or_default(),
+                        };
+                        let name = details.get("name").and_then(|value| value.as_str()).map(str::to_string);
+                        chromium::visit_cookies(urls, Box::new(move |extra| {
+                            let mut result = result;
+                            let extra: Vec<serde_json::Value> = extra.into_iter().filter(|cookie| name.as_ref().is_none_or(|name| cookie["name"] == name.as_str())).collect();
+                            if op == "get" {
+                                if result["r"].is_null() {
+                                    if let Some(first) = extra.into_iter().next() {
+                                        result["r"] = first;
+                                    }
+                                }
+                            } else if let Some(list) = result["r"].as_array_mut() {
+                                for cookie in extra {
+                                    if !list.iter().any(|known| known["name"] == cookie["name"] && known["domain"].as_str().map(|domain| domain.trim_start_matches('.')) == cookie["domain"].as_str().map(|domain| domain.trim_start_matches('.')) && known["path"] == cookie["path"]) {
+                                        list.push(cookie);
+                                    }
+                                }
+                            }
+                            crate::extensions::finish_request(id, result);
+                        }));
+                    } else {
+                        crate::extensions::finish_request(id, result);
+                    }
+                },
+                crate::extensions::HostRequest::StopOffscreen(host) => {
+                    drop(self.ext_offscreen.borrow_mut().remove(&host));
+                },
+                crate::extensions::HostRequest::StopBackground(host) => {
+                    drop(self.ext_bgs.borrow_mut().remove(&host));
+                    drop(self.ext_offscreen.borrow_mut().remove(&host));
+                    crate::extensions::background_stopped(&host);
+                },
+                crate::extensions::HostRequest::Download(url, _) => {
+                    if let Ok(url) = Url::parse(&url) {
+                        self.open_tab(url);
+                    }
+                },
+            }
+        }
+    }
+
+    pub fn location_prompt(&self) -> Option<String> {
+        let active = self.active()?.id();
+        let views: HashSet<WebViewId> = self.servo_views().iter().map(|view| view.id()).collect();
+        let mut prompts = self.prompts.borrow_mut();
+        prompts.retain(|(id, _, _)| views.contains(id));
+        prompts.iter().find(|(id, _, _)| *id == active).map(|(_, site, _)| site.clone())
+    }
+
+    pub fn answer_location(&self, allow: bool) {
+        let Some(active) = self.active().map(|view| view.id()) else {
+            return;
+        };
+        let answered: Vec<(WebViewId, String, servo::PermissionRequest)> = {
+            let mut prompts = self.prompts.borrow_mut();
+            let Some(site) = prompts.iter().find(|(id, _, _)| *id == active).map(|(_, site, _)| site.clone()) else {
+                return;
+            };
+            let (matching, rest): (Vec<_>, Vec<_>) = prompts.drain(..).partition(|(_, known, _)| *known == site);
+            *prompts = rest;
+            if let Err(error) = self.permissions.borrow_mut().set_location(&site, allow) {
+                self.notices.borrow_mut().push(format!("The location choice could not be saved: {error}"));
+            }
+            matching
+        };
+        for (_, _, request) in answered {
+            if allow {
+                request.allow();
+            } else {
+                request.deny();
+            }
+        }
+        self.window.request_redraw();
     }
 
     pub fn apply_blocker_decisions(&self) {
@@ -1038,6 +1514,7 @@ impl Browser {
 
     pub fn poll_chromium(&self) {
         self.poll_ubo();
+        self.poll_extensions();
         let scripts: Vec<(WebView, String)> = self.pending_scripts.borrow_mut().drain(..).collect();
         for (webview, script) in scripts {
             webview.evaluate_javascript(script, |_| {});
@@ -1069,7 +1546,8 @@ impl Browser {
                         None => self.notices.borrow_mut().push("Chromium could not prepare the page for printing.".into()),
                     }
                 }
-                opened.extend(page.shared.opened.borrow_mut().drain(..));
+                let container = page.shared.container.borrow().clone();
+                opened.extend(page.shared.opened.borrow_mut().drain(..).map(|(url, background)| (url, background, container.clone())));
                 if let Some(text) = page.shared.source.borrow_mut().take() {
                     let label = page.url().map(|url| format!("Source of {}", display_url(&url))).unwrap_or_else(|| "Page source".into());
                     sources.push((text, label));
@@ -1086,8 +1564,10 @@ impl Browser {
                 *self.page_menu.borrow_mut() = Some(PendingMenu { hit, servo: None, dock: Some(side) });
             }
         }
-        for (url, background) in opened {
-            if background {
+        for (url, background, container) in opened {
+            if container.is_some() {
+                self.open_tab_in(url, container, background);
+            } else if background {
                 self.open_tab_background(url);
             } else {
                 self.open_tab(url);
@@ -1105,7 +1585,11 @@ impl Browser {
                 .iter()
                 .position(|tab| matches!(&tab.content, Content::Web(webview) if webview.id() == id));
             if let Some(index) = index {
-                if let Some(content) = self.new_chromium_page(&url) {
+                let made = match self.container_at(index) {
+                    Some(container) => self.new_container_chromium(&url, &container),
+                    None => self.new_chromium_page(&url),
+                };
+                if let Some(content) = made {
                     if let Some(tab) = self.tabs.borrow_mut().get_mut(index) {
                         tab.content = content;
                     }
@@ -1701,6 +2185,17 @@ impl Browser {
         self.window.request_redraw();
     }
 
+    pub fn dock_url(&self, url: Url, side: Side, surface: Rc<OffscreenRenderingContext>) {
+        if self.docks.borrow().iter().any(|dock| dock.side == side) {
+            self.undock(side);
+        }
+        let webview = self.build_webview_on(url, surface.clone());
+        webview.show();
+        self.docks.borrow_mut().push(Docked { side, content: Content::Web(webview), surface: Some(surface) });
+        self.dock_shown.set(Some(side));
+        self.window.request_redraw();
+    }
+
     pub fn undock(&self, side: Side) {
         let position = self.docks.borrow().iter().position(|dock| dock.side == side);
         if let Some(position) = position {
@@ -1977,8 +2472,10 @@ impl Browser {
         let tabs = std::mem::take(&mut *self.tabs.borrow_mut());
         drop(tabs);
         crate::ubo::shutdown();
+        crate::extensions::shutdown();
         self.ubo_loads.borrow_mut().clear();
         drop(self.ubo_bg.borrow_mut().take());
+        self.ext_bgs.borrow_mut().clear();
         self.servo.spin_event_loop();
         chromium::stop();
         crate::torrent::shutdown();
@@ -2166,7 +2663,29 @@ impl WebViewDelegate for Browser {
         self.window.request_redraw();
     }
 
+    fn request_permission(&self, webview: WebView, request: servo::PermissionRequest) {
+        if !matches!(request.feature(), servo::PermissionFeature::Geolocation) {
+            request.deny();
+            return;
+        }
+        let Some(site) = webview.url().as_ref().and_then(engine::site_of) else {
+            request.deny();
+            return;
+        };
+        match self.permissions.borrow().location_for(&site) {
+            Some(true) => return request.allow(),
+            Some(false) => return request.deny(),
+            None => {},
+        }
+        let mut prompts = self.prompts.borrow_mut();
+        prompts.retain(|(id, known, _)| !(*id == webview.id() && *known == site));
+        prompts.push((webview.id(), site, request));
+        self.window.request_redraw();
+    }
+
     fn notify_url_changed(&self, webview: WebView, url: Url) {
+        let site = engine::site_of(&url);
+        self.prompts.borrow_mut().retain(|(id, known, _)| *id != webview.id() || Some(known) == site.as_ref());
         if self.is_ubo_background(&webview) {
             return;
         }
@@ -2280,7 +2799,7 @@ impl WebViewDelegate for Browser {
             lines.drain(..500);
         }
         drop(logs);
-        if !crate::ubo::enabled() || request.url.scheme() == crate::ubo::SCHEME {
+        if !(crate::ubo::enabled() || crate::extensions::blocking_active()) || request.url.scheme() == crate::ubo::SCHEME || request.url.scheme() == crate::extensions::SCHEME {
             return;
         }
         {
@@ -2567,7 +3086,7 @@ pub fn address_to_url(text: &str, search: &str) -> Option<Url> {
         }
     }
     if let Ok(url) = Url::parse(text) {
-        if matches!(url.scheme(), "http" | "https" | "file" | "about" | "data") {
+        if matches!(url.scheme(), "http" | "https" | "file" | "about" | "data" | "mimir-ext") {
             return Some(url);
         }
     }
@@ -2581,6 +3100,121 @@ pub fn address_to_url(text: &str, search: &str) -> Option<Url> {
 }
 
 const UNKNOWN_CONTENT_SCRIPT: &str = "(() => { const b = document.body; if (!b || document.title || b.children.length !== 1) return ''; const m = /^Unknown content type \\((.+)\\)\\.$/.exec(b.innerText.trim()); return m ? m[1] : ''; })()";
+
+fn cookie_json(cookie: &cookie::Cookie<'static>, url: &Url) -> serde_json::Value {
+    let host = url.host_str().unwrap_or_default().to_string();
+    let domain = cookie.domain().map(|domain| if domain.starts_with('.') { domain.to_string() } else { format!(".{domain}") });
+    let expires = cookie.expires_datetime().map(|time| time.unix_timestamp() as f64);
+    serde_json::json!({
+        "name": cookie.name(), "value": cookie.value(),
+        "domain": domain.clone().unwrap_or(host), "hostOnly": domain.is_none(),
+        "path": cookie.path().unwrap_or("/"), "secure": cookie.secure().unwrap_or(false), "httpOnly": cookie.http_only().unwrap_or(false),
+        "sameSite": match cookie.same_site() { Some(cookie::SameSite::Strict) => "strict", Some(cookie::SameSite::Lax) => "lax", Some(cookie::SameSite::None) => "no_restriction", None => "unspecified" },
+        "session": expires.is_none(), "expirationDate": expires, "storeId": crate::containers::DEFAULT_STORE,
+    })
+}
+
+fn extension_cookies(servo: &Servo, op: &str, details: &serde_json::Value) -> serde_json::Value {
+    use serde_json::json;
+    let manager = servo.site_data_manager();
+    let text = |key: &str| details.get(key).and_then(|value| value.as_str()).map(str::to_string);
+    let urls: Vec<Url> = match (text("url"), text("domain")) {
+        (Some(url), _) => Url::parse(&url).into_iter().collect(),
+        (None, Some(domain)) => {
+            let domain = domain.trim_start_matches('.');
+            ["https", "http"].iter().filter_map(|scheme| Url::parse(&format!("{scheme}://{domain}/")).ok()).collect()
+        },
+        (None, None) => manager.site_data(servo::StorageType::Cookies).iter().flat_map(|site| ["https", "http"].iter().filter_map(|scheme| Url::parse(&format!("{scheme}://{}/", site.name())).ok()).collect::<Vec<_>>()).collect(),
+    };
+    let collect = |urls: &[Url]| -> Vec<serde_json::Value> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for url in urls {
+            for cookie in manager.cookies_for_url(url.clone(), servo::CookieSource::HTTP) {
+                let value = cookie_json(&cookie, url);
+                let key = format!("{}|{}|{}", value["name"], value["domain"], value["path"]);
+                if seen.insert(key) {
+                    out.push(value);
+                }
+            }
+        }
+        out
+    };
+    match op {
+        "get" => {
+            let name = text("name").unwrap_or_default();
+            json!({ "r": collect(&urls).into_iter().find(|cookie| cookie["name"] == name.as_str()) })
+        },
+        "getAll" => {
+            let name = text("name");
+            let path = text("path");
+            let list: Vec<serde_json::Value> = collect(&urls)
+                .into_iter()
+                .filter(|cookie| name.as_ref().is_none_or(|name| cookie["name"] == name.as_str()))
+                .filter(|cookie| path.as_ref().is_none_or(|path| cookie["path"] == path.as_str()))
+                .filter(|cookie| details.get("secure").and_then(|value| value.as_bool()).is_none_or(|secure| cookie["secure"] == secure))
+                .filter(|cookie| details.get("session").and_then(|value| value.as_bool()).is_none_or(|session| cookie["session"] == session))
+                .collect();
+            json!({ "r": list })
+        },
+        "set" | "remove" => {
+            let Some(url) = urls.first().cloned() else {
+                return json!({ "error": "A valid url is required." });
+            };
+            let name = text("name").unwrap_or_default();
+            let mut built = cookie::Cookie::build((name.clone(), if op == "set" { text("value").unwrap_or_default() } else { String::new() }));
+            built = built.path(text("path").unwrap_or_else(|| "/".into()));
+            if let Some(domain) = text("domain") {
+                built = built.domain(domain);
+            }
+            if details.get("secure").and_then(|value| value.as_bool()) == Some(true) {
+                built = built.secure(true);
+            }
+            if details.get("httpOnly").and_then(|value| value.as_bool()) == Some(true) {
+                built = built.http_only(true);
+            }
+            match text("sameSite").as_deref() {
+                Some("strict") => built = built.same_site(cookie::SameSite::Strict),
+                Some("lax") => built = built.same_site(cookie::SameSite::Lax),
+                Some("no_restriction") => built = built.same_site(cookie::SameSite::None),
+                _ => {},
+            }
+            if op == "remove" {
+                built = built.max_age(cookie::time::Duration::seconds(-1));
+            } else if let Some(seconds) = details.get("expirationDate").and_then(|value| value.as_f64()) {
+                if let Ok(time) = cookie::time::OffsetDateTime::from_unix_timestamp(seconds as i64) {
+                    built = built.expires(time);
+                }
+            }
+            let made = built.build().into_owned();
+            let value = cookie_json(&made, &url);
+            manager.set_cookie_for_url(url.clone(), made, None);
+            chromium::mirror_cookie(chromium::CookieChange {
+                url: url.as_str(),
+                name: &name,
+                value: value["value"].as_str().unwrap_or_default(),
+                domain: text("domain").as_deref(),
+                path: value["path"].as_str().unwrap_or("/"),
+                secure: value["secure"].as_bool().unwrap_or(false),
+                http_only: value["httpOnly"].as_bool().unwrap_or(false),
+                expires: details.get("expirationDate").and_then(|value| value.as_f64()),
+                remove: op == "remove",
+            });
+            crate::extensions::cookie_changed(None, value.clone(), op == "remove", "explicit");
+            if op == "remove" {
+                json!({ "r": { "url": url.as_str(), "name": name, "storeId": "0" } })
+            } else {
+                json!({ "r": value })
+            }
+        },
+        "stores" => {
+            let mut stores = vec![json!({ "id": crate::containers::DEFAULT_STORE, "tabIds": [] })];
+            stores.extend(crate::containers::list().iter().map(|container| json!({ "id": container.id, "tabIds": [] })));
+            json!({ "r": stores })
+        },
+        _ => json!({ "error": format!("cookies.{op} is not supported in Mimir yet.") }),
+    }
+}
 
 fn servo_key(id: WebViewId) -> String {
     format!("s{id:?}")

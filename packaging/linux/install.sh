@@ -29,4 +29,11 @@ done
 sed "s|^Exec=mimir|Exec=$target/mimir|" "$here/mimir.desktop" > "$prefix/share/applications/mimir.desktop"
 update-desktop-database "$prefix/share/applications" 2>/dev/null || true
 gtk-update-icon-cache -q -t "$prefix/share/icons/hicolor" 2>/dev/null || true
+touch "$prefix/share/icons/hicolor" 2>/dev/null || true
+for tool in kbuildsycoca6 kbuildsycoca5; do
+    if command -v "$tool" >/dev/null 2>&1; then
+        "$tool" >/dev/null 2>&1 || true
+        break
+    fi
+done
 echo "Mimir $(cat "$here/VERSION") is installed. Start it from your applications menu, or run $prefix/bin/mimir"

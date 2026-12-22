@@ -34,11 +34,21 @@ pub fn register_factory() {
     register_scheme_handler_factory(Some(&super::SCHEME.into()), Some(&"".into()), Some(&mut factory));
 }
 
+pub fn register_factory_on(context: &RequestContext) {
+    if host().is_none() {
+        return;
+    }
+    let mut factory = FactoryBuilder::new();
+    context.register_scheme_handler_factory(Some(&super::SCHEME.into()), Some(&"".into()), Some(&mut factory));
+}
+
 pub fn extra_info() -> Option<DictionaryValue> {
-    let script = super::content_script()?;
-    let info = dictionary_value_create()?;
-    info.set_string(Some(&SCRIPT_KEY.into()), Some(&script.as_str().into()));
-    Some(info)
+    let mut info = dictionary_value_create()?;
+    if let Some(script) = super::content_script() {
+        info.set_string(Some(&SCRIPT_KEY.into()), Some(&script.as_str().into()));
+    }
+    crate::extensions::cef::add_loader(&mut info);
+    (info.size() > 0).then_some(info)
 }
 
 pub fn tab_key(browser: &Browser) -> String {
@@ -239,6 +249,19 @@ fn before_resource_load(served: &Arc<Mutex<Option<Reply>>>, browser: Option<&mut
     let kind = request_kind(request.resource_type());
     let referrer = CefString::from(&request.referrer_url()).to_string();
     let initiator = if !referrer.is_empty() { Some(referrer) } else { frame.map(|frame| CefString::from(&frame.url()).to_string()).filter(|url| !url.is_empty()) };
+    if crate::extensions::blocking_active() {
+        let mut map = CefStringMultimap::new();
+        request.header_map(Some(&mut map));
+        let mut pairs: Vec<(String, String)> = map.into_iter().flat_map(|(name, values)| values.into_iter().map(move |value| (name.clone(), value))).collect();
+        let method = CefString::from(&request.method()).to_string();
+        if crate::extensions::chromium_request_headers(&tab_key(browser), &url, kind, &method, initiator.as_deref(), &mut pairs) {
+            let mut updated = CefStringMultimap::new();
+            for (name, value) in &pairs {
+                updated.append(name, value);
+            }
+            request.set_header_map(Some(&mut updated));
+        }
+    }
     let info = RequestInfo {
         tab: tab_key(browser),
         url,
@@ -290,12 +313,15 @@ wrap_resource_request_handler! {
 
         fn resource_handler(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
-            _request: Option<&mut Request>,
+            request: Option<&mut Request>,
         ) -> Option<ResourceHandler> {
-            let reply = self.served.lock().unwrap().take()?;
-            Some(HandlerBuilder::new(Arc::new(Mutex::new(reply)), Arc::new(Caller::default())))
+            if let Some(reply) = self.served.lock().unwrap().take() {
+                return Some(HandlerBuilder::new(Arc::new(Mutex::new(reply)), Arc::new(Caller::default())));
+            }
+            let (browser, request) = (browser?, request?);
+            crate::extensions::cef::takeover(browser, request, tab_key(browser))
         }
     }
 }
@@ -320,6 +346,7 @@ wrap_task! {
 }
 
 static SCRIPTS: Mutex<Option<HashMap<i32, String>>> = Mutex::new(None);
+static LOADERS: Mutex<Option<HashMap<i32, String>>> = Mutex::new(None);
 
 wrap_v8_handler! {
     struct CompileBuilder;
@@ -359,6 +386,11 @@ wrap_render_process_handler! {
             let (Some(browser), Some(info)) = (browser, extra_info) else {
                 return;
             };
+            let loader_key = crate::extensions::cef::LOADER_KEY;
+            if info.has_key(Some(&loader_key.into())) != 0 {
+                let loader = CefString::from(&info.string(Some(&loader_key.into()))).to_string();
+                LOADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(browser.identifier(), loader);
+            }
             if info.has_key(Some(&SCRIPT_KEY.into())) == 0 {
                 return;
             }
@@ -367,7 +399,13 @@ wrap_render_process_handler! {
         }
 
         fn on_browser_destroyed(&self, browser: Option<&mut Browser>) {
-            if let (Some(browser), Some(map)) = (browser, SCRIPTS.lock().unwrap().as_mut()) {
+            let Some(browser) = browser else {
+                return;
+            };
+            if let Some(map) = SCRIPTS.lock().unwrap().as_mut() {
+                map.remove(&browser.identifier());
+            }
+            if let Some(map) = LOADERS.lock().unwrap().as_mut() {
                 map.remove(&browser.identifier());
             }
         }
@@ -380,18 +418,32 @@ wrap_render_process_handler! {
             if !(url.starts_with("http://") || url.starts_with("https://")) {
                 return;
             }
-            let Some(script) = SCRIPTS.lock().unwrap().as_ref().and_then(|map| map.get(&browser.identifier()).cloned()) else {
+            let script = SCRIPTS.lock().unwrap().as_ref().and_then(|map| map.get(&browser.identifier()).cloned());
+            let loader = LOADERS.lock().unwrap().as_ref().and_then(|map| map.get(&browser.identifier()).cloned());
+            if script.is_none() && loader.is_none() {
                 return;
-            };
+            }
             let Some(global) = context.global() else {
                 return;
             };
-            let mut handler = CompileBuilder::new();
-            let mut function = v8_value_create_function(Some(&"__mimirCompile".into()), Some(&mut handler));
-            global.set_value_bykey(Some(&"__mimirCompile".into()), function.as_mut(), V8Propertyattribute::default());
-            let mut result = None;
-            let mut error = None;
-            context.eval(Some(&script.as_str().into()), Some(&"mimir-ubo:content".into()), 1, Some(&mut result), Some(&mut error));
+            let install = |global: &V8Value| {
+                let mut handler = CompileBuilder::new();
+                let mut function = v8_value_create_function(Some(&"__mimirCompile".into()), Some(&mut handler));
+                global.set_value_bykey(Some(&"__mimirCompile".into()), function.as_mut(), V8Propertyattribute::default());
+            };
+            if let Some(loader) = loader {
+                install(&global);
+                let mut result = None;
+                let mut error = None;
+                context.eval(Some(&loader.as_str().into()), Some(&"mimir-ubo:extensions".into()), 1, Some(&mut result), Some(&mut error));
+            }
+            if let Some(script) = script {
+                install(&global);
+                let mut result = None;
+                let mut error = None;
+                context.eval(Some(&script.as_str().into()), Some(&"mimir-ubo:content".into()), 1, Some(&mut result), Some(&mut error));
+            }
+            global.delete_value_bykey(Some(&"__mimirCompile".into()));
         }
     }
 }

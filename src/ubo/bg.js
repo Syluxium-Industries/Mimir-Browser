@@ -191,17 +191,24 @@ const ResourceType = {};
 for (const t of ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font', 'object', 'xmlhttprequest', 'ping', 'csp_report', 'media', 'websocket', 'webtransport', 'webbundle', 'other']) {
     ResourceType[t.toUpperCase()] = t;
 }
-function wrEvent() {
+function wrEvent(name) {
     const ev = new Ev();
     const add = ev.addListener.bind(ev);
-    ev.addListener = (f) => add(f);
+    let told = false;
+    ev.addListener = (f) => {
+        add(f);
+        if (name === 'onBeforeRequest' && !told) {
+            told = true;
+            post('filtering', {});
+        }
+    };
     return ev;
 }
 const webRequest = {
     ResourceType,
     MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES: 20,
     handlerBehaviorChanged: local(() => undefined),
-    onBeforeRequest: wrEvent(),
+    onBeforeRequest: wrEvent('onBeforeRequest'),
     onBeforeSendHeaders: wrEvent(),
     onSendHeaders: wrEvent(),
     onHeadersReceived: wrEvent(),

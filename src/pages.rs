@@ -31,6 +31,10 @@ pub struct Pages {
     edit_error: Option<String>,
     pub clear: Option<ClearDialog>,
     pub bookmark_all: bool,
+    pub new_folder: Option<String>,
+    folder_view: Option<String>,
+    renaming: Option<(String, String)>,
+    confirm_folder_delete: Option<String>,
     pub print_offer: bool,
     pub devtools_offer: bool,
 }
@@ -173,7 +177,7 @@ pub fn bookmarks_page(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<
     ui.horizontal(|ui| {
         ui.heading("Bookmarks");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add_enabled(!bookmarks.items.is_empty(), Button::new("Export...")).on_hover_text("Save as an HTML file that Firefox and Chrome can import").clicked() {
+            if ui.add_enabled(!bookmarks.items.is_empty(), Button::new("Export...")).on_hover_text("Save as an HTML file that Firefox and Chrome can import, with folders").clicked() {
                 if let Some(path) = rfd::FileDialog::new().set_title("Export Bookmarks").set_file_name("bookmarks.html").add_filter("Bookmarks file", &["html", "htm"]).save_file() {
                     *notice = Some(match std::fs::write(&path, bookmarks.export_html()) {
                         Ok(()) => format!("{} bookmark{} exported to {}.", bookmarks.items.len(), if bookmarks.items.len() == 1 { "" } else { "s" }, path.display()),
@@ -181,7 +185,7 @@ pub fn bookmarks_page(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<
                     });
                 }
             }
-            if ui.button("Import...").on_hover_text("Read a bookmarks HTML file exported from Firefox, Chrome or another browser").clicked() {
+            if ui.button("Import...").on_hover_text("Read a bookmarks HTML file exported from Firefox, Chrome or another browser, with its folders").clicked() {
                 if let Some(path) = rfd::FileDialog::new().set_title("Import Bookmarks").add_filter("Bookmarks file", &["html", "htm"]).pick_file() {
                     *notice = Some(match std::fs::read(&path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()) {
                         Ok(text) => match bookmarks.import_html(&text) {
@@ -192,54 +196,189 @@ pub fn bookmarks_page(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<
                     });
                 }
             }
+            if ui.button("New Folder").clicked() {
+                pages.new_folder = Some(String::new());
+            }
         });
     });
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut pages.bookmark_search).desired_width(360.0).hint_text("Search bookmarks"));
+        ui.add(egui::TextEdit::singleline(&mut pages.bookmark_search).desired_width(360.0).hint_text("Search all bookmarks"));
         if !pages.bookmark_search.is_empty() && ui.small_button("Clear").clicked() {
             pages.bookmark_search.clear();
         }
+        ui.label(RichText::new("Drag bookmarks to reorder them, or onto a folder to move them.").small().weak());
     });
     ui.add_space(8.0);
-    if bookmarks.items.is_empty() {
-        ui.add_space(40.0);
-        ui.vertical_centered(|ui| ui.label("No bookmarks yet. Add one with the star or Ctrl+D, or import a file."));
-        return;
+    let mut changes: Vec<crate::ui::BookmarkChange> = Vec::new();
+    let folders = bookmarks.all_folders();
+    if let Some(view) = pages.folder_view.clone() {
+        if !view.is_empty() && !folders.contains(&view) {
+            pages.folder_view = None;
+        }
     }
+    let total_width = ui.available_width().min(1180.0);
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(egui::vec2(250.0, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(230.0);
+            ui.set_min_height(320.0);
+            ui.label(RichText::new("Folders").strong());
+            ui.add_space(2.0);
+            if ui.selectable_label(pages.folder_view.is_none(), format!("All bookmarks ({})", bookmarks.items.len())).clicked() {
+                pages.folder_view = None;
+            }
+            let top = ui.selectable_label(pages.folder_view.as_deref() == Some(""), format!("Bookmarks bar ({})", bookmarks.items_in("").len()));
+            if top.clicked() {
+                pages.folder_view = Some(String::new());
+            }
+            crate::ui::folder_drop_target(ui, &top, "", &mut changes);
+            egui::ScrollArea::vertical().id_salt("mimir-folder-list").max_height(420.0).show(ui, |ui| {
+                for folder in &folders {
+                    let depth = folder.matches('/').count() + 1;
+                    ui.horizontal(|ui| {
+                        ui.add_space(depth as f32 * 14.0);
+                        let label = format!("{} ({})", crate::bookmarks::name_of(folder), bookmarks.count_in(folder));
+                        let response = ui.add(egui::Button::selectable(pages.folder_view.as_deref() == Some(folder.as_str()), label).sense(egui::Sense::click_and_drag()));
+                        if response.clicked() {
+                            pages.folder_view = Some(folder.clone());
+                        }
+                        if response.drag_started() {
+                            response.dnd_set_drag_payload(crate::ui::BookmarkDrag::Folder(folder.clone()));
+                        }
+                        crate::ui::folder_drop_target(ui, &response, folder, &mut changes);
+                    });
+                }
+            });
+            if let Some(name) = pages.new_folder.as_mut() {
+                ui.separator();
+                let parent = pages.folder_view.clone().unwrap_or_default();
+                ui.label(RichText::new(if parent.is_empty() { "New folder".to_string() } else { format!("New folder in {}", crate::bookmarks::name_of(&parent)) }).small());
+                let field = ui.add(egui::TextEdit::singleline(name).hint_text("Folder name").desired_width(200.0));
+                field.request_focus();
+                let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let mut close = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                ui.horizontal(|ui| {
+                    if (ui.button("Create").clicked() || enter) && !name.trim().is_empty() {
+                        let path = if parent.is_empty() { name.trim().replace('/', "-") } else { format!("{parent}/{}", name.trim().replace('/', "-")) };
+                        match bookmarks.create_folder(&path) {
+                            Ok(path) => pages.folder_view = Some(path),
+                            Err(error) => *notice = Some(format!("Could not create the folder: {error}")),
+                        }
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+                if close {
+                    pages.new_folder = None;
+                }
+            }
+            if let Some(view) = pages.folder_view.clone().filter(|view| !view.is_empty()) {
+                ui.separator();
+                if let Some((path, name)) = pages.renaming.as_mut().filter(|(path, _)| *path == view) {
+                    let field = ui.add(egui::TextEdit::singleline(name).desired_width(200.0));
+                    let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    let mut done = false;
+                    ui.horizontal(|ui| {
+                        if ui.button("Rename").clicked() || enter {
+                            match bookmarks.rename_folder(path, name) {
+                                Ok(renamed) => pages.folder_view = Some(renamed),
+                                Err(error) => *notice = Some(format!("Could not rename the folder: {error}")),
+                            }
+                            done = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            done = true;
+                        }
+                    });
+                    if done {
+                        pages.renaming = None;
+                    }
+                } else if pages.confirm_folder_delete.as_deref() == Some(view.as_str()) {
+                    ui.label(RichText::new(format!("Delete \u{201c}{}\u{201d}?", crate::bookmarks::name_of(&view))).small());
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Keep Its Bookmarks").on_hover_text("Moves its bookmarks to the folder above").clicked() {
+                            if let Err(error) = bookmarks.delete_folder(&view, true) {
+                                *notice = Some(format!("Could not delete the folder: {error}"));
+                            }
+                            pages.confirm_folder_delete = None;
+                            pages.folder_view = Some(crate::bookmarks::parent_of(&view));
+                        }
+                        if ui.button("Delete Everything").clicked() {
+                            if let Err(error) = bookmarks.delete_folder(&view, false) {
+                                *notice = Some(format!("Could not delete the folder: {error}"));
+                            }
+                            pages.confirm_folder_delete = None;
+                            pages.folder_view = Some(crate::bookmarks::parent_of(&view));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            pages.confirm_folder_delete = None;
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Rename").clicked() {
+                            pages.renaming = Some((view.clone(), crate::bookmarks::name_of(&view).to_string()));
+                        }
+                        if ui.small_button("Delete").clicked() {
+                            pages.confirm_folder_delete = Some(view.clone());
+                        }
+                        if ui.small_button("Open All").clicked() {
+                            for index in bookmarks.items_in(&view) {
+                                actions.push(Action::GoNewTab(bookmarks.items[index].1.to_string()));
+                            }
+                        }
+                    });
+                }
+            }
+        }));
+        ui.allocate_ui_with_layout(egui::vec2((total_width - 262.0).max(320.0), ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
+            bookmark_rows(ui, pages, bookmarks, &folders, actions, &mut changes);
+        });
+    });
+    crate::ui::apply_bookmark_changes(bookmarks, changes, notice);
+}
+
+fn bookmark_rows(ui: &mut egui::Ui, pages: &mut Pages, bookmarks: &mut crate::bookmarks::Bookmarks, folders: &[String], actions: &mut Vec<Action>, changes: &mut Vec<crate::ui::BookmarkChange>) {
     let wanted = terms(&pages.bookmark_search);
-    let shown: Vec<usize> = (0..bookmarks.items.len())
-        .filter(|index| {
+    let searching = !wanted.is_empty();
+    let shown: Vec<usize> = if searching {
+        (0..bookmarks.items.len()).filter(|index| {
             let (title, url) = &bookmarks.items[*index];
             matches(&wanted, url.as_str(), title)
-        })
-        .collect();
-    if shown.is_empty() {
-        ui.label("No bookmarks match.");
+        }).collect()
+    } else {
+        match &pages.folder_view {
+            None => (0..bookmarks.items.len()).collect(),
+            Some(folder) => bookmarks.items_in(folder),
+        }
+    };
+    if bookmarks.items.is_empty() {
+        ui.add_space(40.0);
+        ui.label("No bookmarks yet. Add one with the star or Ctrl+D, or import a file.");
         return;
     }
-    enum Change {
-        Save(usize, String, String),
-        Remove(usize),
-        Move(usize, usize),
+    if shown.is_empty() {
+        ui.label(if searching { "No bookmarks match." } else { "This folder has no bookmarks. Drag some here, or onto it in the folder list." });
+        return;
     }
-    let mut change = None;
-    let count = bookmarks.items.len();
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_max_width(1000.0);
+    let mut edit_result: Option<Result<(), String>> = None;
+    egui::ScrollArea::vertical().id_salt("mimir-bookmark-rows").auto_shrink([false, false]).show(ui, |ui| {
         for index in shown {
             let (title, url) = bookmarks.items[index].clone();
-            egui::Frame::group(ui.style()).show(ui, |ui| {
+            let folder = bookmarks.folder_of(index).to_string();
+            let frame = egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let editing = pages.editing.as_ref().is_some_and(|(at, _, _)| *at == index);
                 if editing {
                     if let Some((_, name, address)) = pages.editing.as_mut() {
                         egui::Grid::new(("mimir-bookmark-edit", index)).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                             ui.label("Name");
-                            ui.add(egui::TextEdit::singleline(name).desired_width(520.0));
+                            ui.add(egui::TextEdit::singleline(name).desired_width(460.0));
                             ui.end_row();
                             ui.label("Address");
-                            ui.add(egui::TextEdit::singleline(address).desired_width(520.0));
+                            ui.add(egui::TextEdit::singleline(address).desired_width(460.0));
                             ui.end_row();
                         });
                         if let Some(error) = &pages.edit_error {
@@ -248,7 +387,7 @@ pub fn bookmarks_page(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<
                         let mut cancel = false;
                         ui.horizontal(|ui| {
                             if ui.button("Save").clicked() {
-                                change = Some(Change::Save(index, name.clone(), address.clone()));
+                                edit_result = Some(bookmarks.update(index, &name.clone(), &address.clone()));
                             }
                             if ui.button("Cancel").clicked() {
                                 cancel = true;
@@ -261,7 +400,21 @@ pub fn bookmarks_page(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<
                     }
                 } else {
                     ui.horizontal(|ui| {
-                        let width = (ui.available_width() - 250.0).max(160.0);
+                        let (grip_rect, grip) = ui.allocate_exact_size(egui::vec2(14.0, 30.0), egui::Sense::drag());
+                        let dot = if grip.hovered() || grip.dragged() { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+                        for row in 0..3 {
+                            for column in 0..2 {
+                                ui.painter().circle_filled(grip_rect.center() + egui::vec2(column as f32 * 5.0 - 2.5, row as f32 * 5.0 - 5.0), 1.3, dot);
+                            }
+                        }
+                        let grip = grip.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to reorder or move into a folder");
+                        if grip.drag_started() {
+                            grip.dnd_set_drag_payload(crate::ui::BookmarkDrag::Item(index));
+                        }
+                        if grip.dragged() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        }
+                        let width = (ui.available_width() - 330.0).max(160.0);
                         ui.vertical(|ui| {
                             ui.set_width(width);
                             ui.spacing_mut().item_spacing.y = 0.0;
@@ -270,54 +423,47 @@ pub fn bookmarks_page(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<
                             }
                             ui.horizontal(|ui| {
                                 ui.add_space(8.0);
-                                ui.label(RichText::new(crate::ui::truncate_text(url.as_str(), (width / 6.5) as usize)).small().weak());
+                                let place = if folder.is_empty() { String::new() } else { format!("{}  ·  ", folder.replace('/', " › ")) };
+                                ui.label(RichText::new(format!("{place}{}", crate::ui::truncate_text(url.as_str(), (width / 6.5) as usize))).small().weak());
                             });
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Delete").clicked() {
-                                change = Some(Change::Remove(index));
+                                changes.push(crate::ui::BookmarkChange::Remove(index));
                             }
                             if ui.small_button("Edit").clicked() {
                                 pages.editing = Some((index, title.clone(), url.to_string()));
                                 pages.edit_error = None;
                             }
-                            if ui.add_enabled(index + 1 < count, Button::new("Down").small()).on_hover_text("Move down").clicked() {
-                                change = Some(Change::Move(index, index + 1));
-                            }
-                            if ui.add_enabled(index > 0, Button::new("Up").small()).on_hover_text("Move up").clicked() {
-                                change = Some(Change::Move(index, index - 1));
-                            }
+                            let shown_folder = if folder.is_empty() { "Bookmarks bar".to_string() } else { crate::bookmarks::name_of(&folder).to_string() };
+                            egui::ComboBox::from_id_salt(("mimir-bookmark-folder", index)).width(130.0).selected_text(shown_folder).show_ui(ui, |ui| {
+                                if ui.selectable_label(folder.is_empty(), "Bookmarks bar").clicked() && !folder.is_empty() {
+                                    changes.push(crate::ui::BookmarkChange::Into(crate::ui::BookmarkDrag::Item(index), String::new()));
+                                }
+                                for option in folders {
+                                    let depth = option.matches('/').count();
+                                    let label = format!("{}{}", "   ".repeat(depth), crate::bookmarks::name_of(option));
+                                    if ui.selectable_label(folder == *option, label).clicked() && folder != *option {
+                                        changes.push(crate::ui::BookmarkChange::Into(crate::ui::BookmarkDrag::Item(index), option.clone()));
+                                    }
+                                }
+                            });
                         });
                     });
                 }
             });
+            crate::ui::item_drop_target(ui, &frame.response, index, changes);
             ui.add_space(2.0);
         }
     });
-    let result = match change {
-        Some(Change::Save(index, name, address)) => match bookmarks.update(index, &name, &address) {
+    if let Some(result) = edit_result {
+        match result {
             Ok(()) => {
                 pages.editing = None;
                 pages.edit_error = None;
-                Ok(())
             },
-            Err(error) => {
-                pages.edit_error = Some(error);
-                Ok(())
-            },
-        },
-        Some(Change::Remove(index)) => {
-            pages.editing = None;
-            bookmarks.remove(index)
-        },
-        Some(Change::Move(from, to)) => {
-            pages.editing = None;
-            bookmarks.shift(from, to)
-        },
-        None => Ok(()),
-    };
-    if let Err(error) = result {
-        *notice = Some(format!("Could not save bookmarks: {error}"));
+            Err(error) => pages.edit_error = Some(error),
+        }
     }
 }
 

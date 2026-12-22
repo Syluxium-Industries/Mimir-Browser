@@ -27,6 +27,15 @@ pub enum Action {
     DockNav(browser::Side, i8),
     MoveTab(usize, usize),
     TabToWindow(usize),
+    StartTabDrag(usize),
+    ExtensionClick(String, egui::Rect),
+    ExtensionOptions(String),
+    ExtensionDisable(String),
+    ExtensionRemove(String),
+    ExtensionMenu(String, String, serde_json::Value),
+    NewContainerTab(String),
+    ReopenInContainer(usize, Option<String>),
+    OpenInContainer(url::Url, String),
     CheckUpdates,
     SaveAndClose(usize),
     OpenInBrowser,
@@ -120,6 +129,11 @@ pub struct UiState {
     pub notice: Option<String>,
     pub bookmarks: Bookmarks,
     pub drop_hover: bool,
+    pub tab_drag_between_windows: bool,
+    pub popup_anchor: Option<egui::Rect>,
+    pub notice_since: Option<(String, std::time::Instant)>,
+    pub popup_rect: Option<egui::Rect>,
+    pub popup_focus: bool,
     pub autoscroll_at: Option<egui::Pos2>,
     pub settings: Settings,
     pub menu_peek: bool,
@@ -144,7 +158,7 @@ pub struct UiState {
     dragging: Option<Dragged>,
     drag_last: Option<egui::Pos2>,
     tab_strip: Option<egui::Rect>,
-    tab_rects: Vec<egui::Rect>,
+    pub tab_rects: Vec<egui::Rect>,
     pub page_origin: Option<egui::Pos2>,
     dock_rects: Vec<(browser::Side, egui::Rect)>,
     pub dock_web_rects: Vec<(browser::Side, egui::Rect)>,
@@ -205,6 +219,14 @@ fn handle_drag(ctx: &Context, browser: &Browser, state: &mut UiState, actions: &
     let outside = !screen.shrink(2.0).contains(pointer);
     if outside {
         ctx.request_repaint();
+        if down && state.tab_drag_between_windows {
+            if let Dragged::Tab(index) = dragged {
+                state.dragging = None;
+                state.drag_last = None;
+                actions.push(Action::StartTabDrag(index));
+                return;
+            }
+        }
         if down {
             return;
         }
@@ -743,6 +765,12 @@ fn draw_page_menu(ctx: &Context, browser: &Browser, top: f32, state: &UiState, a
                         if item(ui, "Open Link in Background Tab", "") {
                             command = Some(PageCommand::OpenBackground(link.clone()));
                         }
+                        let mut picked = None;
+                        container_menu(ui, "Open Link in New Container Tab", |id| picked = Some(id));
+                        if let Some(id) = picked {
+                            actions.push(Action::OpenInContainer(link.clone(), id));
+                            command = Some(PageCommand::Dismiss);
+                        }
                         ui.separator();
                         if item(ui, "Copy Link", "") {
                             ctx.copy_text(link.to_string());
@@ -876,6 +904,10 @@ fn draw_page_menu(ctx: &Context, browser: &Browser, top: f32, state: &UiState, a
                             command = Some(PageCommand::OtherEngine);
                         }
                     }
+                    if let Some((host, id, info)) = extension_menu_items(ui, &hit, page.url.as_ref(), !any) {
+                        actions.push(Action::ExtensionMenu(host, id, info));
+                        command = Some(PageCommand::Dismiss);
+                    }
                 });
             });
         });
@@ -885,6 +917,342 @@ fn draw_page_menu(ctx: &Context, browser: &Browser, top: f32, state: &UiState, a
     if let Some(command) = command {
         actions.push(Action::Page(command));
     }
+}
+
+#[derive(Clone)]
+pub enum BookmarkDrag {
+    Item(usize),
+    Folder(String),
+}
+
+pub enum BookmarkChange {
+    Before(BookmarkDrag, usize),
+    After(BookmarkDrag, usize),
+    Into(BookmarkDrag, String),
+    Remove(usize),
+}
+
+pub fn apply_bookmark_changes(bookmarks: &mut crate::bookmarks::Bookmarks, changes: Vec<BookmarkChange>, notice: &mut Option<String>) {
+    for change in changes {
+        let result = match change {
+            BookmarkChange::Before(BookmarkDrag::Item(index), target) => bookmarks.move_before(index, target),
+            BookmarkChange::After(BookmarkDrag::Item(index), target) => bookmarks.move_after(index, target),
+            BookmarkChange::Before(BookmarkDrag::Folder(path), target) | BookmarkChange::After(BookmarkDrag::Folder(path), target) => {
+                let into = bookmarks.folder_of(target).to_string();
+                bookmarks.move_folder(&path, &into)
+            },
+            BookmarkChange::Into(BookmarkDrag::Item(index), folder) => bookmarks.set_folder(index, &folder),
+            BookmarkChange::Into(BookmarkDrag::Folder(path), folder) => bookmarks.move_folder(&path, &folder),
+            BookmarkChange::Remove(index) => bookmarks.remove(index),
+        };
+        if let Err(error) = result {
+            *notice = Some(format!("Could not save bookmarks: {error}"));
+        }
+    }
+}
+
+fn paint_folder_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let r = egui::Rect::from_center_size(rect.center(), egui::vec2(13.0, 10.0));
+    painter.rect_filled(egui::Rect::from_min_max(r.min, egui::pos2(r.min.x + 5.5, r.min.y + 2.5)), 1.0, color);
+    painter.rect_filled(egui::Rect::from_min_max(egui::pos2(r.min.x, r.min.y + 1.5), r.max), 1.5, color);
+}
+
+fn drop_marker(ui: &egui::Ui, rect: egui::Rect, horizontal: bool, before: bool) {
+    let color = ui.style().visuals.selection.bg_fill;
+    let stroke = egui::Stroke::new(2.5, color);
+    if horizontal {
+        let x = if before { rect.left() - 1.0 } else { rect.right() + 1.0 };
+        ui.painter().line_segment([egui::pos2(x, rect.top() + 2.0), egui::pos2(x, rect.bottom() - 2.0)], stroke);
+    } else {
+        let y = if before { rect.top() } else { rect.bottom() };
+        ui.painter().line_segment([egui::pos2(rect.left() + 4.0, y), egui::pos2(rect.right() - 4.0, y)], stroke);
+    }
+}
+
+fn item_drop(ui: &egui::Ui, response: &egui::Response, index: usize, horizontal: bool, changes: &mut Vec<BookmarkChange>) {
+    let pointer = ui.input(|input| input.pointer.interact_pos());
+    let before = pointer.is_some_and(|pos| if horizontal { pos.x < response.rect.center().x } else { pos.y < response.rect.center().y });
+    if let Some(payload) = response.dnd_hover_payload::<BookmarkDrag>() {
+        if !matches!(&*payload, BookmarkDrag::Item(dragged) if *dragged == index) {
+            drop_marker(ui, response.rect, horizontal, before);
+        }
+    }
+    if let Some(payload) = response.dnd_release_payload::<BookmarkDrag>() {
+        let payload = (*payload).clone();
+        if !matches!(&payload, BookmarkDrag::Item(dragged) if *dragged == index) {
+            changes.push(if before { BookmarkChange::Before(payload, index) } else { BookmarkChange::After(payload, index) });
+        }
+    }
+}
+
+fn folder_drop(ui: &egui::Ui, response: &egui::Response, folder: &str, changes: &mut Vec<BookmarkChange>) {
+    if let Some(payload) = response.dnd_hover_payload::<BookmarkDrag>() {
+        if !matches!(&*payload, BookmarkDrag::Folder(path) if path == folder) {
+            ui.painter().rect_stroke(response.rect.expand(1.0), 4.0, egui::Stroke::new(2.0, ui.style().visuals.selection.bg_fill), egui::StrokeKind::Outside);
+        }
+    }
+    if let Some(payload) = response.dnd_release_payload::<BookmarkDrag>() {
+        let payload = (*payload).clone();
+        if !matches!(&payload, BookmarkDrag::Folder(path) if path == folder || folder.starts_with(&format!("{path}/"))) {
+            changes.push(BookmarkChange::Into(payload, folder.to_string()));
+        }
+    }
+}
+
+pub fn folder_drop_target(ui: &egui::Ui, response: &egui::Response, folder: &str, changes: &mut Vec<BookmarkChange>) {
+    folder_drop(ui, response, folder, changes);
+}
+
+pub fn item_drop_target(ui: &egui::Ui, response: &egui::Response, index: usize, changes: &mut Vec<BookmarkChange>) {
+    item_drop(ui, response, index, false, changes);
+}
+
+fn bookmark_bar_item(ui: &mut egui::Ui, bookmarks: &crate::bookmarks::Bookmarks, index: usize, actions: &mut Vec<Action>, changes: &mut Vec<BookmarkChange>) {
+    let (title, url) = &bookmarks.items[index];
+    let response = ui.add(Button::new(truncate(title, 22)).small().sense(egui::Sense::click_and_drag())).on_hover_text(url.as_str());
+    if response.drag_started() {
+        response.dnd_set_drag_payload(BookmarkDrag::Item(index));
+    }
+    if response.clicked() {
+        actions.push(Action::OpenBookmark(url.clone()));
+    }
+    if response.middle_clicked() {
+        actions.push(Action::GoNewTab(url.to_string()));
+    }
+    item_drop(ui, &response, index, true, changes);
+    response.context_menu(|ui| bookmark_context(ui, url, index, actions, changes));
+}
+
+fn bookmark_context(ui: &mut egui::Ui, url: &url::Url, index: usize, actions: &mut Vec<Action>, changes: &mut Vec<BookmarkChange>) {
+    if ui.button("Open").clicked() {
+        actions.push(Action::OpenBookmark(url.clone()));
+        ui.close();
+    }
+    if ui.button("Open in New Tab").clicked() {
+        actions.push(Action::GoNewTab(url.to_string()));
+        ui.close();
+    }
+    if ui.button("Copy Address").clicked() {
+        ui.ctx().copy_text(url.to_string());
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Edit or Move...").clicked() {
+        actions.push(Action::OpenInternal(browser::Internal::Bookmarks));
+        ui.close();
+    }
+    if ui.button("Delete").clicked() {
+        changes.push(BookmarkChange::Remove(index));
+        ui.close();
+    }
+}
+
+fn bookmark_folder_button(ui: &mut egui::Ui, bookmarks: &crate::bookmarks::Bookmarks, folder: &str, actions: &mut Vec<Action>, changes: &mut Vec<BookmarkChange>) {
+    let name = truncate(crate::bookmarks::name_of(folder), 22);
+    let text_color = ui.style().visuals.text_color();
+    let response = ui.add(Button::new(format!("\u{2002}\u{2002}\u{2002}{name}")).small().sense(egui::Sense::click_and_drag())).on_hover_text(format!("{} bookmarks", bookmarks.count_in(folder)));
+    paint_folder_icon(ui.painter(), egui::Rect::from_min_size(response.rect.min + egui::vec2(4.0, 0.0), egui::vec2(16.0, response.rect.height())), text_color.gamma_multiply(0.75));
+    if response.drag_started() {
+        response.dnd_set_drag_payload(BookmarkDrag::Folder(folder.to_string()));
+    }
+    folder_drop(ui, &response, folder, changes);
+    egui::Popup::menu(&response).show(|ui| {
+        folder_contents(ui, bookmarks, folder, actions, changes);
+    });
+}
+
+fn bookmark_folder_menu(ui: &mut egui::Ui, bookmarks: &crate::bookmarks::Bookmarks, folder: &str, actions: &mut Vec<Action>, changes: &mut Vec<BookmarkChange>) {
+    let text_color = ui.style().visuals.text_color();
+    let inner = ui.menu_button(format!("\u{2002}\u{2002}\u{2002}{}", truncate(crate::bookmarks::name_of(folder), 50)), |ui| {
+        folder_contents(ui, bookmarks, folder, actions, changes);
+    });
+    let response = inner.response.interact(egui::Sense::drag());
+    paint_folder_icon(ui.painter(), egui::Rect::from_min_size(response.rect.min + egui::vec2(4.0, 0.0), egui::vec2(16.0, response.rect.height())), text_color.gamma_multiply(0.75));
+    if response.drag_started() {
+        response.dnd_set_drag_payload(BookmarkDrag::Folder(folder.to_string()));
+    }
+    folder_drop(ui, &response, folder, changes);
+}
+
+fn folder_contents(ui: &mut egui::Ui, bookmarks: &crate::bookmarks::Bookmarks, folder: &str, actions: &mut Vec<Action>, changes: &mut Vec<BookmarkChange>) {
+    let subfolders = bookmarks.subfolders(folder);
+    let items = bookmarks.items_in(folder);
+    if subfolders.is_empty() && items.is_empty() {
+        ui.add_enabled(false, Button::new("Empty folder"));
+        return;
+    }
+    let room = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 60.0).max(120.0);
+    let wanted = ((subfolders.len() + items.len()) as f32 * 24.0 + 8.0).min(room);
+    egui::ScrollArea::vertical().id_salt(("mimir-bookmark-folder", folder.to_string())).max_height(room).min_scrolled_height(wanted).show(ui, |ui| {
+        for sub in &subfolders {
+            bookmark_folder_menu(ui, bookmarks, sub, actions, changes);
+        }
+        for index in &items {
+            bookmark_menu_item(ui, bookmarks, *index, actions, changes);
+        }
+    });
+    if items.len() > 1 {
+        ui.separator();
+        if ui.button(format!("Open All {} in Tabs", items.len())).clicked() {
+            for index in &items {
+                actions.push(Action::GoNewTab(bookmarks.items[*index].1.to_string()));
+            }
+            ui.close();
+        }
+    }
+}
+
+fn bookmark_menu_item(ui: &mut egui::Ui, bookmarks: &crate::bookmarks::Bookmarks, index: usize, actions: &mut Vec<Action>, changes: &mut Vec<BookmarkChange>) {
+    let (title, url) = &bookmarks.items[index];
+    let response = ui.add(Button::new(truncate(title, 60)).sense(egui::Sense::click_and_drag())).on_hover_text(url.as_str());
+    if response.drag_started() {
+        response.dnd_set_drag_payload(BookmarkDrag::Item(index));
+    }
+    if response.clicked() {
+        actions.push(Action::OpenBookmark(url.clone()));
+        ui.close();
+    }
+    if response.middle_clicked() {
+        actions.push(Action::GoNewTab(url.to_string()));
+    }
+    item_drop(ui, &response, index, false, changes);
+    response.context_menu(|ui| bookmark_context(ui, url, index, actions, changes));
+}
+
+fn container_menu(ui: &mut egui::Ui, label: &str, mut chosen: impl FnMut(String)) {
+    let list = crate::containers::list();
+    if list.is_empty() {
+        return;
+    }
+    ui.menu_button(label, |ui| {
+        for container in list {
+            if ui.button(RichText::new(format!("● {}", container.name)).color(crate::containers::color32(&container.color))).clicked() {
+                chosen(container.id.clone());
+                ui.close();
+            }
+        }
+    });
+}
+
+fn extension_menu_items(ui: &mut egui::Ui, hit: &browser::PageHit, page: Option<&url::Url>, plain_page: bool) -> Option<(String, String, serde_json::Value)> {
+    let menus = crate::extensions::menus();
+    if menus.is_empty() {
+        return None;
+    }
+    let page_url = page.map(|url| url.to_string()).unwrap_or_default();
+    let mut contexts = vec!["all"];
+    if plain_page {
+        contexts.push("page");
+    }
+    contexts.push("frame");
+    if hit.link.is_some() {
+        contexts.push("link");
+    }
+    if hit.image.is_some() {
+        contexts.push("image");
+    }
+    if hit.media.is_some() {
+        contexts.push("video");
+        contexts.push("audio");
+    }
+    if hit.selection.as_deref().is_some_and(|text| !text.trim().is_empty()) {
+        contexts.push("selection");
+    }
+    if hit.editable {
+        contexts.push("editable");
+    }
+    let target = hit.link.as_ref().or(hit.image.as_ref()).or(hit.media.as_ref()).map(|url| url.to_string());
+    let shown = |item: &crate::extensions::MenuItem| item.visible;
+    let fits = |item: &crate::extensions::MenuItem| {
+        shown(item)
+            && item.contexts.iter().any(|context| contexts.contains(&context.as_str()) || context == "all")
+            && (item.patterns.is_empty() || crate::extensions::api::matches_any(&item.patterns, &page_url))
+            && (item.target_patterns.is_empty() || target.as_ref().is_none_or(|target| crate::extensions::api::matches_any(&item.target_patterns, target)))
+    };
+    let selection = hit.selection.clone().unwrap_or_default();
+    let title = |item: &crate::extensions::MenuItem| item.title.replace("%s", &short(&selection, 32));
+    let info = |item: &crate::extensions::MenuItem| {
+        let mut info = serde_json::json!({ "menuItemId": item.id, "editable": hit.editable, "pageUrl": page_url, "frameUrl": page_url, "frameId": 0 });
+        if let Some(parent) = &item.parent {
+            info["parentMenuItemId"] = serde_json::json!(parent);
+        }
+        if let Some(link) = &hit.link {
+            info["linkUrl"] = serde_json::json!(link.as_str());
+        }
+        if let Some(image) = &hit.image {
+            info["srcUrl"] = serde_json::json!(image.as_str());
+            info["mediaType"] = serde_json::json!("image");
+        }
+        if let Some(media) = &hit.media {
+            info["srcUrl"] = serde_json::json!(media.as_str());
+            info["mediaType"] = serde_json::json!("video");
+        }
+        if !selection.is_empty() {
+            info["selectionText"] = serde_json::json!(selection);
+        }
+        if item.kind == "checkbox" || item.kind == "radio" {
+            info["wasChecked"] = serde_json::json!(item.checked);
+            info["checked"] = serde_json::json!(if item.kind == "checkbox" { !item.checked } else { true });
+        }
+        info
+    };
+    let mut picked = None;
+    let mut hosts: Vec<String> = Vec::new();
+    for item in &menus {
+        if !hosts.contains(&item.ext) {
+            hosts.push(item.ext.clone());
+        }
+    }
+    let mut first = true;
+    for host in hosts {
+        let items: Vec<&crate::extensions::MenuItem> = menus.iter().filter(|item| item.ext == host).collect();
+        let tops: Vec<&crate::extensions::MenuItem> = items.iter().copied().filter(|item| item.parent.is_none() && fits(item)).collect();
+        if tops.is_empty() {
+            continue;
+        }
+        if first {
+            ui.separator();
+            first = false;
+        }
+        fn draw(ui: &mut egui::Ui, item: &crate::extensions::MenuItem, all: &[&crate::extensions::MenuItem], fits: &dyn Fn(&crate::extensions::MenuItem) -> bool, title: &dyn Fn(&crate::extensions::MenuItem) -> String, picked: &mut Option<(String, String)>) {
+            let children: Vec<&crate::extensions::MenuItem> = all.iter().copied().filter(|child| child.parent.as_deref() == Some(item.id.as_str()) && fits(child)).collect();
+            if item.kind == "separator" {
+                ui.separator();
+                return;
+            }
+            let label = match item.kind.as_str() {
+                "checkbox" | "radio" if item.checked => format!("✓ {}", title(item)),
+                "checkbox" | "radio" => format!("    {}", title(item)),
+                _ => title(item),
+            };
+            if !children.is_empty() {
+                ui.menu_button(label, |ui| {
+                    for child in &children {
+                        draw(ui, child, all, fits, title, picked);
+                    }
+                });
+            } else if ui.add_enabled(item.enabled, egui::Button::new(label)).clicked() {
+                *picked = Some((item.ext.clone(), item.id.clone()));
+            }
+        }
+        let mut chosen: Option<(String, String)> = None;
+        if tops.len() == 1 {
+            draw(ui, tops[0], &items, &fits, &title, &mut chosen);
+        } else {
+            let name = crate::extensions::find(&host).map(|ext| ext.name).unwrap_or_default();
+            ui.menu_button(name, |ui| {
+                for top in &tops {
+                    draw(ui, top, &items, &fits, &title, &mut chosen);
+                }
+            });
+        }
+        if let Some((host, id)) = chosen {
+            if let Some(item) = items.iter().find(|item| item.id == id) {
+                picked = Some((host, id, info(item)));
+            }
+        }
+    }
+    picked
 }
 
 #[derive(Clone, Copy)]
@@ -2097,6 +2465,7 @@ fn main_menus(ui: &mut egui::Ui, browser: &Browser, state: &mut UiState, actions
         if item(ui, "New Tab", "Ctrl+T") {
             actions.push(Action::NewTab);
         }
+        container_menu(ui, "New Container Tab", |id| actions.push(Action::NewContainerTab(id)));
         if item(ui, "Open Folder...", "Ctrl+Shift+E") {
             if let Some(dir) = rfd::FileDialog::new().set_title("Open Folder").pick_folder() {
                 actions.push(Action::OpenFolder(dir));
@@ -2512,16 +2881,28 @@ fn main_menus(ui: &mut egui::Ui, browser: &Browser, state: &mut UiState, actions
         if item(ui, "Manage Bookmarks", "Ctrl+Shift+O") {
             actions.push(Action::OpenInternal(browser::Internal::Bookmarks));
         }
+        if item(ui, "New Bookmark Folder...", "") {
+            state.pages.new_folder = Some(String::new());
+            actions.push(Action::OpenInternal(browser::Internal::Bookmarks));
+        }
         ui.separator();
-        if state.bookmarks.items.is_empty() {
+        if state.bookmarks.items.is_empty() && state.bookmarks.empty_folders.is_empty() {
             ui.add_enabled(false, Button::new("No bookmarks yet"));
         }
-        for (title, url) in &state.bookmarks.items {
-            if ui.add(Button::new(truncate(title, 60))).on_hover_text(url.as_str()).clicked() {
-                actions.push(Action::OpenBookmark(url.clone()));
-                ui.close();
+        let mut changes: Vec<BookmarkChange> = Vec::new();
+        let folders = state.bookmarks.subfolders("");
+        let items = state.bookmarks.items_in("");
+        let room = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 24.0).max(120.0);
+        let wanted = ((folders.len() + items.len()) as f32 * 24.0 + 8.0).min(room);
+        egui::ScrollArea::vertical().id_salt("mimir-bookmarks-menu").max_height(room).min_scrolled_height(wanted).show(ui, |ui| {
+            for folder in &folders {
+                bookmark_folder_menu(ui, &state.bookmarks, folder, actions, &mut changes);
             }
-        }
+            for index in &items {
+                bookmark_menu_item(ui, &state.bookmarks, *index, actions, &mut changes);
+            }
+        });
+        apply_bookmark_changes(&mut state.bookmarks, changes, &mut state.notice);
     });
     ui.menu_button("Tools", |ui| {
         if item(ui, "Downloads", "Ctrl+J") {
@@ -2654,6 +3035,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     }
     let mut settings_changed = false;
     crate::ubo::set_enabled(state.settings.block_ads);
+    if crate::passwordsui::take_bookmarks_changed() {
+        state.bookmarks.reload();
+    }
     if crate::blockerui::take_reload() {
         actions.push(Action::Reload);
     }
@@ -2952,6 +3336,15 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                                 state.dragging = Some(Dragged::Tab(index));
                             }
                             tab_rects.push(response.rect);
+                            let container = browser.container_at(index).and_then(|id| crate::containers::get(&id));
+                            if let Some(container) = &container {
+                                let line = egui::Rect::from_min_max(egui::pos2(response.rect.left() + 3.0, response.rect.bottom() - 3.0), egui::pos2(response.rect.right() - 3.0, response.rect.bottom() - 0.5));
+                                ui.painter().rect_filled(line, 1.5, crate::containers::color32(&container.color));
+                            }
+                            let response = match &container {
+                                Some(container) => response.on_hover_text(format!("{} (container: {})", info.label, container.name)),
+                                None => response,
+                            };
                             match click {
                                 TabClick::Select => actions.push(Action::Activate(index)),
                                 TabClick::Close => request_close(browser, state, &mut actions, index),
@@ -2977,6 +3370,28 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                                 } else if browser.editor_at(index).is_some() && ui.button("Save").clicked() {
                                     actions.push(Action::Save(index));
                                     ui.close();
+                                }
+                                if let (Some(id), Some(site)) = (browser.container_at(index), browser.url_at(index).and_then(|url| crate::containers::site_of(&url))) {
+                                    let always = crate::containers::rules().iter().any(|(known, rule)| *known == site && *rule == id);
+                                    if ui.button(if always { format!("Stop Always Opening {site} Here") } else { format!("Always Open {site} in This Container") }).clicked() {
+                                        crate::containers::set_rule(&site, if always { None } else { Some(&id) });
+                                        ui.close();
+                                    }
+                                }
+                                if web && browser.url_at(index).is_some() && !crate::containers::list().is_empty() {
+                                    let current = browser.container_at(index);
+                                    ui.menu_button("Reopen in Container", |ui| {
+                                        if ui.add_enabled(current.is_some(), Button::new("No Container")).clicked() {
+                                            actions.push(Action::ReopenInContainer(index, None));
+                                            ui.close();
+                                        }
+                                        for container in crate::containers::list() {
+                                            if ui.add_enabled(current.as_deref() != Some(container.id.as_str()), Button::new(RichText::new(format!("● {}", container.name)).color(crate::containers::color32(&container.color)))).clicked() {
+                                                actions.push(Action::ReopenInContainer(index, Some(container.id.clone())));
+                                                ui.close();
+                                            }
+                                        }
+                                    });
                                 }
                                 let movable = browser.url_at(index).is_some() || browser.editor_at(index).is_some_and(|editor| editor.path.is_some());
                                 if ui.add_enabled(movable, Button::new("Move to New Window")).on_disabled_hover_text("Only web pages and saved files can move to another window").clicked() {
@@ -3106,7 +3521,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                             .on_hover_text("The address bar and buttons control the selected pane. Click the main page to control it instead.");
                     }
                     let field = ui.add_sized(
-                        [ui.available_width() - if state.settings.show_star { 36.0 } else { 0.0 } - if download_items.is_empty() && torrent_count == 0 { 0.0 } else { 36.0 } - zoom_width - if frameless && state.settings.tabs_below { CONTROLS_WIDTH + 8.0 } else { 0.0 }, 26.0],
+                        [ui.available_width() - crate::extensionsui::toolbar_count() as f32 * 32.0 - if state.settings.show_star { 36.0 } else { 0.0 } - if download_items.is_empty() && torrent_count == 0 { 0.0 } else { 36.0 } - zoom_width - if frameless && state.settings.tabs_below { CONTROLS_WIDTH + 8.0 } else { 0.0 }, 26.0],
                         egui::TextEdit::singleline(&mut state.location)
                             .id(location_id)
                             .hint_text(format!("Search with {} or enter address", if state.settings.engine == "Custom" { "your search engine" } else { state.settings.engine.as_str() })),
@@ -3157,6 +3572,18 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     if state.settings.show_star && icon_button(ui, Icon::Star(marked), current.is_some(), hint) {
                         actions.push(Action::ToggleBookmark(active_index));
                     }
+                    for event in crate::extensionsui::toolbar(ui, browser.active_tab_key().as_deref()) {
+                        actions.push(match event {
+                            crate::extensionsui::ButtonEvent::Manage => {
+                                crate::settingsui::show_extensions_section(ui.ctx());
+                                Action::OpenSettings
+                            },
+                            crate::extensionsui::ButtonEvent::Click(host, rect) => Action::ExtensionClick(host, rect),
+                            crate::extensionsui::ButtonEvent::Options(host) => Action::ExtensionOptions(host),
+                            crate::extensionsui::ButtonEvent::Disable(host) => Action::ExtensionDisable(host),
+                            crate::extensionsui::ButtonEvent::Remove(host) => Action::ExtensionRemove(host),
+                        });
+                    }
                     if !download_items.is_empty() || torrent_count > 0 {
                         let button = download_button(ui, &download_items, state.downloads_open);
                         if button.clicked() {
@@ -3180,16 +3607,61 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 }
                 let bar = Panel::top("bookmarks").show(root, |ui| {
                     let drag = window_drag_area(ui, &mut actions);
-                    ui.horizontal_wrapped(|ui| {
-                        if state.bookmarks.items.is_empty() {
+                    let mut changes: Vec<BookmarkChange> = Vec::new();
+                    ui.horizontal(|ui| {
+                        if state.bookmarks.items.is_empty() && state.bookmarks.empty_folders.is_empty() {
                             ui.label(RichText::new("Bookmarks you add with the star appear here.").small());
                         }
-                        for (title, url) in &state.bookmarks.items {
-                            if ui.small_button(truncate(title, 22)).on_hover_text(url.as_str()).clicked() {
-                                actions.push(Action::OpenBookmark(url.clone()));
+                        let font = egui::TextStyle::Button.resolve(ui.style());
+                        let padding = ui.spacing().button_padding.x * 2.0 + ui.spacing().item_spacing.x;
+                        let limit = ui.available_width() - 44.0;
+                        let mut used = 0.0;
+                        let folders = state.bookmarks.subfolders("");
+                        let items = state.bookmarks.items_in("");
+                        let total = folders.len() + items.len();
+                        let mut shown = 0;
+                        for folder in &folders {
+                            let width = ui.fonts_mut(|fonts| fonts.layout_no_wrap(truncate(crate::bookmarks::name_of(folder), 22), font.clone(), egui::Color32::WHITE).size().x) + padding + 18.0;
+                            if used + width > limit && shown > 0 {
+                                break;
+                            }
+                            used += width;
+                            shown += 1;
+                            bookmark_folder_button(ui, &state.bookmarks, folder, &mut actions, &mut changes);
+                        }
+                        if shown == folders.len() {
+                            for index in &items {
+                                let label = truncate(&state.bookmarks.items[*index].0, 22);
+                                let width = ui.fonts_mut(|fonts| fonts.layout_no_wrap(label, font.clone(), egui::Color32::WHITE).size().x) + padding;
+                                if used + width > limit && shown > 0 {
+                                    break;
+                                }
+                                used += width;
+                                shown += 1;
+                                bookmark_bar_item(ui, &state.bookmarks, *index, &mut actions, &mut changes);
                             }
                         }
+                        if shown < total {
+                            let skip_folders = shown.min(folders.len());
+                            let skip_items = shown.saturating_sub(folders.len());
+                            let rest_folders: Vec<String> = folders[skip_folders..].to_vec();
+                            let rest_items: Vec<usize> = items[skip_items..].to_vec();
+                            ui.menu_button("»", |ui| {
+                                let room = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 24.0).max(120.0);
+                                egui::ScrollArea::vertical().id_salt("mimir-bookmarks-overflow").max_height(room).min_scrolled_height(room.min((rest_folders.len() + rest_items.len()) as f32 * 24.0 + 8.0)).show(ui, |ui| {
+                                    for folder in &rest_folders {
+                                        bookmark_folder_menu(ui, &state.bookmarks, folder, &mut actions, &mut changes);
+                                    }
+                                    for index in &rest_items {
+                                        bookmark_menu_item(ui, &state.bookmarks, *index, &mut actions, &mut changes);
+                                    }
+                                });
+                            })
+                            .response
+                            .on_hover_text(format!("{} more", total - shown));
+                        }
                     });
+                    apply_bookmark_changes(&mut state.bookmarks, changes, &mut state.notice);
                     drag
                 });
                 bar.inner.context_menu(|ui| {
@@ -3731,9 +4203,69 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             });
     }
 
+    if let Some(site) = browser.location_prompt() {
+        egui::Window::new("mimir-location-prompt")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top + 12.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(RichText::new(format!("{site} wants to know your location")).strong().size(15.0));
+                ui.label(RichText::new("Mimir remembers your answer for this site. You can change it in Settings, General.").small());
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Allow").clicked() {
+                        browser.answer_location(true);
+                    }
+                    if ui.button("Block").clicked() {
+                        browser.answer_location(false);
+                    }
+                });
+            });
+    }
+
+    if let Some(prompt) = crate::extensions::permission_prompt() {
+        egui::Window::new("mimir-extension-permissions")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top + 12.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(RichText::new(format!("{} wants more permissions", prompt.name)).strong().size(15.0));
+                ui.add_space(4.0);
+                let mut seen = Vec::new();
+                for item in &prompt.items {
+                    let text = crate::extensions::describe_permission(item);
+                    if !seen.contains(&text) {
+                        ui.label(format!("• {text}"));
+                        seen.push(text);
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Allow").clicked() {
+                        crate::extensions::answer_permissions(prompt.id, true);
+                    }
+                    if ui.button("Deny").clicked() {
+                        crate::extensions::answer_permissions(prompt.id, false);
+                    }
+                });
+            });
+    }
+
     if let Some(notice) = state.notice.clone() {
+        let since = match &state.notice_since {
+            Some((text, when)) if *text == notice => *when,
+            _ => {
+                let now = std::time::Instant::now();
+                state.notice_since = Some((notice.clone(), now));
+                now
+            },
+        };
         let mut open = true;
-        egui::Window::new("Mimir")
+        let shown = egui::Window::new("Mimir")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -3741,8 +4273,15 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             .show(ctx, |ui| {
                 ui.label(notice);
             });
-        if !open {
+        let outside = shown.is_some_and(|shown| {
+            ctx.input(|input| input.pointer.any_pressed() && input.pointer.interact_pos().is_some_and(|pos| !shown.response.rect.contains(pos)))
+        });
+        let left = std::time::Duration::from_secs(15).saturating_sub(since.elapsed());
+        if !open || outside || left.is_zero() {
             state.notice = None;
+            state.notice_since = None;
+        } else {
+            ctx.request_repaint_after(left);
         }
     }
 

@@ -25,13 +25,12 @@ const GROUPS: [(&str, &str); 11] = [
     ("custom", "Custom"),
 ];
 
-const OPTIONS: [(&str, &str, &str); 7] = [
+const OPTIONS: [(&str, &str, &str); 6] = [
     ("collapseBlocked", "Hide the empty space left by blocked elements", "Pages close up around removed ads"),
     ("noCosmeticFiltering", "Block only network requests", "Leaves page elements that the lists would hide visible"),
     ("ignoreGenericCosmeticFilters", "Ignore generic element-hiding filters", "Faster; a few more ads may show"),
     ("noRemoteFonts", "Block web fonts", "Pages use your system's fonts"),
-    ("noScripting", "Turn off JavaScript on all sites", "Many sites stop working without it"),
-    ("suspendUntilListsAreLoaded", "Hold back requests until the lists are loaded", "The first page after starting Mimir loads a little later"),
+    ("suspendUntilListsAreLoaded", "Hold back requests until the lists are loaded", "Pages opened while Mimir starts wait until blocking is ready, so nothing gets through unfiltered"),
     ("cnameUncloakEnabled", "Look through disguised tracker addresses", "CNAME uncloaking"),
 ];
 
@@ -686,26 +685,6 @@ fn options_card(ui: &mut egui::Ui, pal: &Pal) {
             };
             if settingsui::switch_row(ui, pal, label, Some(detail), &mut value, false) {
                 changes.push((name.into(), Value::Bool(value)));
-            }
-            if name == "noCosmeticFiltering" {
-                if let Some(mut large) = options.get("noLargeMedia").and_then(Value::as_bool) {
-                    let title = format!("Block media elements larger than {} KB", media_size.trim());
-                    if settingsui::switch_row(ui, pal, &title, Some("Each blocked picture or video can be loaded with a click"), &mut large, false) {
-                        changes.push(("noLargeMedia".into(), Value::Bool(large)));
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(settingsui::small(pal, "Size limit"));
-                        let response = settingsui::input(ui, pal, &mut media_size, 60.0, "50");
-                        ui.label(settingsui::small(pal, "KB"));
-                        if response.lost_focus() {
-                            let size = media_size.trim().parse::<u64>().unwrap_or(0).min(1_000_000);
-                            media_size = size.to_string();
-                            if options.get("largeMediaSize").and_then(Value::as_u64) != Some(size) {
-                                changes.push(("largeMediaSize".into(), json!(size)));
-                            }
-                        }
-                    });
-                }
             }
         }
     });

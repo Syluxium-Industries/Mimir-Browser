@@ -268,6 +268,14 @@ pub fn integrate_appimage() {
     if std::fs::create_dir_all(desktop.parent().unwrap_or(&data)).is_ok() {
         let _ = std::fs::write(&desktop, entry);
     }
+    let _ = std::fs::File::open(data.join("icons/hicolor")).and_then(|dir| dir.set_modified(std::time::SystemTime::now()));
+    for tool in ["kbuildsycoca6", "kbuildsycoca5"] {
+        let spawned = std::process::Command::new(tool).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+        if let Ok(mut child) = spawned {
+            std::thread::spawn(move || child.wait());
+            break;
+        }
+    }
 }
 
 pub fn wait_for_previous() {

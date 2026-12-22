@@ -21,7 +21,7 @@ Mimir checks for a new version once a day. When one is out, a small bubble offer
 - Pages are drawn by [Servo](https://servo.org). Sites that need it open in Chromium through the [Chromium Embedded Framework](https://bitbucket.org/chromiumembedded/cef).
 - The engine is picked per site: your own rule first, then what Mimir has learned from earlier visits, then a built-in list, then Servo. A small badge on the tab shows when Chromium is used.
 - Address bar for addresses and searches, with suggestions from your history and bookmarks.
-- Bookmarks with a bookmarks bar and import and export as HTML, and browsing history with search.
+- Bookmarks with folders, a bookmarks bar and import and export as HTML (folders included). Drag bookmarks on the bar, in the Bookmarks menu or on the Manage Bookmarks page to rearrange them or move them into folders. Browsing history with search.
 - Private windows, zoom per site, find in page, print to PDF, view source, and real full screen for videos.
 - A right-click menu on pages with open in new tab, copy, save, and view source.
 - Follows the system's light or dark theme. Each site can be set to always light, always dark or force dark, which also darkens sites that have no dark look.
@@ -29,7 +29,25 @@ Mimir checks for a new version once a day. When one is out, a small bubble offer
 - Middle-click a link to open it in a background tab, or middle-click on a page and move the mouse to scroll.
 - Hold the left and right mouse buttons together and move the mouse sideways to zoom the page in and out.
 - Settings are grouped into sections with a search box, and follow your desktop's accent colour.
-- Built-in ad and tracker blocking using [uBlock Origin](https://github.com/gorhill/uBlock)'s engine and filter lists, in both Servo and Chromium tabs. Turn it on in Settings, pick filter lists, write your own filters, keep a list of trusted sites, or turn it off for one site from the Tools menu.
+- Built-in ad and tracker blocking using [uBlock Origin](https://github.com/gorhill/uBlock)'s engine and filter lists, in both Servo and Chromium tabs. Turn it on in Settings, pick filter lists, write your own filters, keep a list of trusted sites, or turn it off for one site from the Tools menu. Pages opened while Mimir starts wait until blocking is ready.
+- WebGL in Servo tabs. Sites that ask for your location get a prompt, and Mimir remembers your answer for each site.
+- Servo tabs keep their cookies and sign-ins after Mimir restarts.
+
+### Extensions
+- Install extensions from the Chrome Web Store, Firefox Add-ons, Edge Add-ons and Opera Add-ons: search both the Chrome Web Store and Firefox Add-ons from Mimir, paste a store link, or choose a `.crx`, `.xpi` or `.zip` file.
+- Chrome and Firefox extensions run side by side, in both Servo and Chromium tabs, with their toolbar buttons, popups, options pages and side panels.
+- A puzzle-piece button on the toolbar lists your extensions: open, pin, turn off or remove them, and search for new ones as you type.
+- Extensions from the stores update themselves.
+- Not every extension works yet; Mimir's extension support is new.
+
+### Containers
+- Keep sites apart in containers (Personal, Work, Banking, Shopping, or your own): each container has its own cookies, sign-ins and site data, in both Servo and Chromium tabs.
+- Open a container tab from the File menu, or by right-clicking a link or tab. Container tabs show a coloured line, and sites can be set to always open in a container.
+- Firefox Multi-Account Containers can see and use Mimir's containers.
+
+### Passwords
+- A password manager that keeps sign-ins encrypted with AES-256-GCM, with the key in the system keyring. Showing, copying or editing a saved password asks for your system password first.
+- Import bookmarks from other browsers on the same computer (tested with Firefox).
 
 ### Tabs, windows and split view
 
@@ -37,7 +55,7 @@ Mimir checks for a new version once a day. When one is out, a small bubble offer
 
 *One window, three tools: a web page docked on the left, a C++ file in the code editor on the right, and the serial terminal showing the device's live output along the bottom. Each pane has its own bar to move it to another side, back to the tabs, or close it.*
 
-- Drag tabs to reorder them, or out of the window to open them in a new window.
+- Drag tabs to reorder them, out of the window to open them in a new window, or into another Mimir window to move them there.
 - Dock web pages, the code editor, terminals and file transfers to the left, right or bottom of the window, by dragging a tab onto the side or from the tab's menu. Show two web pages side by side.
 - Resize docked panes with the dividers. The address bar and toolbar act on whichever pane you clicked last.
 

@@ -181,7 +181,7 @@ impl SiteEngines {
     }
 
     pub fn may_learn(&self, url: &Url) -> bool {
-        self.automatic && matches!(self.choose(url), (Engine::Servo, Why::Default))
+        self.automatic && matches!(url.scheme(), "http" | "https") && matches!(self.choose(url), (Engine::Servo, Why::Default))
     }
 
     pub fn set(&mut self, url: &Url, chromium: bool) -> Result<(), String> {

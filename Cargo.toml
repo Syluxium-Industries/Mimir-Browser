@@ -1,13 +1,13 @@
 [package]
 name = "mimir"
-version = "1.8.2"
+version = "1.8.3"
 edition = "2024"
 license = "MPL-2.0"
 description = "A plain, fast web browser"
 publish = false
 
 [dependencies]
-servo = { path = "vendor/servo/components/servo", features = ["subtlecrypto"] }
+servo = { path = "vendor/servo/components/servo", features = ["subtlecrypto", "webgl", "geolocation"] }
 winit = "0.30.13"
 euclid = "0.22"
 url = "2.5"
@@ -17,7 +17,7 @@ egui-winit = { version = "0.38", default-features = false, features = ["clipboar
 egui_glow = { version = "0.38", features = ["winit"] }
 glow = "0.17.0"
 tracing = "0.1"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 egui_extras = { version = "0.38", default-features = false, features = ["syntect"] }
 rfd = "0.15"
 percent-encoding = "2"
@@ -25,6 +25,7 @@ ureq = "3.6"
 encoding_rs = "0.8.44"
 similar = "2"
 base64 = "0.22"
+aes-gcm = "0.10"
 serde = "1"
 serde_json = "1"
 headers = "0.4"
@@ -53,6 +54,16 @@ crc = "3.4"
 keyring = "4"
 rand = { version = "0.10", features = ["thread_rng"] }
 roxmltree = "0.21"
+rusqlite = { version = "0.38", features = ["bundled"] }
+aes = "0.9"
+aes_gcm_11 = { package = "aes-gcm", version = "0.11" }
+cbc = "0.2"
+des = "0.9"
+hmac = "0.13"
+pbkdf2 = "0.13"
+sha1_11 = { package = "sha1", version = "0.11" }
+sha2_11 = { package = "sha2", version = "0.11" }
+tempfile = "3"
 
 [profile.release]
 debug = 1
@@ -60,6 +71,9 @@ debug = 1
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
+webext = { path = "crates/webext" }
+cookie = "0.18"
+resvg = "0.50"
 zbus = "5.19"
 libc = "0.2"
 

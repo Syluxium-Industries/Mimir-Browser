@@ -130,6 +130,9 @@ pub enum Icon {
     Tabs,
     Check,
     Search,
+    Key,
+    Puzzle,
+    Layers,
     ChevronRight,
     ChevronDown,
     Close,
@@ -216,6 +219,19 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
         Icon::Search => {
             painter.circle_stroke(p(11.0, 11.0), 6.5 * s, stroke);
             painter.line_segment([p(16.0, 16.0), p(20.5, 20.5)], stroke);
+        },
+        Icon::Key => {
+            painter.circle_stroke(p(8.0, 12.0), 4.0 * s, stroke);
+            painter.line_segment([p(12.0, 12.0), p(21.0, 12.0)], stroke);
+            painter.line_segment([p(17.0, 12.0), p(17.0, 15.5)], stroke);
+            painter.line_segment([p(20.0, 12.0), p(20.0, 15.5)], stroke);
+        },
+        Icon::Layers => {
+            line(vec![p(12.0, 4.0), p(21.0, 9.0), p(12.0, 14.0), p(3.0, 9.0), p(12.0, 4.0)]);
+            line(vec![p(3.0, 13.0), p(12.0, 18.0), p(21.0, 13.0)]);
+        },
+        Icon::Puzzle => {
+            line(vec![p(5.0, 8.0), p(9.5, 8.0), p(9.5, 6.5), p(10.5, 5.0), p(12.5, 5.0), p(13.5, 6.5), p(13.5, 8.0), p(18.0, 8.0), p(18.0, 11.5), p(19.5, 11.5), p(21.0, 12.5), p(21.0, 14.5), p(19.5, 15.5), p(18.0, 15.5), p(18.0, 19.0), p(5.0, 19.0), p(5.0, 8.0)]);
         },
         Icon::ChevronRight => line(vec![p(9.0, 6.0), p(15.0, 12.0), p(9.0, 18.0)]),
         Icon::ChevronDown => line(vec![p(6.0, 9.0), p(12.0, 15.0), p(18.0, 9.0)]),
@@ -481,6 +497,9 @@ pub enum Section {
     Appearance,
     Toolbars,
     Blocking,
+    Passwords,
+    Extensions,
+    Containers,
     Engines,
     Downloads,
     Editor,
@@ -488,7 +507,7 @@ pub enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 8] = [Section::General, Section::Appearance, Section::Toolbars, Section::Blocking, Section::Engines, Section::Downloads, Section::Editor, Section::Updates];
+    const ALL: [Section; 11] = [Section::General, Section::Appearance, Section::Toolbars, Section::Blocking, Section::Extensions, Section::Containers, Section::Passwords, Section::Engines, Section::Downloads, Section::Editor, Section::Updates];
 
     fn title(self) -> &'static str {
         match self {
@@ -496,6 +515,9 @@ impl Section {
             Section::Appearance => "Appearance",
             Section::Toolbars => "Toolbars and Tabs",
             Section::Blocking => "Ad and Tracker Blocking",
+            Section::Passwords => "Passwords",
+            Section::Extensions => "Extensions",
+            Section::Containers => "Containers",
             Section::Engines => "Site Engines",
             Section::Downloads => "Downloads",
             Section::Editor => "Text Editor",
@@ -516,6 +538,9 @@ impl Section {
             Section::Appearance => Icon::Moon,
             Section::Toolbars => Icon::Layout,
             Section::Blocking => Icon::Shield,
+            Section::Passwords => Icon::Key,
+            Section::Extensions => Icon::Puzzle,
+            Section::Containers => Icon::Layers,
             Section::Engines => Icon::Grid,
             Section::Downloads => Icon::Download,
             Section::Editor => Icon::Code,
@@ -529,6 +554,9 @@ impl Section {
             Section::Appearance => "Mimir's theme, dark looks for sites, and the size of the interface.",
             Section::Toolbars => "Which bars and buttons Mimir shows around the page.",
             Section::Blocking => "Built into Mimir, using uBlock Origin's engine and filter lists, in both Servo and Chromium tabs.",
+            Section::Containers => "Keep sites apart: each container has its own cookies, logins and site data.",
+            Section::Extensions => "Add-ons from the Chrome Web Store, Firefox Add-ons, Edge Add-ons and Opera Add-ons, running side by side.",
+            Section::Passwords => "Your saved sign-ins, encrypted on this computer. Import bookmarks and passwords from other browsers here too.",
             Section::Engines => "Mimir draws pages with Servo first and opens sites that need it in Chromium.",
             Section::Downloads => "Where files go, how fast they download, and BitTorrent.",
             Section::Editor => "How the built-in text and code editor behaves.",
@@ -538,16 +566,23 @@ impl Section {
 
     fn keywords(self) -> &'static str {
         match self {
-            Section::General => "start startup home page new tab search engine duckduckgo google bing brave startpage mojeek custom address bar",
+            Section::General => "start startup home page new tab search engine duckduckgo google bing brave startpage mojeek custom address bar location geolocation permission",
             Section::Appearance => "theme dark light system darken force dark size scale zoom interface site themes",
             Section::Toolbars => "menu bar bookmarks toolbar tabs below back forward reload home star buttons",
             Section::Blocking => "ads ad block blocker trackers ublock filters lists trusted sites allow whitelist fonts javascript cosmetic",
+            Section::Containers => "container containers identity identities multi account accounts cookies separate work personal banking shopping profile isolate",
+            Section::Extensions => "extension extensions add-on add-ons addon addons plugin plugins chrome web store firefox edge opera brave crx xpi popup toolbar",
+            Section::Passwords => "password passwords login logins sign-in vault keyring import firefox chrome brave opera vivaldi edge chromium bookmarks",
             Section::Engines => "servo chromium engine site rules switch",
             Section::Downloads => "download folder save ask connections speed limit torrent magnet seed sort types",
             Section::Editor => "editor code tab width indent spaces autocomplete guides brackets minimap autosave folder panel",
             Section::Updates => "update version check",
         }
     }
+}
+
+pub fn show_extensions_section(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("mimir-settings-section"), Section::Extensions));
 }
 
 fn nav_item(ui: &mut egui::Ui, pal: &Pal, section: Section, chosen: bool, blocking_on: bool) -> bool {
@@ -675,10 +710,25 @@ pub fn page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<String>,
                     ui.add(egui::Label::new(RichText::new(section.summary()).size(15.0).color(pal.muted)).wrap());
                     ui.add_space(22.0);
                     changed |= match section {
-                        Section::General => general(ui, &pal, settings, current.as_deref()),
+                        Section::General => general(ui, &pal, settings, current.as_deref(), browser),
                         Section::Appearance => appearance(ui, &pal, settings, browser),
                         Section::Toolbars => toolbars(ui, &pal, settings),
                         Section::Blocking => crate::blockerui::page(ui, &pal, settings),
+                        Section::Passwords => crate::passwordsui::page(ui, &pal),
+                        Section::Containers => {
+                            crate::containersui::page(ui, &pal, browser);
+                            false
+                        },
+                        Section::Extensions => {
+                            let mut options = None;
+                            crate::extensionsui::page(ui, &pal, &mut options);
+                            if let Some(page) = options.and_then(|host| crate::extensions::find(&host).and_then(|ext| ext.options_page().map(|page| crate::extensions::ext_url(&host, &page)))) {
+                                if let Ok(url) = url::Url::parse(&page) {
+                                    browser.open_tab(url);
+                                }
+                            }
+                            false
+                        },
                         Section::Engines => engines(ui, &pal, browser),
                         Section::Downloads => downloads_section(ui, &pal, settings),
                         Section::Editor => editor(ui, &pal, settings),
@@ -696,7 +746,7 @@ pub fn page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<String>,
     changed
 }
 
-fn general(ui: &mut egui::Ui, pal: &Pal, settings: &mut Settings, current: Option<&str>) -> bool {
+fn general(ui: &mut egui::Ui, pal: &Pal, settings: &mut Settings, current: Option<&str>, browser: &Browser) -> bool {
     let mut changed = false;
     card(ui, pal, "Start-up", Some("When Mimir starts, open"), |ui| {
         changed |= choice_cards(
@@ -738,6 +788,30 @@ fn general(ui: &mut egui::Ui, pal: &Pal, settings: &mut Settings, current: Optio
             if !settings.custom_search.contains("%s") {
                 ui.label(small(pal, "Put %s where the search words go. Until then, DuckDuckGo is used."));
             }
+        }
+    });
+    card(ui, pal, "Location", Some("Sites you have allowed or blocked from knowing your location. Mimir asks the first time a site wants it."), |ui| {
+        let rows: Vec<(String, bool)> = browser.permissions.borrow().location.iter().map(|(site, allowed)| (site.clone(), *allowed)).collect();
+        if rows.is_empty() {
+            ui.label(small(pal, "No sites yet."));
+        }
+        let mut remove = None;
+        for (index, (site, allowed)) in rows.iter().enumerate() {
+            if index > 0 {
+                divider(ui, pal);
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(site).size(14.0).color(pal.text).monospace());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if secondary_button(ui, pal, "Remove", true) {
+                        remove = Some(site.clone());
+                    }
+                    badge(ui, pal, if *allowed { "Allowed" } else { "Blocked" });
+                });
+            });
+        }
+        if let Some(site) = remove {
+            let _ = browser.permissions.borrow_mut().remove_location(&site);
         }
     });
     changed

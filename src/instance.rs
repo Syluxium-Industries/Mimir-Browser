@@ -65,6 +65,19 @@ pub fn primary_free() -> bool {
     free
 }
 
+pub fn servo_dirs() -> Option<(PathBuf, PathBuf)> {
+    if private() {
+        return None;
+    }
+    let data = crate::bookmarks::data_dir()?;
+    let cache = std::env::var_os("XDG_CACHE_HOME").filter(|base| !base.is_empty()).map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?.join("mimir");
+    let name = match slot() {
+        0 => "servo".to_string(),
+        slot => format!("servo-{slot}"),
+    };
+    Some((data.join(&name), cache.join(name)))
+}
+
 pub fn chromium_dir() -> Option<PathBuf> {
     if private() {
         return TEMP.get().map(|dir| dir.join("chromium"));

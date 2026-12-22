@@ -80,6 +80,9 @@ struct State {
     next_frame: i64,
     active: Option<String>,
     requests: Vec<HostRequest>,
+    filtering: bool,
+    suspend: bool,
+    held: Vec<(u64, RequestInfo)>,
 }
 
 pub enum HostRequest {
@@ -122,15 +125,21 @@ fn find_dir() -> Option<PathBuf> {
     Some(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/ubo"))).filter(ok)
 }
 
+fn read_suspend(storage: &Path) -> bool {
+    let name: String = "suspendUntilListsAreLoaded".bytes().map(|byte| format!("{byte:02x}")).collect();
+    std::fs::read(storage.join(name)).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).and_then(|value| value.as_bool()).unwrap_or(false)
+}
+
 pub fn host() -> Option<Arc<Host>> {
     HOST.get_or_init(|| {
         let dir = find_dir()?;
         let storage = crate::bookmarks::data_dir()?.join("content-blocker");
+        let suspend = read_suspend(&storage);
         std::fs::create_dir_all(&storage).ok()?;
         let host = Arc::new(Host {
             dir,
             storage,
-            state: Mutex::new(State { next_frame: 1, ..State::default() }),
+            state: Mutex::new(State { next_frame: 1, suspend, ..State::default() }),
             enabled: AtomicBool::new(false),
             next: AtomicU64::new(1),
             wake: Mutex::new(None),
@@ -192,6 +201,7 @@ pub fn shutdown() {
     let (contexts, pending) = {
         let mut state = host.state.lock().unwrap();
         state.ready = false;
+        state.held.clear();
         let contexts: Vec<Arc<Notify>> = state.contexts.drain().map(|(_, ctx)| ctx.notify).collect();
         let pending: Vec<Pending> = state.pending.drain().map(|(_, pending)| pending).collect();
         (contexts, pending)
@@ -402,6 +412,9 @@ impl Host {
         let Some(items) = arg.as_object() else {
             return;
         };
+        if let Some(suspend) = items.get("suspendUntilListsAreLoaded").and_then(Value::as_bool) {
+            self.state.lock().unwrap().suspend = suspend;
+        }
         for (key, value) in items {
             let path = self.storage_path(key);
             let temp = path.with_extension("tmp");
@@ -456,6 +469,17 @@ impl Host {
         let arg = |index: usize| args.get(index).cloned().unwrap_or(Value::Null);
         let ok = |value: Value| json!({ "r": value });
         match method {
+            "filtering" => {
+                let held = {
+                    let mut state = self.state.lock().unwrap();
+                    state.filtering = true;
+                    std::mem::take(&mut state.held)
+                };
+                for (id, info) in held {
+                    self.dispatch(id, info);
+                }
+                ok(Value::Null)
+            },
             "ready" => {
                 let mut state = self.state.lock().unwrap();
                 state.ready = true;
@@ -856,6 +880,25 @@ pub fn tab_key(id: i64) -> Option<String> {
 }
 
 pub fn check_request(info: RequestInfo, callback: Box<dyn FnOnce(Decision) + Send>) -> Option<Box<dyn FnOnce(Decision) + Send>> {
+    if let Some(decision) = crate::extensions::check_request(&info.tab, &info.url, info.kind, &info.method, info.initiator.as_deref()) {
+        callback(decision);
+        return None;
+    }
+    if crate::extensions::webrequest_wanted(&info.url, info.kind, &info.tab) {
+        let (tab, url, kind, method, initiator) = (info.tab.clone(), info.url.clone(), info.kind, info.method.clone(), info.initiator.clone());
+        crate::extensions::webrequest_check(&tab, &url, kind, &method, initiator.as_deref(), Box::new(move |decision| {
+            if decision.cancel || decision.redirect.is_some() {
+                callback(decision);
+            } else if let Some(callback) = blocker_check(info, callback) {
+                callback(Decision::default());
+            }
+        }));
+        return None;
+    }
+    blocker_check(info, callback)
+}
+
+fn blocker_check(info: RequestInfo, callback: Box<dyn FnOnce(Decision) + Send>) -> Option<Box<dyn FnOnce(Decision) + Send>> {
     let Some(host) = host() else {
         return Some(callback);
     };
@@ -863,41 +906,60 @@ pub fn check_request(info: RequestInfo, callback: Box<dyn FnOnce(Decision) + Sen
         return Some(callback);
     }
     let id = host.id();
-    let (tab, frame) = {
+    {
         let mut state = host.state.lock().unwrap();
-        if !state.ready || !state.contexts.contains_key("bg") {
+        if !state.filtering && state.suspend {
+            state.pending.insert(id, Pending { waiter: Waiter::Decision(callback), deadline: Instant::now() + Duration::from_secs(90) });
+            state.held.push((id, info));
+            return None;
+        }
+        if !state.ready || !state.contexts.contains_key("bg") || !state.tabs.contains_key(&info.tab) {
             return Some(callback);
         }
-        let Some(tab) = state.tabs.get(&info.tab).map(|tab| tab.id) else {
-            return Some(callback);
-        };
         state.pending.insert(id, Pending { waiter: Waiter::Decision(callback), deadline: Instant::now() + Duration::from_millis(2500) });
-        let frame = if info.kind == "sub_frame" {
-            state.next_frame += 1;
-            state.next_frame
-        } else {
-            0
-        };
-        (tab, frame)
-    };
-    let stamp = now_ms();
-    if info.main_frame {
-        let details = json!({ "tabId": tab, "frameId": 0, "parentFrameId": -1, "url": info.url, "timeStamp": stamp });
-        host.to_background(json!({ "t": "nav", "n": "onBeforeNavigate", "d": details }));
     }
-    let mut details = json!({
-        "requestId": id.to_string(), "url": info.url, "method": info.method, "frameId": frame,
-        "parentFrameId": if info.main_frame { -1 } else { 0 }, "tabId": tab, "type": info.kind, "timeStamp": stamp,
-    });
-    if let Some(initiator) = info.initiator.filter(|_| !info.main_frame) {
-        details["initiator"] = json!(origin_of(&initiator));
-        details["documentUrl"] = json!(initiator);
-    }
-    if std::env::var_os("MIMIR_BLOCKER_LOG").is_some() {
-        eprintln!("mimir blocker: request {id} {tab} {} {}", info.kind, info.url.chars().take(160).collect::<String>());
-    }
-    host.to_background(json!({ "t": "wr", "n": "onBeforeRequest", "id": id, "d": details }));
+    host.dispatch(id, info);
     None
+}
+
+impl Host {
+    fn dispatch(&self, id: u64, info: RequestInfo) {
+        let (tab, frame) = {
+            let mut state = self.state.lock().unwrap();
+            let Some(tab) = state.tabs.get(&info.tab).map(|tab| tab.id).filter(|_| state.contexts.contains_key("bg")) else {
+                drop(state);
+                self.resolve(id, Value::Null);
+                return;
+            };
+            if let Some(pending) = state.pending.get_mut(&id) {
+                pending.deadline = Instant::now() + Duration::from_millis(2500);
+            }
+            let frame = if info.kind == "sub_frame" {
+                state.next_frame += 1;
+                state.next_frame
+            } else {
+                0
+            };
+            (tab, frame)
+        };
+        let stamp = now_ms();
+        if info.main_frame {
+            let details = json!({ "tabId": tab, "frameId": 0, "parentFrameId": -1, "url": info.url, "timeStamp": stamp });
+            self.to_background(json!({ "t": "nav", "n": "onBeforeNavigate", "d": details }));
+        }
+        let mut details = json!({
+            "requestId": id.to_string(), "url": info.url, "method": info.method, "frameId": frame,
+            "parentFrameId": if info.main_frame { -1 } else { 0 }, "tabId": tab, "type": info.kind, "timeStamp": stamp,
+        });
+        if let Some(initiator) = info.initiator.filter(|_| !info.main_frame) {
+            details["initiator"] = json!(origin_of(&initiator));
+            details["documentUrl"] = json!(initiator);
+        }
+        if std::env::var_os("MIMIR_BLOCKER_LOG").is_some() {
+            eprintln!("mimir blocker: request {id} {tab} {} {}", info.kind, info.url.chars().take(160).collect::<String>());
+        }
+        self.to_background(json!({ "t": "wr", "n": "onBeforeRequest", "id": id, "d": details }));
+    }
 }
 
 pub fn request(channel: &str, msg: Value, callback: Box<dyn FnOnce(Value) + Send>) -> bool {
@@ -918,6 +980,9 @@ pub fn request(channel: &str, msg: Value, callback: Box<dyn FnOnce(Value) + Send
 }
 
 pub fn redirect_body(url: &str) -> Option<(Vec<u8>, &'static str)> {
+    if url.starts_with("mimir-ext:") {
+        return crate::extensions::redirect_body(url);
+    }
     let host = host()?;
     let rest = url.strip_prefix(EXT)?;
     let path = rest.split(['?', '#']).next()?;

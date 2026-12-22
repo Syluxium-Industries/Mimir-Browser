@@ -23,7 +23,7 @@ fn main() {
         println!("cargo::rustc-link-arg-bins=-Wl,--whole-archive");
         println!("cargo::rustc-link-arg-bins=-lmimir_glibc_compat");
         println!("cargo::rustc-link-arg-bins=-Wl,--no-whole-archive");
-        println!("cargo::rustc-link-arg-bins=-Wl,--wrap=asinf,--wrap=acosf,--wrap=atan2f");
+        println!("cargo::rustc-link-arg-bins=-Wl,--wrap=asinf,--wrap=acosf,--wrap=atan2f,--wrap=coshf,--wrap=sinhf,--wrap=acoshf,--wrap=atanhf");
         println!("cargo::rustc-link-arg-bins=-Wl,--export-dynamic-symbol=mallinfo");
     }
     println!("cargo::rerun-if-env-changed=CEF_PATH");
