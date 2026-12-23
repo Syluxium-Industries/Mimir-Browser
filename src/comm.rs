@@ -924,8 +924,11 @@ impl Comm {
 
     pub fn show(&mut self, ui: &mut egui::Ui, screen: &mut Screen, dark: bool) -> Option<crate::termview::ScreenOutput> {
         let id = self.id;
-        egui::Panel::top(egui::Id::unique(("mimir-comm-bar", id))).frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 3)).fill(ui.visuals().panel_fill)).show(ui, |ui| {
+        let pal = crate::toolstyle::pal(ui);
+        egui::Panel::top(egui::Id::unique(("mimir-comm-bar", id))).frame(crate::toolstyle::bar_frame(&pal)).show(ui, |ui| {
+            crate::toolstyle::apply(ui, &pal);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if let Some(color) = self.color() {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
                     ui.painter().rect_filled(rect, 3.0, color);
@@ -954,27 +957,28 @@ impl Comm {
                     }
                 }
                 if self.settings.line_mode {
-                    ui.label(RichText::new("Line mode").small().weak());
+                    ui.label(RichText::new("Line mode").small().color(pal.muted));
                 }
                 if self.logger.is_some() {
-                    ui.label(RichText::new("Logging").small().color(ui.visuals().warn_fg_color));
+                    ui.label(RichText::new("Logging").small().color(pal.accent_ink));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let open = self.tool.is_some();
                     if ui.selectable_label(open, "Tools").clicked() {
                         self.tool = if open { None } else { Some(Tool::Send) };
                     }
-                    ui.label(RichText::new(format!("RX {}  TX {}", self.traffic.total_rx, self.traffic.total_tx)).small().weak());
+                    ui.label(RichText::new(format!("RX {}  TX {}", self.traffic.total_rx, self.traffic.total_tx)).small().monospace().color(pal.muted));
                     if self.alarm_count > 0 {
-                        ui.label(RichText::new(format!("{} alarms", self.alarm_count)).small().color(ui.visuals().warn_fg_color));
+                        ui.label(RichText::new(format!("{} alarms", self.alarm_count)).small().color(pal.danger));
                     }
                 });
             });
         });
         if let Some(tool) = self.tool {
-            egui::Panel::right(egui::Id::unique(("mimir-comm-tools", id))).resizable(true).default_size(380.0).min_size(280.0).show(ui, |ui| {
-                ui.add_space(4.0);
+            egui::Panel::right(egui::Id::unique(("mimir-comm-tools", id))).resizable(true).default_size(380.0).min_size(280.0).frame(egui::Frame::new().fill(pal.side).inner_margin(egui::Margin::symmetric(10, 8))).show(ui, |ui| {
+                crate::toolstyle::apply(ui, &pal);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                     let mut tools = vec![Tool::Send, Tool::Rules];
                     if self.serial() {
                         tools.push(Tool::Lines);

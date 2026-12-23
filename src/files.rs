@@ -790,9 +790,12 @@ impl Files {
             return;
         }
         let mut action = 0;
-        Panel::top(egui::Id::unique(("mimir-files-top", self.id))).show(ui, |ui| {
-            ui.add_space(2.0);
+        let pal = crate::toolstyle::pal(ui);
+        crate::toolstyle::apply(ui, &pal);
+        Panel::top(egui::Id::unique(("mimir-files-top", self.id))).frame(crate::toolstyle::bar_frame(&pal)).show(ui, |ui| {
+            crate::toolstyle::apply(ui, &pal);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let profile = self.profile.as_ref().map(|profile| format!("{} \u{2014} {}", profile.protocol.label(), profile.label())).unwrap_or_default();
                 match &self.stage {
                     Stage::Connecting(text) => {
@@ -800,17 +803,19 @@ impl Files {
                         ui.label(text.as_str());
                     },
                     Stage::Ready => {
-                        ui.label(RichText::new(profile).strong());
+                        let (dot, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 4.0, egui::Color32::from_rgb(0x3f, 0xb9, 0x50));
+                        ui.label(crate::settingsui::bold(profile, 14.0).color(pal.text));
                     },
                     Stage::Closed(error) => {
                         let text = error.clone().unwrap_or_else(|| "Disconnected.".into());
-                        ui.label(RichText::new(text).color(ui.visuals().error_fg_color));
+                        ui.label(RichText::new(text).color(pal.danger));
                     },
                     Stage::Setup => {},
                 }
                 if let Some((message, error)) = &self.message {
                     ui.separator();
-                    let color = if *error { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() };
+                    let color = if *error { pal.danger } else { pal.muted };
                     ui.label(RichText::new(message.as_str()).color(color));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -819,7 +824,7 @@ impl Files {
                             if ui.button("Change Connection...").clicked() {
                                 action = 3;
                             }
-                            if ui.button("Reconnect").clicked() {
+                            if crate::toolstyle::primary(ui, &pal, "Reconnect").clicked() {
                                 action = 2;
                             }
                         },
@@ -927,8 +932,9 @@ impl Files {
         let Some(search) = self.search.as_mut() else {
             return;
         };
-        Panel::right(egui::Id::unique(("mimir-files-search", self.id))).resizable(true).default_size(340.0).show(ui, |ui| {
-            ui.add_space(4.0);
+        let pal = crate::toolstyle::pal(ui);
+        Panel::right(egui::Id::unique(("mimir-files-search", self.id))).resizable(true).default_size(340.0).frame(egui::Frame::new().fill(pal.side).inner_margin(egui::Margin::symmetric(12, 10))).show(ui, |ui| {
+            crate::toolstyle::apply(ui, &pal);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Find on the server").strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -994,8 +1000,9 @@ impl Files {
         let mut import = false;
         let mut export = false;
         let mut save = false;
-        let top = Panel::bottom(egui::Id::unique(("mimir-files-queue", self.id))).resizable(true).default_size(190.0).show(ui, |ui| {
-            ui.add_space(4.0);
+        let pal = crate::toolstyle::pal(ui);
+        let top = Panel::bottom(egui::Id::unique(("mimir-files-queue", self.id))).resizable(true).default_size(190.0).frame(egui::Frame::new().fill(pal.side).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
+            crate::toolstyle::apply(ui, &pal);
             let mut inner = self.queue.lock();
             let running = inner.items.iter().filter(|item| item.state == State::Running).count();
             let waiting = inner.items.iter().filter(|item| item.state == State::Queued).count();
@@ -1202,6 +1209,7 @@ impl Files {
         let mut answer = None;
         egui::Window::new("The target already exists")
             .id(egui::Id::unique(("mimir-files-conflict", self.id)))
+            .frame(crate::toolstyle::popup_frame(&crate::settingsui::pal_ctx(ctx)).inner_margin(egui::Margin::same(18)))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1258,6 +1266,7 @@ impl Files {
         };
         egui::Window::new(title)
             .id(egui::Id::unique(("mimir-files-dialog", self.id)))
+            .frame(crate::toolstyle::popup_frame(&crate::settingsui::pal_ctx(ctx)).inner_margin(egui::Margin::same(18)))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1388,9 +1397,12 @@ fn paint_icon(painter: &egui::Painter, rect: egui::Rect, dir: bool, color: Color
 fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64, marks: Option<&HashMap<String, Compare>>, bottom: f32) -> Vec<PaneEvent> {
     let mut events = Vec::new();
     let side_id = (tab, pane.side == Side::Local);
+    let pal = crate::toolstyle::pal(ui);
     ui.vertical(|ui| {
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(if pane.side == Side::Local { "This computer" } else { "Server" }).strong());
+            ui.add_space(4.0);
+            ui.label(crate::settingsui::bold(if pane.side == Side::Local { "THIS COMPUTER" } else { "SERVER" }, 11.5).color(pal.muted));
             if pane.loading {
                 ui.spinner();
             }
@@ -1427,7 +1439,7 @@ fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64, marks:
             }
         });
         if let Some(error) = &pane.error {
-            ui.label(RichText::new(error.as_str()).color(ui.visuals().error_fg_color));
+            ui.label(RichText::new(error.as_str()).color(pal.danger));
         }
         if !pane.filter.trim().is_empty() {
             let hidden = pane.all.len() - pane.entries.len();
@@ -1447,7 +1459,8 @@ fn pane_ui(ui: &mut egui::Ui, pane: &mut Pane, connected: bool, tab: u64, marks:
             ("Modified", Sort::Modified, header_rect.min.x + name_width + size_width + 12.0, Align2::LEFT_CENTER),
         ];
         let header_font = FontId::proportional(12.0);
-        let header_color = ui.visuals().strong_text_color();
+        let header_color = pal.muted;
+        ui.painter().rect_filled(header_rect.expand2(Vec2::new(0.0, 3.0)), 6.0, pal.tile);
         for (index, (label, sort, x, align)) in columns.into_iter().enumerate() {
             let galley = ui.painter().layout_no_wrap(label.to_string(), header_font.clone(), header_color);
             let text_width = galley.size().x;

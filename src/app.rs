@@ -96,12 +96,28 @@ impl Drop for Running {
         crate::downloads::save_all();
         if !crate::instance::private() {
             let (urls, active) = self.browser.session_state();
+            let leaving = profile_leaving();
+            if leaving && !crate::instance::primary() {
+                let until = Instant::now() + Duration::from_secs(12);
+                while !crate::instance::primary_free() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
             if crate::instance::primary() {
                 settings::save_session(&urls, active);
             } else if crate::instance::primary_free() {
                 settings::append_session(&urls);
             }
-            if self.ui.settings.remember_files && crate::instance::primary() {
+            if leaving {
+                if crate::instance::primary() {
+                    crate::editor_session::save(&self.browser);
+                } else if crate::instance::primary_free() {
+                    crate::editor_session::append(&self.browser);
+                }
+                if let Some(dir) = crate::bookmarks::data_dir() {
+                    let _ = std::fs::write(dir.join("resume-session"), b"1");
+                }
+            } else if self.ui.settings.remember_files && crate::instance::primary() {
                 crate::editor_session::save(&self.browser);
             }
         }
@@ -128,6 +144,7 @@ impl ApplicationHandler<Wake> for App {
         let App::Starting(waker, start, fresh) = std::mem::replace(self, App::Done) else {
             return;
         };
+        let resuming = take_resume();
         let mut attributes = Window::default_attributes()
             .with_window_icon(window_icon())
             .with_title(if crate::instance::private() { "Mimir Private Browsing" } else { "Mimir" })
@@ -331,7 +348,9 @@ impl ApplicationHandler<Wake> for App {
             }
         } else if start.as_deref().is_some_and(|text| open_special(&browser, text)) {
         } else if let Some((profile, password)) = start.as_deref().and_then(crate::remote::Profile::from_url) {
-            if profile.protocol.is_files() {
+            if profile.protocol.is_desktop() {
+                browser.open_desktop(Some(profile), password);
+            } else if profile.protocol.is_files() {
                 browser.open_files(Some(profile), password);
             } else {
                 browser.open_terminal(Some(profile), password);
@@ -339,7 +358,7 @@ impl ApplicationHandler<Wake> for App {
         } else if let Some(first) = start.as_deref().and_then(|text| browser::address_to_url(text, &search)) {
             browser.open_tab(first);
         } else {
-            let (restored, active) = if (ui.settings.startup == Startup::Restore || std::env::var_os("MIMIR_RESTORE").is_some()) && !fresh { settings::load_session() } else { (Vec::new(), 0) };
+            let (restored, active) = if (ui.settings.startup == Startup::Restore || std::env::var_os("MIMIR_RESTORE").is_some() || resuming) && !fresh { settings::load_session() } else { (Vec::new(), 0) };
             if restored.is_empty() {
                 if ui.settings.startup == Startup::Blank {
                     ui.focus_location = true;
@@ -355,7 +374,7 @@ impl ApplicationHandler<Wake> for App {
             }
         }
 
-        if ui.settings.remember_files && crate::instance::primary() && !crate::instance::private() {
+        if (ui.settings.remember_files || resuming) && crate::instance::primary() && !crate::instance::private() {
             let active = browser.active_index();
             if crate::editor_session::restore(&browser, start_path_for_restore(start.as_deref()).as_deref()) > 0 {
                 browser.activate(active);
@@ -478,6 +497,16 @@ impl ApplicationHandler<Wake> for App {
             }
             wait_until = Some(wait_until.map_or(step_due, |current| current.min(step_due)));
         }
+        #[cfg(target_os = "linux")]
+        if crate::profiles::active() {
+            if crate::profiles::tick() {
+                running.browser.window.set_visible(false);
+                event_loop.exit();
+                return;
+            }
+            let poll = now + Duration::from_secs(1);
+            wait_until = Some(wait_until.map_or(poll, |current| current.min(poll)));
+        }
         match wait_until {
             Some(due) => event_loop.set_control_flow(ControlFlow::WaitUntil(due)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
@@ -489,6 +518,10 @@ impl ApplicationHandler<Wake> for App {
             return;
         };
         running.browser.servo.spin_event_loop();
+        #[cfg(target_os = "linux")]
+        if matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::Touch(_)) {
+            crate::profiles::note_input();
+        }
         let response = running.egui.on_window_event(&running.browser.window, &event);
         if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
             running.browser.window.request_redraw();
@@ -1253,6 +1286,11 @@ impl Running {
             crate::update::check(false, Arc::new(move || wake.request_repaint()));
         }
         browser.poll_tools(&egui.egui_ctx);
+        if let Some(mut desktop) = browser.active_desktop() {
+            if desktop.wants_clipboard() {
+                desktop.local_clipboard(egui.egui_winit.clipboard_text());
+            }
+        }
         if state.settings.remember_files && crate::instance::primary() && !crate::instance::private() {
             crate::editor_session::maybe_save(browser);
         }
@@ -1605,9 +1643,91 @@ impl Running {
                             files.test(command);
                         }
                     },
+                    Some(("rd", command)) => {
+                        if let Some(mut desktop) = browser.active_desktop() {
+                            eprintln!("mimir rd: {}", desktop.test(command));
+                        } else {
+                            eprintln!("mimir rd: no remote desktop tab");
+                        }
+                    },
+                    Some(("rdopen", address)) => match crate::remote::Profile::from_url(address) {
+                        Some((profile, password)) => browser.open_desktop(Some(profile), password),
+                        None => eprintln!("mimir rd: not a remote desktop address {address}"),
+                    },
+                    Some(("rdtype", text)) => {
+                        let input = egui.egui_winit.egui_input_mut();
+                        for c in text.replace("\\n", "\n").chars() {
+                            let key = match c {
+                                '\n' => Some(egui::Key::Enter),
+                                ' ' => Some(egui::Key::Space),
+                                _ => egui::Key::from_name(&c.to_ascii_uppercase().to_string()),
+                            };
+                            let shift = c.is_ascii_uppercase();
+                            let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+                            if let Some(key) = key {
+                                input.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers });
+                            }
+                            if c != '\n' {
+                                input.events.push(egui::Event::Text(c.to_string()));
+                            }
+                            if let Some(key) = key {
+                                input.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers });
+                            }
+                        }
+                    },
+                    Some(("rdkey", name)) => {
+                        let mut modifiers = egui::Modifiers::NONE;
+                        let mut last = name;
+                        for part in name.split('+') {
+                            match part {
+                                "ctrl" => modifiers = modifiers | egui::Modifiers::COMMAND,
+                                "shift" => modifiers = modifiers | egui::Modifiers::SHIFT,
+                                "alt" => modifiers = modifiers | egui::Modifiers::ALT,
+                                other => last = other,
+                            }
+                        }
+                        let input = egui.egui_winit.egui_input_mut();
+                        match (last, modifiers.command && !modifiers.shift && !modifiers.alt) {
+                            ("c", true) => input.events.push(egui::Event::Copy),
+                            ("x", true) => input.events.push(egui::Event::Cut),
+                            ("v", true) => {
+                                let text = egui.egui_winit.clipboard_text().unwrap_or_default();
+                                egui.egui_winit.egui_input_mut().events.push(egui::Event::Paste(text));
+                            },
+                            _ => {
+                                let key = match last {
+                                    "enter" => Some(egui::Key::Enter),
+                                    "escape" => Some(egui::Key::Escape),
+                                    "delete" => Some(egui::Key::Delete),
+                                    "backspace" => Some(egui::Key::Backspace),
+                                    "tab" => Some(egui::Key::Tab),
+                                    "home" => Some(egui::Key::Home),
+                                    "end" => Some(egui::Key::End),
+                                    other => egui::Key::from_name(&other.to_uppercase()),
+                                };
+                                if let Some(key) = key {
+                                    for pressed in [true, false] {
+                                        input.events.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
+                                    }
+                                }
+                            },
+                        }
+                    },
+                    Some(("setclip", text)) => egui.egui_winit.set_clipboard_text(text.replace("\\n", "\n")),
+                    Some(("getclip", _)) => eprintln!("mimir clip: {:?}", egui.egui_winit.clipboard_text()),
                     Some(("term", page)) => {
                         if let Some(mut terminal) = browser.active_terminal() {
                             terminal.ssh_test(page);
+                        }
+                    },
+                    Some(("dl", "list")) => {
+                        for item in crate::downloads::items() {
+                            eprintln!("mimir dl: {} {} [{}] {} | {}", item.id, item.name, item.status(), item.path.display(), item.url);
+                        }
+                    },
+                    Some(("dl", "retryall")) => {
+                        for item in crate::downloads::items().into_iter().filter(|item| matches!(item.state, crate::downloads::State::Failed(_))) {
+                            crate::downloads::retry(item.id, &crate::downloads::folder());
                         }
                     },
                     Some(("dl", "pauseall")) => crate::downloads::pause_all(true),
@@ -1633,14 +1753,75 @@ impl Running {
                     Some(("winclick", spec)) => {
                         let parts: Vec<f64> = spec.split(',').filter_map(|part| part.parse().ok()).collect();
                         if let [x, y, ..] = parts[..] {
-                            let button = if parts.get(2) == Some(&2.0) { winit::event::MouseButton::Right } else { winit::event::MouseButton::Left };
+                            test_events.push(WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: winit::dpi::PhysicalPosition::new(x, y) });
+                            test_steps.insert(0, format!("winbutton:{spec}"));
+                            *test_pause = Some(Instant::now() + Duration::from_millis(120));
+                        }
+                    },
+                    Some(("winwheel", spec)) => {
+                        let parts: Vec<f64> = spec.split(',').filter_map(|part| part.parse().ok()).collect();
+                        if let [x, y, lines] = parts[..] {
+                            let device_id = winit::event::DeviceId::dummy();
+                            test_events.push(WindowEvent::CursorMoved { device_id, position: winit::dpi::PhysicalPosition::new(x, y) });
+                            test_events.push(WindowEvent::MouseWheel { device_id, delta: winit::event::MouseScrollDelta::LineDelta(0.0, lines as f32), phase: winit::event::TouchPhase::Moved });
+                        }
+                    },
+                    Some(("winbutton", spec)) => {
+                        let parts: Vec<f64> = spec.split(',').filter_map(|part| part.parse().ok()).collect();
+                        if let [x, y, ..] = parts[..] {
+                            let button = match parts.get(2) {
+                                Some(&2.0) => winit::event::MouseButton::Right,
+                                Some(&3.0) => winit::event::MouseButton::Middle,
+                                _ => winit::event::MouseButton::Left,
+                            };
                             let device_id = winit::event::DeviceId::dummy();
                             test_events.push(WindowEvent::CursorMoved { device_id, position: winit::dpi::PhysicalPosition::new(x, y) });
                             test_events.push(WindowEvent::MouseInput { device_id, state: ElementState::Pressed, button });
                             test_events.push(WindowEvent::MouseInput { device_id, state: ElementState::Released, button });
                         }
                     },
+                    Some(("dump", label)) => {
+                        let infos = browser.infos();
+                        for (index, info) in infos.iter().enumerate() {
+                            let mark = if index == browser.active_index() { "*" } else { " " };
+                            let url = browser.url_at(index).map(|url| url.to_string()).unwrap_or_default();
+                            eprintln!("mimir dump {label}: {mark}{index} [{}] {} | {url}", if info.chromium { "C" } else { "S" }, info.label);
+                        }
+                        eprintln!("mimir dump {label}: location={} docks={:?}", state.location, browser.dock_sides());
+                    },
+                    Some(("ptype", text)) => {
+                        let text = text.replace("\\n", "\n");
+                        if let Some(page) = browser.active_chromium() {
+                            page.type_text(&text);
+                        } else if let Some(webview) = browser.active() {
+                            for c in text.chars() {
+                                let key = if c == '\n' { servo::Key::Named(servo::NamedKey::Enter) } else { servo::Key::Character(c.to_string()) };
+                                for state in [servo::KeyState::Down, servo::KeyState::Up] {
+                                    webview.notify_input_event(InputEvent::Keyboard(servo::KeyboardEvent::from_state_and_key(state, key.clone())));
+                                }
+                            }
+                        }
+                    },
+                    Some(("ubofilters", text)) => {
+                        let sent = crate::ubo::request(
+                            "dashboard",
+                            serde_json::json!({ "what": "writeUserFilters", "content": text.replace("\\n", "\n"), "enabled": true, "trusted": false }),
+                            Box::new(|reply| {
+                                eprintln!("mimir test: user filters {reply}");
+                                crate::ubo::request("dashboard", serde_json::json!({ "what": "reloadAllFilters" }), Box::new(|reply| eprintln!("mimir test: filters reloaded {reply}")));
+                            }),
+                        );
+                        eprintln!("mimir test: user filters sent {sent}");
+                    },
                     Some(("pwunlock", _)) => crate::passwords::test_unlock_fill(),
+                    #[cfg(target_os = "linux")]
+                    #[cfg(target_os = "linux")]
+                    Some(("profile", "manage")) => {
+                        crate::settingsui::show_profiles_section(&egui.egui_ctx);
+                        actions.push(Action::OpenSettings);
+                    },
+                    #[cfg(target_os = "linux")]
+                    Some(("profile", kind)) => eprintln!("mimir test: profile request {kind} {:?}", crate::profiles::request(kind)),
                     Some(("pwlist", _)) => {
                         for summary in crate::passwords::list().into_iter().flatten() {
                             eprintln!("mimir test: saved {} {}", summary.url, summary.username);
@@ -1843,6 +2024,17 @@ impl Running {
                         "save" => actions.push(Action::SavePage),
                         "newwindow" => actions.push(Action::NewWindow(false)),
                         "privatewindow" => actions.push(Action::NewWindow(true)),
+                        "back" => actions.push(Action::Back),
+                        "forward" => actions.push(Action::Forward),
+                        "reload" => actions.push(Action::Reload),
+                        "stop" => actions.push(Action::Stop),
+                        "bookmark" => actions.push(Action::ToggleBookmark(browser.active_index())),
+                        "downloads" => actions.push(Action::OpenDownloads),
+                        "settings" => actions.push(Action::OpenSettings),
+                        "reopen" => actions.push(Action::ReopenClosed),
+                        "restartupdate" => actions.push(Action::RestartForUpdate),
+                        "checkupdates" => actions.push(Action::CheckUpdates),
+                        "exitfs" => browser.exit_page_fullscreen(),
                         _ => {},
                     },
                     Some(("location", text)) => {
@@ -1945,7 +2137,7 @@ impl Running {
                             actions.push(Action::Activate(index));
                         }
                     },
-                    _ => match step.as_str() {
+                    _ => match step.trim_end_matches(':') {
                         "zoomin" => actions.push(Action::Zoom(1)),
                         "zoomout" => actions.push(Action::Zoom(-1)),
                         "next" => actions.push(Action::Find(1)),
@@ -1953,6 +2145,7 @@ impl Running {
                         "shell" => actions.push(Action::NewShell),
                         "terminal" => actions.push(Action::NewConnection),
                         "files" => actions.push(Action::NewFileTransfer),
+                        "desktop" => actions.push(Action::NewDesktop),
                         _ => {},
                     },
                 }
@@ -1973,6 +2166,7 @@ impl Running {
                         browser.open_tab(home);
                         state.focus_location = true;
                     } else {
+                        state.location.clear();
                         browser.open_tab(browser::blank());
                         state.focus_location = true;
                     }
@@ -2041,6 +2235,7 @@ impl Running {
                 },
                 Action::NewShell => browser.open_local_terminal(),
                 Action::NewFileTransfer => browser.open_files(None, None),
+                Action::NewDesktop => browser.open_desktop(None, None),
                 Action::Find(direction) => browser.find(&state.find_text, direction, state.find_case),
                 Action::EndFind => browser.end_find(),
                 Action::ViewSource => browser.view_source(),
@@ -2300,7 +2495,9 @@ impl Running {
                             Err(_) => state.notice = Some("That magnet link is not valid.".into()),
                         }
                     } else if let Some((profile, password)) = crate::remote::Profile::from_url(text.trim()) {
-                        if profile.protocol.is_files() {
+                        if profile.protocol.is_desktop() {
+                            browser.open_desktop(Some(profile), password);
+                        } else if profile.protocol.is_files() {
                             browser.open_files(Some(profile), password);
                         } else {
                             browser.open_terminal(Some(profile), password);
@@ -2568,4 +2765,22 @@ fn tab_to_window(browser: &Browser, state: &mut UiState, index: usize) {
         },
         Err(message) => state.notice = Some(message),
     }
+}
+
+fn profile_leaving() -> bool {
+    #[cfg(target_os = "linux")]
+    if crate::profiles::active() {
+        return crate::profiles::leaving();
+    }
+    false
+}
+
+fn take_resume() -> bool {
+    if !crate::instance::primary() || crate::instance::private() {
+        return false;
+    }
+    let Some(marker) = crate::bookmarks::data_dir().map(|dir| dir.join("resume-session")) else {
+        return false;
+    };
+    marker.exists() && std::fs::remove_file(&marker).is_ok()
 }

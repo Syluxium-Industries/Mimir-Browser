@@ -44,11 +44,14 @@ pub enum Protocol {
     Sftp,
     Ftp,
     Ftps,
+    Vnc,
+    Rdp,
 }
 
 impl Protocol {
     pub const TERMINAL: [Protocol; 5] = [Protocol::Ssh, Protocol::Telnet, Protocol::Raw, Protocol::Serial, Protocol::Local];
     pub const FILES: [Protocol; 3] = [Protocol::Sftp, Protocol::Ftp, Protocol::Ftps];
+    pub const DESKTOP: [Protocol; 2] = [Protocol::Rdp, Protocol::Vnc];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -60,6 +63,8 @@ impl Protocol {
             Protocol::Sftp => "SFTP",
             Protocol::Ftp => "FTP",
             Protocol::Ftps => "FTPS (FTP over TLS)",
+            Protocol::Vnc => "VNC",
+            Protocol::Rdp => "RDP (Windows Remote Desktop)",
         }
     }
 
@@ -73,11 +78,13 @@ impl Protocol {
             Protocol::Sftp => "sftp",
             Protocol::Ftp => "ftp",
             Protocol::Ftps => "ftps",
+            Protocol::Vnc => "vnc",
+            Protocol::Rdp => "rdp",
         }
     }
 
     fn from_key(key: &str) -> Option<Protocol> {
-        Protocol::TERMINAL.into_iter().chain(Protocol::FILES).find(|protocol| protocol.key() == key)
+        Protocol::TERMINAL.into_iter().chain(Protocol::FILES).chain(Protocol::DESKTOP).find(|protocol| protocol.key() == key)
     }
 
     pub fn default_port(self) -> u16 {
@@ -85,6 +92,8 @@ impl Protocol {
             Protocol::Ssh | Protocol::Sftp => 22,
             Protocol::Telnet | Protocol::Raw => 23,
             Protocol::Ftp | Protocol::Ftps => 21,
+            Protocol::Vnc => 5900,
+            Protocol::Rdp => 3389,
             Protocol::Serial | Protocol::Local => 0,
         }
     }
@@ -93,17 +102,38 @@ impl Protocol {
         Protocol::FILES.contains(&self)
     }
 
+    pub fn is_desktop(self) -> bool {
+        Protocol::DESKTOP.contains(&self)
+    }
+
+    fn kind(self) -> Kind {
+        if self.is_files() {
+            Kind::Files
+        } else if self.is_desktop() {
+            Kind::Desktop
+        } else {
+            Kind::Terminal
+        }
+    }
+
     fn networked(self) -> bool {
         !matches!(self, Protocol::Serial | Protocol::Local)
     }
 
     fn has_user(self) -> bool {
-        matches!(self, Protocol::Ssh | Protocol::Sftp | Protocol::Ftp | Protocol::Ftps)
+        matches!(self, Protocol::Ssh | Protocol::Sftp | Protocol::Ftp | Protocol::Ftps | Protocol::Rdp)
     }
 
     fn uses_ssh(self) -> bool {
         matches!(self, Protocol::Ssh | Protocol::Sftp)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Terminal,
+    Files,
+    Desktop,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -238,6 +268,8 @@ impl Profile {
             "ftp" => Protocol::Ftp,
             "ftps" => Protocol::Ftps,
             "serial" => Protocol::Serial,
+            "vnc" => Protocol::Vnc,
+            "rdp" => Protocol::Rdp,
             _ => return None,
         };
         let mut profile = Profile::new(protocol);
@@ -504,37 +536,42 @@ impl Question {
 
     pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
         let mut reply: Option<Option<String>> = None;
-        let error = ui.visuals().error_fg_color;
-        egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+        let pal = crate::toolstyle::pal(ui);
+        let error = pal.danger;
+        crate::settingsui::dialog_frame(&pal).show(ui, |ui| {
+            crate::toolstyle::apply(ui, &pal);
             ui.set_max_width(560.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
             match &self.ask {
                 Ask::HostKey { host, algorithm, fingerprint, changed } => {
                     let changed = *changed;
                     if changed {
-                        ui.label(RichText::new("WARNING: the host key has changed!").heading().color(error));
+                        ui.label(crate::settingsui::bold("The host key has changed", 20.0).color(error));
                         ui.add_space(4.0);
                         ui.label(format!(
                             "The key that {host} sent does not match the one saved in your known hosts file. \
                              Someone could be intercepting the connection, or the server was reinstalled."
                         ));
                     } else {
-                        ui.heading("Unknown host");
+                        ui.label(crate::settingsui::bold("Unknown host", 20.0).color(pal.text));
                         ui.add_space(4.0);
-                        ui.label(format!("This is the first connection to {host}. Check that the fingerprint is the server's before you trust it."));
+                        ui.add(egui::Label::new(crate::toolstyle::muted(&pal, format!("This is the first connection to {host}. Check that the fingerprint is the server's before you trust it."))).wrap());
                     }
                     ui.add_space(8.0);
-                    egui::Grid::new(egui::Id::unique("mimir-host-key")).num_columns(2).show(ui, |ui| {
-                        ui.label("Key type");
-                        ui.monospace(algorithm.as_str());
-                        ui.end_row();
-                        ui.label("Fingerprint");
-                        ui.add(egui::Label::new(RichText::new(fingerprint.as_str()).monospace()).selectable(true));
-                        ui.end_row();
+                    egui::Frame::new().fill(pal.field).stroke(egui::Stroke::new(1.0, pal.tile_stroke)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                        egui::Grid::new(egui::Id::unique("mimir-host-key")).num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+                            ui.label(crate::toolstyle::muted(&pal, "Key type"));
+                            ui.monospace(algorithm.as_str());
+                            ui.end_row();
+                            ui.label(crate::toolstyle::muted(&pal, "Fingerprint"));
+                            ui.add(egui::Label::new(RichText::new(fingerprint.as_str()).monospace()).selectable(true));
+                            ui.end_row();
+                        });
                     });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         let save = if changed { "Replace Saved Key and Connect" } else { "Trust and Save" };
-                        if ui.button(save).clicked() {
+                        if crate::toolstyle::primary(ui, &pal, save).clicked() {
                             reply = Some(Some("save".into()));
                         }
                         if ui.button("Connect Once").clicked() {
@@ -546,7 +583,7 @@ impl Question {
                     });
                 },
                 Ask::Certificate { host, fingerprint, problem } => {
-                    ui.label(RichText::new("Untrusted certificate").heading().color(error));
+                    ui.label(crate::settingsui::bold("Untrusted certificate", 20.0).color(error));
                     ui.add_space(4.0);
                     ui.label(format!("The TLS certificate of {host} could not be verified: {problem}"));
                     ui.add_space(8.0);
@@ -554,7 +591,7 @@ impl Question {
                     ui.add(egui::Label::new(RichText::new(fingerprint.as_str()).monospace()).selectable(true));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Trust This Certificate").clicked() {
+                        if crate::toolstyle::primary(ui, &pal, "Trust This Certificate").clicked() {
                             reply = Some(Some("save".into()));
                         }
                         if ui.button("Cancel").clicked() {
@@ -563,9 +600,9 @@ impl Question {
                     });
                 },
                 Ask::Secret { title, prompt, echo } => {
-                    ui.heading(title.as_str());
+                    ui.label(crate::settingsui::bold(title.as_str(), 20.0).color(pal.text));
                     ui.add_space(4.0);
-                    ui.label(prompt.as_str());
+                    ui.add(egui::Label::new(crate::toolstyle::muted(&pal, prompt.as_str())).wrap());
                     ui.add_space(6.0);
                     let field = ui.add(egui::TextEdit::singleline(&mut self.text).password(!*echo).desired_width(320.0));
                     if !self.focused {
@@ -575,7 +612,7 @@ impl Question {
                     let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() || enter {
+                        if crate::toolstyle::primary(ui, &pal, "OK").clicked() || enter {
                             let text = std::mem::take(&mut self.text);
                             reply = Some(Some(text));
                         }
@@ -612,6 +649,7 @@ pub struct Form {
     ports: Vec<String>,
     message: Option<String>,
     files: bool,
+    kind: Kind,
     custom_baud: bool,
     options: crate::sitecfg::OptionsState,
     keys: Option<crate::sshkeys::Manager>,
@@ -627,16 +665,28 @@ const BAUDS: [u32; 15] = [300, 1200, 2400, 4800, 9600, 14_400, 19_200, 38_400, 5
 
 impl Form {
     pub fn new(files: bool, profile: Option<Profile>) -> Self {
-        let profile = profile.unwrap_or_else(|| Profile::new(if files { Protocol::Sftp } else { Protocol::Ssh }));
+        Self::of_kind(if files { Kind::Files } else { Kind::Terminal }, profile)
+    }
+
+    pub fn of_kind(kind: Kind, profile: Option<Profile>) -> Self {
+        let files = kind == Kind::Files;
+        let profile = profile.unwrap_or_else(|| {
+            Profile::new(match kind {
+                Kind::Files => Protocol::Sftp,
+                Kind::Desktop => Protocol::Rdp,
+                Kind::Terminal => Protocol::Ssh,
+            })
+        });
         let custom_baud = !BAUDS.contains(&profile.baud);
         let mut form = Self {
             profile,
             password: String::new(),
-            sessions: load_sessions().into_iter().filter(|session| session.protocol.is_files() == files).collect(),
+            sessions: load_sessions().into_iter().filter(|session| session.protocol.kind() == kind).collect(),
             selected: None,
             ports: Vec::new(),
             message: None,
             files,
+            kind,
             custom_baud,
             options: crate::sitecfg::OptionsState::new(),
             keys: None,
@@ -661,6 +711,10 @@ impl Form {
     }
 
     fn save_session(&mut self) {
+        if crate::instance::private() {
+            self.message = Some("Sessions are not saved in a private window.".into());
+            return;
+        }
         if self.profile.name.trim().is_empty() {
             self.profile.name = self.profile.label();
         }
@@ -681,7 +735,7 @@ impl Form {
         } else if !self.profile.extra.remember {
             crate::secrets::forget(&crate::secrets::account(&self.profile));
         }
-        self.sessions = all.into_iter().filter(|session| session.protocol.is_files() == self.files).collect();
+        self.sessions = all.into_iter().filter(|session| session.protocol.kind() == self.kind).collect();
         self.selected = self.sessions.iter().position(|session| session.name == self.profile.name);
     }
 
@@ -690,55 +744,62 @@ impl Form {
         if let Err(error) = save_sessions(&all) {
             self.message = Some(format!("Could not save the sessions: {error}"));
         }
-        self.sessions = all.into_iter().filter(|session| session.protocol.is_files() == self.files).collect();
+        self.sessions = all.into_iter().filter(|session| session.protocol.kind() == self.kind).collect();
         self.selected = None;
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, error: Option<&str>) -> Option<FormAction> {
         let mut action = None;
-        let width = ui.available_width().min(860.0);
+        let pal = crate::toolstyle::pal(ui);
+        crate::toolstyle::apply(ui, &pal);
+        let width = (ui.available_width() - 48.0).clamp(300.0, 900.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.set_max_width(width);
-                ui.add_space(24.0);
-                ui.heading(if self.files { "New File Transfer" } else { "New Terminal" });
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(if self.files {
-                        "Browse and transfer files over SFTP, FTP or FTPS."
-                    } else {
-                        "Open a shell on this computer, or connect over SSH, Telnet, raw TCP or a serial port."
-                    })
-                    .weak(),
-                );
-                if !self.files {
-                    ui.add_space(10.0);
-                    if ui.button("Open a Local Shell").clicked() {
-                        self.profile = Profile::new(Protocol::Local);
-                        action = Some(FormAction::Connect);
-                    }
-                }
-                ui.add_space(16.0);
-            });
-            if let Some(error) = error {
-                ui.vertical_centered(|ui| {
-                    ui.set_max_width(width);
-                    ui.label(RichText::new(error).color(ui.visuals().error_fg_color));
-                    ui.add_space(8.0);
-                });
-            }
             let left = ((ui.available_width() - width) / 2.0).max(0.0);
+            ui.add_space(28.0);
             ui.horizontal_top(|ui| {
                 ui.add_space(left);
                 ui.vertical(|ui| {
-                    ui.set_width(220.0);
-                    ui.label(RichText::new("Saved sessions").strong());
-                    ui.add_space(4.0);
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.set_min_height(260.0);
-                        ui.set_width(200.0);
+                    ui.set_width(width);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width((width - 190.0).max(200.0));
+                            let (eyebrow, title, subtitle) = match self.kind {
+                                Kind::Files => ("File transfer", "New File Transfer", "Browse and transfer files over SFTP, FTP or FTPS."),
+                                Kind::Desktop => ("Remote desktop", "New Remote Desktop", "See and control another computer over RDP or VNC, right in this tab."),
+                                Kind::Terminal => ("Terminal", "New Terminal", "Open a shell on this computer, or connect over SSH, Telnet, raw TCP or a serial port."),
+                            };
+                            crate::toolstyle::header(ui, &pal, eyebrow, title, subtitle);
+                        });
+                        if self.kind == Kind::Terminal {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if crate::toolstyle::primary(ui, &pal, "Open a Local Shell").clicked() {
+                                    self.profile = Profile::new(Protocol::Local);
+                                    action = Some(FormAction::Connect);
+                                }
+                            });
+                        }
+                    });
+                    if let Some(error) = error {
+                        ui.add_space(10.0);
+                        egui::Frame::new().fill(crate::settingsui::shade(pal.card, pal.danger, 0.12)).stroke(egui::Stroke::new(1.0, crate::settingsui::shade(pal.stroke, pal.danger, 0.5))).corner_radius(10).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                            ui.set_width(width - 26.0);
+                            ui.add(egui::Label::new(RichText::new(error).color(pal.danger)).wrap());
+                        });
+                    }
+                });
+            });
+            ui.add_space(18.0);
+            ui.horizontal_top(|ui| {
+                ui.add_space(left);
+                ui.vertical(|ui| {
+                    ui.set_width(236.0);
+                    crate::toolstyle::section(ui, &pal, "Saved sessions");
+                    ui.add_space(6.0);
+                    crate::toolstyle::card_frame(&pal).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                        ui.set_min_height(280.0);
+                        ui.set_width(214.0);
                         if self.sessions.is_empty() {
-                            ui.label(RichText::new("None yet. Fill in the form and choose Save.").weak());
+                            ui.add(egui::Label::new(crate::toolstyle::muted(&pal, if crate::instance::private() { "None saved." } else { "None yet. Fill in the form and choose Save Session." })).wrap());
                         }
                         let mut chosen = None;
                         let mut connect = false;
@@ -853,49 +914,63 @@ impl Form {
                         }
                     });
                 });
-                ui.add_space(24.0);
+                ui.add_space(18.0);
                 ui.vertical(|ui| {
-                    ui.set_width((width - 260.0).max(360.0));
-                    if self.fields(ui) {
-                        action = Some(FormAction::Connect);
-                    }
-                    let protocol = self.profile.protocol;
-                    if protocol.uses_ssh() || protocol.is_files() {
-                        ui.add_space(8.0);
-                        crate::sitecfg::options_ui(ui, &mut self.profile.extra, protocol.uses_ssh(), matches!(protocol, Protocol::Ftp | Protocol::Ftps), self.files, &mut self.options);
-                    }
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(RichText::new("Connect").strong()).min_size(egui::vec2(110.0, 28.0))).clicked() {
+                    let right = (width - 254.0).max(360.0);
+                    ui.set_width(right);
+                    crate::toolstyle::section(ui, &pal, "Connection");
+                    ui.add_space(6.0);
+                    crate::toolstyle::card_frame(&pal).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
+                        ui.set_width(right - 38.0);
+                        if self.fields(ui) {
                             action = Some(FormAction::Connect);
                         }
-                        ui.add_space(12.0);
-                        ui.label("Name");
-                        let hint = self.profile.label();
-                        ui.add(egui::TextEdit::singleline(&mut self.profile.name).hint_text(hint).desired_width(150.0));
-                        if ui.button("Save Session").clicked() {
-                            self.save_session();
+                        let protocol = self.profile.protocol;
+                        if protocol.uses_ssh() || protocol.is_files() {
+                            ui.add_space(8.0);
+                            crate::sitecfg::options_ui(ui, &mut self.profile.extra, protocol.uses_ssh(), matches!(protocol, Protocol::Ftp | Protocol::Ftps), self.files, &mut self.options);
+                        }
+                        ui.add_space(14.0);
+                        let private = crate::instance::private();
+                        ui.horizontal(|ui| {
+                            if crate::toolstyle::primary(ui, &pal, "Connect").clicked() {
+                                action = Some(FormAction::Connect);
+                            }
+                            if !private {
+                                ui.add_space(12.0);
+                                ui.label(crate::toolstyle::muted(&pal, "Name"));
+                                let hint = self.profile.label();
+                                ui.add(egui::TextEdit::singleline(&mut self.profile.name).hint_text(hint).desired_width(150.0));
+                                if ui.button("Save Session").clicked() {
+                                    self.save_session();
+                                }
+                            }
+                        });
+                        if let Some(message) = &self.message {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(message).color(pal.accent_ink));
+                        }
+                        ui.add_space(10.0);
+                        if private {
+                            ui.add(egui::Label::new(crate::toolstyle::muted(&pal, "This is a private window, so Mimir saves no sessions or passwords here.").small()).wrap());
+                        } else {
+                            if self.profile.protocol.has_user() || self.profile.protocol.is_desktop() {
+                                ui.checkbox(&mut self.profile.extra.remember, "Remember the password in the system keyring");
+                            }
+                            ui.add(egui::Label::new(crate::toolstyle::muted(&pal, "Passwords are only kept in the system keyring, never in Mimir's files. Otherwise Mimir asks for them when it connects.").small()).wrap());
+                        }
+                        if self.profile.protocol.uses_ssh() {
+                            ui.add_space(8.0);
+                            if ui.button("SSH Keys...").clicked() {
+                                self.keys = Some(crate::sshkeys::Manager::new());
+                            }
                         }
                     });
-                    if let Some(message) = &self.message {
+                    if self.kind == Kind::Terminal {
+                        ui.add_space(16.0);
+                        crate::toolstyle::section(ui, &pal, "Tools");
                         ui.add_space(6.0);
-                        ui.label(RichText::new(message).weak());
-                    }
-                    ui.add_space(6.0);
-                    if self.profile.protocol.has_user() {
-                        ui.checkbox(&mut self.profile.extra.remember, "Remember the password in the system keyring");
-                    }
-                    ui.label(RichText::new("Passwords are only kept in the system keyring, never in Mimir's files. Otherwise Mimir asks for them when it connects.").small().weak());
-                    if self.profile.protocol.uses_ssh() {
-                        ui.add_space(6.0);
-                        if ui.button("SSH Keys...").clicked() {
-                            self.keys = Some(crate::sshkeys::Manager::new());
-                        }
-                    }
-                    if !self.files {
-                        ui.add_space(14.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Tools").weak());
                             for (label, name) in [("Hex Editor...", "hex"), ("USB Map", "usb"), ("Virtual Serial Ports", "ports")] {
                                 if ui.button(label).clicked() {
                                     action = Some(FormAction::Tool(name.into()));
@@ -903,6 +978,7 @@ impl Form {
                             }
                         });
                     }
+                    ui.add_space(24.0);
                 });
             });
         });
@@ -931,9 +1007,13 @@ impl Form {
 
     fn fields(&mut self, ui: &mut egui::Ui) -> bool {
         let mut submit = false;
-        let protocols: &[Protocol] = if self.files { &Protocol::FILES } else { &Protocol::TERMINAL };
+        let protocols: &[Protocol] = match self.kind {
+            Kind::Files => &Protocol::FILES,
+            Kind::Desktop => &Protocol::DESKTOP,
+            Kind::Terminal => &Protocol::TERMINAL,
+        };
         let profile = &mut self.profile;
-        egui::Grid::new(egui::Id::unique(("mimir-connect", self.files))).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+        egui::Grid::new(egui::Id::unique(("mimir-connect", self.kind as u8))).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
             ui.label("Protocol");
             let before = profile.protocol;
             egui::ComboBox::from_id_salt("mimir-protocol").selected_text(profile.protocol.label()).width(220.0).show_ui(ui, |ui| {
@@ -1035,6 +1115,8 @@ impl Form {
                         ui.label("User");
                         let hint = if profile.protocol.uses_ssh() {
                             std::env::var("USER").unwrap_or_default()
+                        } else if profile.protocol == Protocol::Rdp {
+                            "user name".to_string()
                         } else {
                             "anonymous".to_string()
                         };
@@ -1043,6 +1125,14 @@ impl Form {
                             submit = true;
                         }
                         ui.end_row();
+                        if profile.protocol == Protocol::Rdp {
+                            ui.label("Domain");
+                            let domain = ui.add(egui::TextEdit::singleline(&mut profile.extra.domain).hint_text("optional").desired_width(260.0));
+                            if enter_pressed(&domain, ui) {
+                                submit = true;
+                            }
+                            ui.end_row();
+                        }
                         ui.label("Password");
                         let password = ui.add(
                             egui::TextEdit::singleline(&mut self.password)
@@ -1075,6 +1165,19 @@ impl Form {
                     if matches!(profile.protocol, Protocol::Ftp | Protocol::Ftps) {
                         ui.label("");
                         ui.checkbox(&mut profile.active, "Active mode (passive is the default)");
+                        ui.end_row();
+                    }
+                    if profile.protocol == Protocol::Vnc {
+                        ui.label("Password");
+                        let password = ui.add(egui::TextEdit::singleline(&mut self.password).password(true).hint_text("leave empty to be asked if the server needs one").desired_width(260.0));
+                        if enter_pressed(&password, ui) {
+                            submit = true;
+                        }
+                        ui.end_row();
+                    }
+                    if profile.protocol.is_desktop() {
+                        ui.label("");
+                        ui.checkbox(&mut profile.extra.clipboard, "Share the clipboard (text) with the remote computer");
                         ui.end_row();
                     }
                 },

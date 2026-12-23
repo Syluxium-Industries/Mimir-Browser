@@ -19,6 +19,14 @@ fn clean(field: &str) -> String {
 }
 
 pub fn save(browser: &Browser) {
+    save_with(browser, false);
+}
+
+pub fn append(browser: &Browser) {
+    save_with(browser, true);
+}
+
+fn save_with(browser: &Browser, append: bool) {
     let Some(dir) = folder() else {
         return;
     };
@@ -26,13 +34,23 @@ pub fn save(browser: &Browser) {
     let mut lines = Vec::new();
     let mut kept = Vec::new();
     let mut index = 0;
+    let prefix = if append { format!("w{}-", std::process::id()) } else { String::new() };
+    if append {
+        let earlier = std::fs::read_to_string(dir.join("session.tsv")).unwrap_or_default();
+        for line in earlier.lines().filter(|line| !line.is_empty()) {
+            if let Some(name) = line.split('\t').nth(1).filter(|name| !name.is_empty()) {
+                kept.push(name.to_string());
+            }
+            lines.push(line.to_string());
+        }
+    }
     browser.with_editors(|editor| {
         if editor.is_label_only() {
             return;
         }
         index += 1;
         let backup = if editor.dirty || (editor.path.is_none() && !editor.view.lines.iter().all(|line| line.is_empty())) {
-            let name = format!("{index}.txt");
+            let name = format!("{prefix}{index}.txt");
             let path = dir.join(&name);
             let temporary = dir.join(format!("{name}.tmp"));
             if std::fs::write(&temporary, editor.text()).is_ok() && std::fs::rename(&temporary, &path).is_ok() {

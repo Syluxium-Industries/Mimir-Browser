@@ -61,7 +61,7 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal, browser: &crate::browser::Browser) {
             if editing {
                 let (_, name, color, icon) = state.editing.as_mut().unwrap();
                 ui.horizontal(|ui| {
-                    ui.add_sized([220.0, 30.0], egui::TextEdit::singleline(name).hint_text("Name"));
+                    settingsui::input(ui, pal, name, 220.0, "Name");
                     egui::ComboBox::from_id_salt(format!("mimir-container-icon-{}", container.id)).selected_text(icon_label(icon)).show_ui(ui, |ui| {
                         for option in ICONS {
                             ui.selectable_value(icon, option.to_string(), icon_label(option));
@@ -102,15 +102,19 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal, browser: &crate::browser::Browser) {
                 continue;
             }
             ui.horizontal(|ui| {
-                swatch(ui, &container.color, 18.0);
+                let (tile, _) = ui.allocate_exact_size(vec2(36.0, 36.0), egui::Sense::hover());
+                ui.painter().rect_filled(tile, CornerRadius::same(10), settingsui::shade(pal.tile, containers::color32(&container.color), 0.22));
+                ui.painter().circle_filled(tile.center(), 7.0, containers::color32(&container.color));
+                ui.add_space(4.0);
                 ui.label(settingsui::bold(&container.name, 15.0).color(pal.text));
                 ui.label(RichText::new(icon_label(&container.icon)).size(13.0).color(pal.muted));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     if state.confirm_remove.as_deref() == Some(container.id.as_str()) {
-                        if ui.add(egui::Button::new(RichText::new("Keep").size(13.0)).corner_radius(CornerRadius::same(8))).clicked() {
+                        if settingsui::tool_button(ui, pal, None, "Keep", false, true).clicked() {
                             state.confirm_remove = None;
                         }
-                        if ui.add(egui::Button::new(RichText::new("Delete").size(13.0).color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(0xC0, 0x39, 0x2B)).corner_radius(CornerRadius::same(8))).clicked() {
+                        if settingsui::danger_button(ui, pal, "Delete") {
                             if let Some(removed) = containers::remove(&container.id) {
                                 crate::extensions::identities_changed("onRemoved", &removed);
                             }
@@ -118,13 +122,13 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal, browser: &crate::browser::Browser) {
                         }
                         ui.label(settingsui::danger_text(pal, "Delete it and its cookies and site data?"));
                     } else {
-                        if ui.add(egui::Button::new(RichText::new("Delete").size(13.0)).stroke(Stroke::new(1.0, pal.tile_stroke)).corner_radius(CornerRadius::same(8))).clicked() {
+                        if settingsui::icon_button_sized(ui, pal, settingsui::Icon::Trash, "Delete", 34.0, true).clicked() {
                             state.confirm_remove = Some(container.id.clone());
                         }
-                        if ui.add(egui::Button::new(RichText::new("Edit").size(13.0)).corner_radius(CornerRadius::same(8))).clicked() {
+                        if settingsui::icon_button_sized(ui, pal, settingsui::Icon::Pencil, "Edit", 34.0, false).clicked() {
                             state.editing = Some((container.id.clone(), container.name.clone(), container.color.clone(), container.icon.clone()));
                         }
-                        if ui.add(egui::Button::new(RichText::new("Open Tab").size(13.0)).corner_radius(CornerRadius::same(8))).clicked() {
+                        if settingsui::tool_button(ui, pal, Some(settingsui::Icon::Plus), "Open tab", false, true).on_hover_text("Open a new tab in this container").clicked() {
                             open_tab = Some(container.id.clone());
                         }
                     }
@@ -132,7 +136,7 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal, browser: &crate::browser::Browser) {
             });
         }
         ui.add_space(4.0);
-        if settingsui::secondary_button(ui, pal, "New Container", true) {
+        if settingsui::tool_button(ui, pal, Some(settingsui::Icon::Plus), "New container", false, true).clicked() {
             let color = COLORS[list.len() % 8];
             let container = containers::create(&format!("Container {}", list.len() + 1), color, "circle");
             crate::extensions::identities_changed("onCreated", &container);
@@ -158,7 +162,7 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal, browser: &crate::browser::Browser) {
                     },
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Remove").clicked() {
+                    if settingsui::icon_button_sized(ui, pal, settingsui::Icon::Trash, "Remove", 32.0, true).clicked() {
                         remove = Some(site.clone());
                     }
                 });
@@ -168,7 +172,7 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal, browser: &crate::browser::Browser) {
             containers::set_rule(&site, None);
         }
         ui.horizontal(|ui| {
-            ui.add_sized([220.0, 30.0], egui::TextEdit::singleline(&mut state.new_site).hint_text("example.com"));
+            settingsui::input(ui, pal, &mut state.new_site, 220.0, "example.com");
             let chosen = state.new_site_container.clone().and_then(|id| containers::get(&id)).map(|container| container.name).unwrap_or_else(|| "Choose a container".into());
             egui::ComboBox::from_id_salt("mimir-container-rule").selected_text(chosen).show_ui(ui, |ui| {
                 for container in &list {

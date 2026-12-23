@@ -11,6 +11,9 @@ use crate::codeview;
 use crate::languages;
 use crate::settings::{Settings, Theme};
 
+pub mod look;
+use look::{Glyph, IconButton, Look};
+
 pub enum Action {
     LocationPaste(usize, usize, bool),
     NewTab,
@@ -84,6 +87,7 @@ pub enum Action {
     RestartForUpdate,
     NewShell,
     NewFileTransfer,
+    NewDesktop,
     OpenInternal(browser::Internal),
     NewWindow(bool),
     SavePage,
@@ -169,6 +173,9 @@ pub struct UiState {
     suggest_index: Option<usize>,
     suggest_rect: Option<egui::Rect>,
     private_styled: bool,
+    tab_icon: Option<egui::TextureHandle>,
+    toolbar_right: f32,
+    location_hover: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -401,7 +408,6 @@ enum Icon {
     Reload,
     Stop,
     Home,
-    Star(bool),
 }
 
 fn shortcut(ctx: &Context, modifiers: Modifiers, key: Key) -> bool {
@@ -428,48 +434,70 @@ pub fn truncate_text(text: &str, max: usize) -> String {
     truncate(text, max)
 }
 
-const PRIVATE_ACCENT: egui::Color32 = egui::Color32::from_rgb(0x8B, 0x5C, 0xF6);
+const PRIVATE_ACCENT: egui::Color32 = look::PRIVATE;
 
-fn small_star(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: egui::Color32) {
-    let points: Vec<egui::Pos2> = (0..10)
-        .map(|i| {
-            let r = if i % 2 == 0 { radius } else { radius * 0.43 };
-            let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
-            center + egui::vec2(angle.cos() * r, angle.sin() * r)
-        })
-        .collect();
-    for i in 0..10 {
-        painter.add(egui::Shape::convex_polygon(vec![center, points[i], points[(i + 1) % 10]], color, egui::Stroke::NONE));
+fn highlighted(text: &str, query: &str, font: egui::FontId, bold: egui::FontId, color: egui::Color32, hit: egui::Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let lower = text.to_lowercase();
+    let needle = query.trim().to_lowercase();
+    let found = (!needle.is_empty() && lower.len() == text.len()).then(|| lower.find(&needle)).flatten();
+    match found {
+        Some(at) if text.is_char_boundary(at) && text.is_char_boundary(at + needle.len()) => {
+            job.append(&text[..at], 0.0, egui::TextFormat::simple(font.clone(), color));
+            job.append(&text[at..at + needle.len()], 0.0, egui::TextFormat::simple(bold, hit));
+            job.append(&text[at + needle.len()..], 0.0, egui::TextFormat::simple(font, color));
+        },
+        _ => job.append(text, 0.0, egui::TextFormat::simple(font, color)),
     }
+    job.wrap.max_width = f32::INFINITY;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job
 }
 
-fn draw_suggestions(ctx: &Context, field: egui::Rect, state: &mut UiState, actions: &mut Vec<Action>) -> Option<egui::Rect> {
-    let items = state.suggestions.as_ref().map(|list| &list.items)?;
+fn draw_suggestions(ctx: &Context, look: &Look, field: egui::Rect, state: &mut UiState, actions: &mut Vec<Action>) -> Option<egui::Rect> {
+    let list = state.suggestions.as_ref()?;
+    let items = &list.items;
     if items.is_empty() {
         return None;
     }
+    let query = list.query.clone();
     let mut chosen = None;
     let area = egui::Area::new(egui::Id::unique("mimir-suggestions"))
         .order(egui::Order::Foreground)
-        .fixed_pos(field.left_bottom() + egui::vec2(0.0, 2.0))
+        .fixed_pos(field.left_bottom() + egui::vec2(0.0, 6.0))
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
-                ui.set_width(field.width() - 8.0);
+            look::popup_frame(look).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                ui.set_width(field.width() - 12.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
                 for (index, item) in items.iter().enumerate() {
-                    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), egui::Sense::click());
-                    let visuals = ui.style().visuals.clone();
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::click());
                     let selected = state.suggest_index == Some(index);
-                    if selected || response.hovered() {
-                        ui.painter().rect_filled(rect, 4.0, if selected { visuals.selection.bg_fill.gamma_multiply(0.35) } else { visuals.widgets.hovered.weak_bg_fill });
+                    let hover = ui.ctx().animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.08);
+                    if selected {
+                        ui.painter().rect_filled(rect, 9.0, look.menu_hover);
+                    } else if hover > 0.0 {
+                        ui.painter().rect_filled(rect, 9.0, look.hover.gamma_multiply(hover));
                     }
-                    let left = rect.left() + 10.0;
-                    let title = if item.title.trim().is_empty() { browser::display_url(&item.url) } else { item.title.clone() };
-                    let room = ((rect.width() - 40.0) / 7.0).max(10.0) as usize;
-                    ui.painter().text(egui::pos2(left, rect.top() + 11.0), egui::Align2::LEFT_CENTER, truncate(&title, room), egui::FontId::proportional(13.5), visuals.strong_text_color());
-                    ui.painter().text(egui::pos2(left, rect.top() + 27.0), egui::Align2::LEFT_CENTER, truncate(&browser::display_url(&item.url), room + 10), egui::FontId::proportional(11.5), visuals.weak_text_color());
+                    let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 22.0, rect.center().y), egui::vec2(28.0, 28.0));
+                    ui.painter().rect_filled(icon_rect, 8.0, if selected { look.pal.card } else { look.pal.tile });
                     if item.bookmark {
-                        small_star(ui.painter(), egui::pos2(rect.right() - 14.0, rect.center().y), 6.5, egui::Color32::from_rgb(0xE8, 0xA3, 0x17));
+                        look::filled_star(ui.painter(), icon_rect.center(), 7.0, look::GOLD);
+                    } else {
+                        look::glyph(ui.painter(), icon_rect.shrink(6.0), Glyph::Clock, look.icon);
                     }
+                    let left = icon_rect.right() + 12.0;
+                    let width = (rect.right() - left - 10.0).max(20.0);
+                    let title = if item.title.trim().is_empty() { browser::display_url(&item.url) } else { item.title.clone() };
+                    let mut title_job = highlighted(&title, &query, egui::FontId::proportional(14.0), look::bold(13.5), look.text, look.text);
+                    title_job.wrap.max_width = width;
+                    let title_galley = ui.painter().layout_job(title_job);
+                    ui.painter().galley(egui::pos2(left, rect.top() + 6.0), title_galley, look.text);
+                    let address = browser::display_url(&item.url);
+                    let mut url_job = highlighted(&address, &query, egui::FontId::proportional(12.0), look::bold(12.0), look.pal.accent_ink, look.pal.accent_ink);
+                    url_job.wrap.max_width = width;
+                    let url_galley = ui.painter().layout_job(url_job);
+                    ui.painter().galley(egui::pos2(left, rect.top() + 25.0), url_galley, look.muted);
                     if response.clicked() {
                         chosen = Some(item.url.to_string());
                     }
@@ -485,6 +513,49 @@ fn draw_suggestions(ctx: &Context, field: egui::Rect, state: &mut UiState, actio
     Some(area.response.rect)
 }
 
+fn site_info(ui: &mut egui::Ui, look: &Look, page: &browser::PageState, actions: &mut Vec<Action>) {
+    ui.set_min_width(290.0);
+    let scheme = page.url.as_ref().map(|url| url.scheme().to_string()).unwrap_or_default();
+    let host = page.url.as_ref().and_then(|url| url.host_str().map(str::to_string));
+    let (kind, warn, title, detail) = if !page.web {
+        (Glyph::Info, false, "Mimir page", "This page is part of Mimir.")
+    } else {
+        match scheme.as_str() {
+            "https" => (Glyph::Lock, false, "Connection is secure", "Information you send to this site is private."),
+            "http" => (Glyph::Unlocked, true, "Connection is not secure", "Don't enter passwords or card details on this site."),
+            "file" => (Glyph::Page, false, "Local file", "This page is a file on this computer."),
+            _ => (Glyph::Info, false, "Page", ""),
+        }
+    };
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            look::icon_badge(ui, look, kind, 34.0, warn);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new(title).font(look::bold(14.0)).color(if warn { look.pal.danger } else { look.text }));
+                if let Some(host) = &host {
+                    ui.label(RichText::new(host).size(12.5).color(look.muted));
+                }
+            });
+        });
+        if !detail.is_empty() {
+            ui.add_space(6.0);
+            ui.label(RichText::new(detail).size(12.5).color(look.muted));
+        }
+        if page.web && page.url.is_some() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(if page.chromium { "Drawn by Chromium" } else { "Drawn by Servo" }).size(12.5).color(look.muted));
+        }
+    });
+    if page.web && page.url.is_some() {
+        ui.separator();
+        if item(ui, if page.chromium { "Use Servo for This Site" } else { "Open This Site in Chromium" }, "") {
+            actions.push(Action::SwitchEngine(!page.chromium));
+        }
+    }
+}
+
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()
@@ -496,7 +567,7 @@ fn truncate(text: &str, max: usize) -> String {
 }
 
 
-const CONTROL_WIDTH: f32 = 44.0;
+const CONTROL_WIDTH: f32 = 46.0;
 const CONTROLS_WIDTH: f32 = CONTROL_WIDTH * 3.0;
 
 fn window_drag_area(ui: &mut egui::Ui, actions: &mut Vec<Action>) -> egui::Response {
@@ -510,18 +581,21 @@ fn window_drag_area(ui: &mut egui::Ui, actions: &mut Vec<Action>) -> egui::Respo
 }
 
 fn window_controls(ui: &mut egui::Ui, browser: &Browser, state: &mut UiState, actions: &mut Vec<Action>) {
-    let bar = ui.max_rect();
-    let stroke_color = ui.visuals().widgets.inactive.fg_stroke.color;
+    let look = look::look(ui);
+    let inner = ui.max_rect();
+    let clip = ui.clip_rect();
+    let bar = egui::Rect::from_min_max(egui::pos2(inner.min.x, clip.top().max(inner.top() - 8.0)), egui::pos2(clip.right().min(inner.right() + 8.0).max(inner.right()), inner.bottom().min(clip.top() + 44.0)));
     for index in 0..3 {
         let rect = egui::Rect::from_min_size(egui::pos2(bar.max.x - CONTROL_WIDTH * (3 - index) as f32, bar.min.y), egui::vec2(CONTROL_WIDTH, bar.height()));
         let response = ui.interact(rect, egui::Id::new(("mimir-window-control", index)), egui::Sense::click());
         let painter = ui.painter();
-        let mut color = stroke_color;
-        if response.hovered() {
-            let fill = if index == 2 { egui::Color32::from_rgb(196, 43, 28) } else { ui.visuals().widgets.hovered.weak_bg_fill };
-            painter.rect_filled(rect, 0.0, fill);
+        let mut color = look.icon;
+        let hover = ui.ctx().animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.08);
+        if hover > 0.0 {
+            let fill = if index == 2 { egui::Color32::from_rgb(196, 43, 28) } else if response.is_pointer_button_down_on() { look.press } else { look.hover };
+            painter.rect_filled(rect, 0.0, fill.gamma_multiply(hover));
             if index == 2 {
-                color = egui::Color32::WHITE;
+                color = look::mix(look.icon, egui::Color32::WHITE, hover);
             }
         }
         let stroke = egui::Stroke::new(1.2, color);
@@ -531,12 +605,12 @@ fn window_controls(ui: &mut egui::Ui, browser: &Browser, state: &mut UiState, ac
                 painter.line_segment([center + egui::vec2(-5.0, 0.0), center + egui::vec2(5.0, 0.0)], stroke);
             },
             1 if state.window_maximized => {
-                painter.rect_stroke(egui::Rect::from_center_size(center + egui::vec2(-1.5, 1.5), egui::vec2(8.0, 8.0)), 0.0, stroke, egui::StrokeKind::Middle);
-                painter.line_segment([center + egui::vec2(-2.5, -4.5), center + egui::vec2(5.5, -4.5)], stroke);
-                painter.line_segment([center + egui::vec2(5.5, -4.5), center + egui::vec2(5.5, 3.5)], stroke);
+                painter.rect_stroke(egui::Rect::from_center_size(center + egui::vec2(-1.5, 1.5), egui::vec2(8.0, 8.0)), 1.5, stroke, egui::StrokeKind::Middle);
+                painter.line_segment([center + egui::vec2(-1.5, -4.5), center + egui::vec2(4.5, -4.5)], stroke);
+                painter.line_segment([center + egui::vec2(4.5, -4.5), center + egui::vec2(4.5, 1.5)], stroke);
             },
             1 => {
-                painter.rect_stroke(egui::Rect::from_center_size(center, egui::vec2(10.0, 10.0)), 0.0, stroke, egui::StrokeKind::Middle);
+                painter.rect_stroke(egui::Rect::from_center_size(center, egui::vec2(10.0, 10.0)), 1.5, stroke, egui::StrokeKind::Middle);
             },
             _ => {
                 painter.line_segment([center + egui::vec2(-5.0, -5.0), center + egui::vec2(5.0, 5.0)], stroke);
@@ -560,92 +634,31 @@ fn window_controls(ui: &mut egui::Ui, browser: &Browser, state: &mut UiState, ac
 }
 
 fn hamburger(ui: &mut egui::Ui, browser: &Browser, state: &mut UiState, actions: &mut Vec<Action>, settings_changed: &mut bool, page: &browser::PageState) {
-    let menu = ui.menu_button(RichText::new("     ").size(16.0), |ui| {
+    let look = look::look(ui);
+    let memory = egui::Id::unique("mimir-hamburger-open");
+    let open = ui.ctx().data(|data| data.get_temp::<bool>(memory)).unwrap_or(false);
+    let response = IconButton::new(Glyph::Menu).active(open).show(ui, &look, "Menu");
+    let shown = look::popup_menu(&response, |ui| {
         main_menus(ui, browser, state, actions, settings_changed, page);
-    });
-    let rect = menu.response.rect;
-    let stroke = egui::Stroke::new(1.6, ui.visuals().widgets.inactive.fg_stroke.color);
-    for offset in [-5.0, 0.0, 5.0] {
-        let y = rect.center().y + offset;
-        ui.painter().line_segment([egui::pos2(rect.center().x - 7.0, y), egui::pos2(rect.center().x + 7.0, y)], stroke);
-    }
-    menu.response.on_hover_text("Menu");
+    })
+    .is_some();
+    ui.ctx().data_mut(|data| data.insert_temp(memory, shown));
 }
 
 fn icon_button(ui: &mut egui::Ui, icon: Icon, enabled: bool, hint: &str) -> bool {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
-    let response = response.on_hover_text(hint);
-    if enabled && (response.hovered() || response.is_pointer_button_down_on()) {
-        ui.painter().rect_filled(rect, 5.0, ui.style().visuals.widgets.hovered.weak_bg_fill);
+    let look = look::look(ui);
+    let (glyph, color) = match icon {
+        Icon::Back => (Glyph::Back, None),
+        Icon::Forward => (Glyph::Forward, None),
+        Icon::Reload => (Glyph::Reload, None),
+        Icon::Stop => (Glyph::Stop, None),
+        Icon::Home => (Glyph::Home, None),
+    };
+    let mut button = IconButton::new(glyph).enabled(enabled);
+    if let Some(color) = color {
+        button = button.color(color);
     }
-    let color = if enabled { ui.style().visuals.text_color() } else { ui.style().visuals.weak_text_color() };
-    let stroke = egui::Stroke::new(1.8, color);
-    let c = rect.center();
-    let painter = ui.painter();
-    match icon {
-        Icon::Back => {
-            painter.line_segment([c + egui::vec2(3.0, -6.0), c + egui::vec2(-3.0, 0.0)], stroke);
-            painter.line_segment([c + egui::vec2(-3.0, 0.0), c + egui::vec2(3.0, 6.0)], stroke);
-        },
-        Icon::Forward => {
-            painter.line_segment([c + egui::vec2(-3.0, -6.0), c + egui::vec2(3.0, 0.0)], stroke);
-            painter.line_segment([c + egui::vec2(3.0, 0.0), c + egui::vec2(-3.0, 6.0)], stroke);
-        },
-        Icon::Reload => {
-            let points: Vec<egui::Pos2> = (0..=20)
-                .map(|i| {
-                    let angle = -0.6 + (i as f32 / 20.0) * 5.0;
-                    c + egui::vec2(angle.cos() * 6.0, angle.sin() * 6.0)
-                })
-                .collect();
-            let tip = points[0];
-            painter.add(egui::Shape::line(points, stroke));
-            painter.line_segment([tip, tip + egui::vec2(-4.0, -1.0)], stroke);
-            painter.line_segment([tip, tip + egui::vec2(1.0, -4.5)], stroke);
-        },
-        Icon::Stop => {
-            painter.line_segment([c + egui::vec2(-5.0, -5.0), c + egui::vec2(5.0, 5.0)], stroke);
-            painter.line_segment([c + egui::vec2(5.0, -5.0), c + egui::vec2(-5.0, 5.0)], stroke);
-        },
-        Icon::Home => {
-            let roof = vec![c + egui::vec2(-7.0, -0.5), c + egui::vec2(0.0, -7.0), c + egui::vec2(7.0, -0.5)];
-            painter.add(egui::Shape::line(roof, stroke));
-            let body = vec![
-                c + egui::vec2(-5.0, -2.0),
-                c + egui::vec2(-5.0, 6.5),
-                c + egui::vec2(5.0, 6.5),
-                c + egui::vec2(5.0, -2.0),
-            ];
-            painter.add(egui::Shape::line(body, stroke));
-            painter.line_segment([c + egui::vec2(-1.5, 6.5), c + egui::vec2(-1.5, 2.0)], stroke);
-            painter.line_segment([c + egui::vec2(-1.5, 2.0), c + egui::vec2(1.5, 2.0)], stroke);
-            painter.line_segment([c + egui::vec2(1.5, 2.0), c + egui::vec2(1.5, 6.5)], stroke);
-        },
-        Icon::Star(filled) => {
-            let points: Vec<egui::Pos2> = (0..10)
-                .map(|i| {
-                    let radius = if i % 2 == 0 { 7.5 } else { 3.2 };
-                    let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
-                    c + egui::vec2(angle.cos() * radius, angle.sin() * radius + 0.5)
-                })
-                .collect();
-            if filled {
-                let gold = egui::Color32::from_rgb(0xE8, 0xA3, 0x17);
-                painter.add(egui::Shape::convex_polygon(vec![c + egui::vec2(0.0, 0.5)], gold, egui::Stroke::NONE));
-                for i in 0..10 {
-                    let next = (i + 1) % 10;
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![c + egui::vec2(0.0, 0.5), points[i], points[next]],
-                        gold,
-                        egui::Stroke::NONE,
-                    ));
-                }
-                painter.add(egui::Shape::closed_line(points, egui::Stroke::new(1.2, gold)));
-            } else {
-                painter.add(egui::Shape::closed_line(points, egui::Stroke::new(1.4, color)));
-            }
-        },
-    }
+    let response = button.show(ui, &look, hint);
     enabled && response.clicked()
 }
 
@@ -655,62 +668,118 @@ enum TabClick {
     Close,
 }
 
-fn tab_widget(ui: &mut egui::Ui, label: &str, loading: bool, selected: bool, chromium: bool, closable: bool) -> (TabClick, egui::Response) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(200.0, 30.0), egui::Sense::click_and_drag());
-    let close_rect = egui::Rect::from_center_size(rect.right_center() - egui::vec2(16.0, 0.0), egui::vec2(20.0, 20.0));
-    let over_close = closable && ui.input(|input| input.pointer.hover_pos()).is_some_and(|pos| close_rect.contains(pos));
-    let visuals = ui.style().visuals.clone();
-    let fill = if selected {
-        visuals.extreme_bg_color
-    } else if response.hovered() {
-        visuals.widgets.hovered.weak_bg_fill
-    } else {
-        visuals.widgets.inactive.weak_bg_fill
-    };
+enum TabMark {
+    Letter(char),
+    Glyph(Glyph),
+    Mimir,
+}
+
+struct TabView<'a> {
+    label: &'a str,
+    hint: String,
+    loading: bool,
+    selected: bool,
+    chromium: bool,
+    closable: bool,
+    width: f32,
+    below: bool,
+    mark: TabMark,
+    container: Option<egui::Color32>,
+}
+
+fn tab_widget(ui: &mut egui::Ui, look: &Look, view: &TabView, mimir: egui::TextureId) -> (TabClick, egui::Response) {
+    let height = if view.below { 30.0 } else { look::TAB_HEIGHT };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(view.width, height), egui::Sense::click_and_drag());
+    let hovered = response.hovered() || response.dragged();
+    let hover_t = ui.ctx().animate_bool_with_time(response.id.with("tab-hover"), hovered && !view.selected, 0.1);
+    let show_close = view.closable && (view.selected || hovered || view.width >= 132.0);
+    let close_rect = egui::Rect::from_center_size(rect.right_center() - egui::vec2(17.0, if view.below { 0.0 } else { 1.0 }), egui::vec2(20.0, 20.0));
+    let over_close = show_close && ui.input(|input| input.pointer.hover_pos()).is_some_and(|pos| close_rect.contains(pos));
     let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, fill);
-    if selected {
-        painter.line_segment(
-            [rect.left_top() + egui::vec2(6.0, 0.5), rect.right_top() + egui::vec2(-6.0, 0.5)],
-            egui::Stroke::new(2.0, visuals.selection.bg_fill),
-        );
+    let fill = if view.selected { look.bar } else { look.tab_hover };
+    if view.below {
+        let body = rect.shrink2(egui::vec2(3.0, 0.0));
+        if view.selected {
+            painter.rect(body, egui::CornerRadius::same(9), look.bar, egui::Stroke::new(1.0, look.line), egui::StrokeKind::Inside);
+        } else if hover_t > 0.0 {
+            painter.rect_filled(body, egui::CornerRadius::same(9), look.tab_hover.gamma_multiply(hover_t));
+        }
+    } else if view.selected {
+        let foot = 7.0;
+        painter.rect_filled(rect, egui::CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 }, look.bar);
+        for (corner, center) in [
+            (egui::Rect::from_min_max(egui::pos2(rect.left() - foot, rect.bottom() - foot), egui::pos2(rect.left(), rect.bottom())), egui::pos2(rect.left() - foot, rect.bottom() - foot)),
+            (egui::Rect::from_min_max(egui::pos2(rect.right(), rect.bottom() - foot), egui::pos2(rect.right() + foot, rect.bottom())), egui::pos2(rect.right() + foot, rect.bottom() - foot)),
+        ] {
+            painter.rect_filled(corner, 0.0, look.bar);
+            painter.circle_filled(center, foot, look.strip);
+        }
+    } else if hover_t > 0.0 {
+        let body = egui::Rect::from_min_max(rect.min + egui::vec2(7.0, 3.0), rect.max - egui::vec2(7.0, 5.0));
+        painter.rect_filled(body, egui::CornerRadius::same(8), look.tab_hover.gamma_multiply(hover_t));
     }
-    let (dirty, label) = match label.strip_prefix("● ") {
-        Some(rest) => (true, rest),
-        None => (false, label),
-    };
-    let room = if chromium { 20 } else if dirty { 21 } else { 23 };
-    let text = if loading { format!("Loading… {}", truncate(label, room - 8)) } else { truncate(label, room) };
-    if chromium {
-        let badge = egui::Rect::from_center_size(close_rect.center() - egui::vec2(24.0, 0.0), egui::vec2(16.0, 15.0));
-        painter.rect_filled(badge, 3.0, egui::Color32::from_rgb(0xFF, 0xED, 0xD5));
-        painter.text(badge.center(), egui::Align2::CENTER_CENTER, "C", egui::FontId::proportional(10.0), egui::Color32::from_rgb(0x9A, 0x34, 0x12));
-    }
-    let text_color = if selected { visuals.strong_text_color() } else { visuals.text_color() };
-    let text_left = if dirty {
-        painter.circle_filled(rect.left_center() + egui::vec2(15.0, 0.0), 3.5, visuals.selection.bg_fill);
-        24.0
+    let center_y = if view.below { rect.center().y } else { rect.center().y - 1.0 };
+    let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 22.0, center_y), egui::vec2(16.0, 16.0));
+    if view.loading {
+        let time = ui.input(|input| input.time);
+        look::spinner(painter, icon_rect.center(), 6.0, look.pal.accent, time, look::mix(fill, look.text, 0.12));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
     } else {
-        12.0
+        match view.mark {
+            TabMark::Letter(letter) => look::letter_tile(painter, icon_rect, letter, look),
+            TabMark::Glyph(kind) => look::glyph(painter, icon_rect.expand(1.0), kind, look.icon),
+            TabMark::Mimir => {
+                painter.image(mimir, icon_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+            },
+        }
+    }
+    let (dirty, label) = match view.label.strip_prefix("● ") {
+        Some(rest) => (true, rest),
+        None => (false, view.label),
     };
-    painter.text(
-        rect.left_center() + egui::vec2(text_left, 0.0),
-        egui::Align2::LEFT_CENTER,
-        text,
-        egui::FontId::proportional(13.0),
-        text_color,
-    );
-    if over_close {
-        painter.rect_filled(close_rect, 4.0, visuals.widgets.hovered.bg_fill);
+    let mut right = if show_close || dirty { close_rect.left() - 2.0 } else { rect.right() - 12.0 };
+    if view.chromium {
+        let badge = egui::Rect::from_min_max(egui::pos2(right - 18.0, center_y - 8.0), egui::pos2(right - 2.0, center_y + 8.0));
+        let (badge_fill, badge_ink) = if look.dark {
+            (egui::Color32::from_rgb(0x4A, 0x2A, 0x16), egui::Color32::from_rgb(0xFD, 0xBA, 0x74))
+        } else {
+            (egui::Color32::from_rgb(0xFF, 0xED, 0xD5), egui::Color32::from_rgb(0x9A, 0x34, 0x12))
+        };
+        painter.rect_filled(badge, 5.0, badge_fill);
+        painter.text(badge.center() + egui::vec2(0.0, 0.5), egui::Align2::CENTER_CENTER, "C", look::bold(10.5), badge_ink);
+        right = badge.left() - 4.0;
     }
-    if closable {
-        let cross = egui::Stroke::new(1.4, if over_close { visuals.strong_text_color() } else { visuals.weak_text_color() });
-        let c = close_rect.center();
-        painter.line_segment([c + egui::vec2(-4.0, -4.0), c + egui::vec2(4.0, 4.0)], cross);
-        painter.line_segment([c + egui::vec2(4.0, -4.0), c + egui::vec2(-4.0, 4.0)], cross);
+    let text_left = icon_rect.right() + 9.0;
+    let text_color = if view.selected { look.text } else { look::mix(look.text, fill, 0.22) };
+    let font = egui::FontId::proportional(13.0);
+    let galley = painter.layout_no_wrap(label.to_string(), font, text_color);
+    let text_rect = egui::Rect::from_min_max(egui::pos2(text_left, rect.top()), egui::pos2(right.max(text_left), rect.bottom()));
+    let text_pos = egui::pos2(text_left, center_y - galley.size().y / 2.0);
+    let overflow = galley.size().x > text_rect.width();
+    painter.with_clip_rect(text_rect.intersect(painter.clip_rect())).galley(text_pos, galley, text_color);
+    if overflow && text_rect.width() > 4.0 {
+        let fade_width = 22.0f32.min(text_rect.width());
+        let bg = if view.selected { look.bar } else if hover_t > 0.5 { look.tab_hover } else { look.strip };
+        look::fade_right(painter, egui::Rect::from_min_max(egui::pos2(text_rect.right() - fade_width, rect.top() + 4.0), egui::pos2(text_rect.right(), rect.bottom() - 6.0)), bg);
     }
-    let response = response.on_hover_text(label);
-    let click = if (closable && response.middle_clicked()) || (response.clicked() && over_close) {
+    if show_close && (!dirty || hovered) {
+        if over_close {
+            let pressed = ui.input(|input| input.pointer.primary_down());
+            painter.circle_filled(close_rect.center(), 10.0, if pressed { look.press } else { look.hover });
+        }
+        let close_color = if over_close { look.text } else { look.icon };
+        look::glyph(painter, egui::Rect::from_center_size(close_rect.center(), egui::vec2(15.0, 15.0)), Glyph::Close, close_color);
+    } else if dirty {
+        painter.circle_filled(close_rect.center(), 4.0, look.pal.accent);
+    }
+    if let Some(color) = view.container {
+        let inset = if view.below { 12.0 } else { 10.0 };
+        let y = if view.below { rect.bottom() - 2.5 } else { rect.bottom() - 3.5 };
+        let line = egui::Rect::from_min_max(egui::pos2(rect.left() + inset, y), egui::pos2(rect.right() - inset, y + 2.5));
+        painter.rect_filled(line, 1.5, color);
+    }
+    let response = response.on_hover_text(&view.hint);
+    let click = if (view.closable && response.middle_clicked()) || (response.clicked() && over_close) {
         TabClick::Close
     } else if response.clicked() {
         TabClick::Select
@@ -718,6 +787,77 @@ fn tab_widget(ui: &mut egui::Ui, label: &str, loading: bool, selected: bool, chr
         TabClick::None
     };
     (click, response)
+}
+
+fn tab_menu(ui: &mut egui::Ui, browser: &Browser, state: &mut UiState, actions: &mut Vec<Action>, index: usize, count: usize, web: bool, bookmarked: bool) {
+    if web {
+        let active = index == browser.active_index();
+        if item(ui, "Reload Tab", if active { "Ctrl+R" } else { "" }) {
+            actions.push(Action::ReloadTab(index));
+        }
+        if item_if(ui, browser.url_at(index).is_some(), "Duplicate Tab", "") {
+            actions.push(Action::Duplicate(index));
+        }
+        let label = if bookmarked { "Remove Bookmark" } else { "Bookmark Tab" };
+        if item_if(ui, browser.url_at(index).is_some(), label, if active { "Ctrl+D" } else { "" }) {
+            actions.push(Action::ToggleBookmark(index));
+        }
+    } else if browser.editor_at(index).is_some() && ui.button("Save").clicked() {
+        actions.push(Action::Save(index));
+        ui.close();
+    }
+    if let (Some(id), Some(site)) = (browser.container_at(index), browser.url_at(index).and_then(|url| crate::containers::site_of(&url))) {
+        let always = crate::containers::rules().iter().any(|(known, rule)| *known == site && *rule == id);
+        if ui.button(if always { format!("Stop Always Opening {site} Here") } else { format!("Always Open {site} in This Container") }).clicked() {
+            crate::containers::set_rule(&site, if always { None } else { Some(&id) });
+            ui.close();
+        }
+    }
+    if web && browser.url_at(index).is_some() && !crate::containers::list().is_empty() {
+        let current = browser.container_at(index);
+        ui.menu_button("Reopen in Container", |ui| {
+            if ui.add_enabled(current.is_some(), Button::new("No Container")).clicked() {
+                actions.push(Action::ReopenInContainer(index, None));
+                ui.close();
+            }
+            for container in crate::containers::list() {
+                if ui.add_enabled(current.as_deref() != Some(container.id.as_str()), Button::new(RichText::new(format!("● {}", container.name)).color(crate::containers::color32(&container.color)))).clicked() {
+                    actions.push(Action::ReopenInContainer(index, Some(container.id.clone())));
+                    ui.close();
+                }
+            }
+        });
+    }
+    let movable = browser.url_at(index).is_some() || browser.editor_at(index).is_some_and(|editor| editor.path.is_some());
+    if ui.add_enabled(movable, Button::new("Move to New Window")).on_disabled_hover_text("Only web pages and saved files can move to another window").clicked() {
+        actions.push(Action::TabToWindow(index));
+        ui.close();
+    }
+    if browser.dockable(index) {
+        ui.separator();
+        for side in [browser::Side::Bottom, browser::Side::Right, browser::Side::Left] {
+            if ui.button(format!("Dock at {}", side.name())).clicked() {
+                actions.push(Action::Dock(index, side));
+                ui.close();
+            }
+        }
+    }
+    ui.separator();
+    if item_if(ui, count > 1, "Close Tab", if index == browser.active_index() { "Ctrl+W" } else { "" }) {
+        request_close(browser, state, actions, index);
+    }
+    if ui.add_enabled(count > 1, Button::new("Close Other Tabs")).clicked() {
+        actions.push(Action::CloseOthers(index));
+        ui.close();
+    }
+    if ui.add_enabled(index + 1 < count, Button::new("Close Tabs to the Right")).clicked() {
+        actions.push(Action::CloseRight(index));
+        ui.close();
+    }
+    ui.separator();
+    if item_if(ui, browser.has_closed(), "Reopen Closed Tab", "Ctrl+Shift+T") {
+        actions.push(Action::ReopenClosed);
+    }
 }
 
 fn menu_closed_by_outside_click(ctx: &Context, area: egui::Rect) -> bool {
@@ -747,13 +887,28 @@ fn draw_autofill(ctx: &Context, browser: &Browser, top: f32, state: &UiState, pa
                 .fixed_pos(at)
                 .constrain(true)
                 .show(ctx, |ui| {
-                    egui::Frame::menu(ui.style()).show(ui, |ui| {
-                        ui.set_min_width((width * scale).clamp(220.0, 420.0));
+                    let look = look::look(ui);
+                    look::style_menu_ui(ui);
+                    look::popup_frame(&look).show(ui, |ui| {
+                        ui.set_min_width((width * scale).clamp(240.0, 420.0));
                         ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                            ui.label(RichText::new(format!("Saved for {site}")).small().weak());
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(format!("Saved for {site}")).size(11.5).color(look.muted));
+                            });
+                            ui.add_space(2.0);
                             for (id, username) in &dropdown.logins {
                                 let name = if username.is_empty() { "(no username)".to_string() } else { username.clone() };
-                                if ui.add(egui::Button::new(name.clone()).frame(false)).clicked() {
+                                let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
+                                if response.hovered() {
+                                    ui.painter().rect_filled(rect, 8.0, look.menu_hover);
+                                }
+                                let badge = egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), egui::vec2(24.0, 24.0));
+                                ui.painter().rect_filled(badge, 7.0, look.tint);
+                                crate::settingsui::paint_icon(ui.painter(), badge.shrink(4.0), crate::settingsui::Icon::Key, look.pal.accent_ink, 1.5);
+                                ui.painter().text(egui::pos2(badge.right() + 10.0, rect.center().y), egui::Align2::LEFT_CENTER, &name, egui::FontId::proportional(13.5), look.text);
+                                if response.clicked() {
                                     crate::autofill::pick(&dropdown.token, *id);
                                 }
                             }
@@ -770,25 +925,36 @@ fn draw_autofill(ctx: &Context, browser: &Browser, top: f32, state: &UiState, pa
             .fixed_pos(egui::pos2(right - 380.0, top + 8.0))
             .constrain(true)
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                let look = look::look(ui);
+                look::card_frame(&look).show(ui, |ui| {
                     ui.set_width(360.0);
                     let title = if prompt.update { format!("Update the saved password for {site}?") } else { format!("Save password for {site}?") };
-                    ui.label(RichText::new(title).strong());
-                    if !prompt.username.is_empty() {
-                        ui.label(RichText::new(&prompt.username).weak());
-                    }
-                    ui.label(RichText::new("It's encrypted on this computer.").small().weak());
-                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
+                        let (badge, _) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
+                        ui.painter().rect_filled(badge, 11.0, look.tint);
+                        crate::settingsui::paint_icon(ui.painter(), badge.shrink(9.0), crate::settingsui::Icon::Key, look.pal.accent_ink, 1.7);
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.add(egui::Label::new(RichText::new(title).font(look::bold(14.5)).color(look.text)).wrap());
+                            if !prompt.username.is_empty() {
+                                ui.label(RichText::new(&prompt.username).size(13.0).color(look.text));
+                            }
+                            ui.label(RichText::new("It's encrypted on this computer.").size(12.0).color(look.muted));
+                        });
+                    });
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         let save = if prompt.update { "Update" } else { "Save" };
                         let mut problem = None;
-                        if ui.button(save).clicked() {
+                        if look::primary(ui, &look, save).clicked() {
                             problem = crate::autofill::answer(prompt.id, crate::autofill::Answer::Save).err();
                         }
-                        if ui.button("Not Now").clicked() {
+                        if look::secondary(ui, &look, "Not Now").clicked() {
                             let _ = crate::autofill::answer(prompt.id, crate::autofill::Answer::NotNow);
                         }
-                        if !prompt.update && ui.button("Never for This Site").clicked() {
+                        if !prompt.update && look::quiet(ui, &look, "Never for This Site").clicked() {
                             let _ = crate::autofill::answer(prompt.id, crate::autofill::Answer::Never);
                         }
                         if let Some(problem) = problem {
@@ -820,12 +986,10 @@ fn draw_page_menu(ctx: &Context, browser: &Browser, top: f32, state: &UiState, a
         .fixed_pos(at)
         .constrain(true)
         .show(ctx, |ui| {
-            egui::Frame::menu(ui.style()).show(ui, |ui| {
+            let menu_look = look::look(ui);
+            look::style_menu_ui(ui);
+            look::popup_frame(&menu_look).show(ui, |ui| {
                 ui.set_min_width(250.0);
-                let visuals = ui.visuals_mut();
-                visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-                visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-                visuals.widgets.noninteractive.weak_bg_fill = egui::Color32::TRANSPARENT;
                 ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
                     let mut any = false;
                     if let Some(link) = &hit.link {
@@ -1035,12 +1199,6 @@ pub fn apply_bookmark_changes(bookmarks: &mut crate::bookmarks::Bookmarks, chang
     }
 }
 
-fn paint_folder_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
-    let r = egui::Rect::from_center_size(rect.center(), egui::vec2(13.0, 10.0));
-    painter.rect_filled(egui::Rect::from_min_max(r.min, egui::pos2(r.min.x + 5.5, r.min.y + 2.5)), 1.0, color);
-    painter.rect_filled(egui::Rect::from_min_max(egui::pos2(r.min.x, r.min.y + 1.5), r.max), 1.5, color);
-}
-
 fn drop_marker(ui: &egui::Ui, rect: egui::Rect, horizontal: bool, before: bool) {
     let color = ui.style().visuals.selection.bg_fill;
     let stroke = egui::Stroke::new(2.5, color);
@@ -1091,9 +1249,35 @@ pub fn item_drop_target(ui: &egui::Ui, response: &egui::Response, index: usize, 
     item_drop(ui, response, index, false, changes);
 }
 
+fn bookmark_chip_width(ui: &egui::Ui, label: &str) -> f32 {
+    ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), egui::Color32::WHITE).size().x + 40.0
+}
+
+fn bookmark_chip(ui: &mut egui::Ui, look: &Look, label: &str, url: Option<&url::Url>, active: bool) -> egui::Response {
+    let width = bookmark_chip_width(ui, label);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click_and_drag());
+    let hover = ui.ctx().animate_bool_with_time(response.id.with("hover"), response.hovered() || active, 0.08);
+    if response.is_pointer_button_down_on() {
+        ui.painter().rect_filled(rect, 8.0, look.press);
+    } else if hover > 0.0 {
+        ui.painter().rect_filled(rect, 8.0, look.hover.gamma_multiply(hover));
+    }
+    let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 16.0, rect.center().y), egui::vec2(16.0, 16.0));
+    match url {
+        Some(url) => match look::site_letter(Some(url)) {
+            Some(letter) if url.scheme() != "file" => look::letter_tile(ui.painter(), icon_rect, letter, look),
+            _ => look::glyph(ui.painter(), icon_rect.expand(1.0), if url.scheme() == "file" { Glyph::Page } else { Glyph::Globe }, look.icon),
+        },
+        None => look::glyph(ui.painter(), icon_rect.expand(1.0), Glyph::Folder, look::mix(look.icon, look.pal.accent, 0.35)),
+    }
+    ui.painter().text(egui::pos2(icon_rect.right() + 7.0, rect.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), look::mix(look.text, look.bar, 0.08));
+    response
+}
+
 fn bookmark_bar_item(ui: &mut egui::Ui, bookmarks: &crate::bookmarks::Bookmarks, index: usize, actions: &mut Vec<Action>, changes: &mut Vec<BookmarkChange>) {
+    let look = look::look(ui);
     let (title, url) = &bookmarks.items[index];
-    let response = ui.add(Button::new(truncate(title, 22)).small().sense(egui::Sense::click_and_drag())).on_hover_text(url.as_str());
+    let response = bookmark_chip(ui, &look, &truncate(title, 22), Some(url), false).on_hover_text(url.as_str());
     if response.drag_started() {
         response.dnd_set_drag_payload(BookmarkDrag::Item(index));
     }
@@ -1104,7 +1288,7 @@ fn bookmark_bar_item(ui: &mut egui::Ui, bookmarks: &crate::bookmarks::Bookmarks,
         actions.push(Action::GoNewTab(url.to_string()));
     }
     item_drop(ui, &response, index, true, changes);
-    response.context_menu(|ui| bookmark_context(ui, url, index, actions, changes));
+    look::context_menu(&response, |ui| bookmark_context(ui, url, index, actions, changes));
 }
 
 fn bookmark_context(ui: &mut egui::Ui, url: &url::Url, index: usize, actions: &mut Vec<Action>, changes: &mut Vec<BookmarkChange>) {
@@ -1132,26 +1316,29 @@ fn bookmark_context(ui: &mut egui::Ui, url: &url::Url, index: usize, actions: &m
 }
 
 fn bookmark_folder_button(ui: &mut egui::Ui, bookmarks: &crate::bookmarks::Bookmarks, folder: &str, actions: &mut Vec<Action>, changes: &mut Vec<BookmarkChange>) {
+    let look = look::look(ui);
     let name = truncate(crate::bookmarks::name_of(folder), 22);
-    let text_color = ui.style().visuals.text_color();
-    let response = ui.add(Button::new(format!("\u{2002}\u{2002}\u{2002}{name}")).small().sense(egui::Sense::click_and_drag())).on_hover_text(format!("{} bookmarks", bookmarks.count_in(folder)));
-    paint_folder_icon(ui.painter(), egui::Rect::from_min_size(response.rect.min + egui::vec2(4.0, 0.0), egui::vec2(16.0, response.rect.height())), text_color.gamma_multiply(0.75));
+    let memory = egui::Id::unique(("mimir-bookmark-folder-open", folder.to_string()));
+    let open = ui.ctx().data(|data| data.get_temp::<bool>(memory)).unwrap_or(false);
+    let response = bookmark_chip(ui, &look, &name, None, open).on_hover_text(format!("{} bookmarks", bookmarks.count_in(folder)));
     if response.drag_started() {
         response.dnd_set_drag_payload(BookmarkDrag::Folder(folder.to_string()));
     }
     folder_drop(ui, &response, folder, changes);
-    egui::Popup::menu(&response).show(|ui| {
+    let shown = look::popup_menu(&response, |ui| {
         folder_contents(ui, bookmarks, folder, actions, changes);
-    });
+    })
+    .is_some();
+    ui.ctx().data_mut(|data| data.insert_temp(memory, shown));
 }
 
 fn bookmark_folder_menu(ui: &mut egui::Ui, bookmarks: &crate::bookmarks::Bookmarks, folder: &str, actions: &mut Vec<Action>, changes: &mut Vec<BookmarkChange>) {
-    let text_color = ui.style().visuals.text_color();
+    let look = look::look(ui);
     let inner = ui.menu_button(format!("\u{2002}\u{2002}\u{2002}{}", truncate(crate::bookmarks::name_of(folder), 50)), |ui| {
         folder_contents(ui, bookmarks, folder, actions, changes);
     });
     let response = inner.response.interact(egui::Sense::drag());
-    paint_folder_icon(ui.painter(), egui::Rect::from_min_size(response.rect.min + egui::vec2(4.0, 0.0), egui::vec2(16.0, response.rect.height())), text_color.gamma_multiply(0.75));
+    look::glyph(ui.painter(), egui::Rect::from_center_size(egui::pos2(response.rect.left() + 17.0, response.rect.center().y), egui::vec2(17.0, 17.0)), Glyph::Folder, look::mix(look.icon, look.pal.accent, 0.35));
     if response.drag_started() {
         response.dnd_set_drag_payload(BookmarkDrag::Folder(folder.to_string()));
     }
@@ -1187,8 +1374,14 @@ fn folder_contents(ui: &mut egui::Ui, bookmarks: &crate::bookmarks::Bookmarks, f
 }
 
 fn bookmark_menu_item(ui: &mut egui::Ui, bookmarks: &crate::bookmarks::Bookmarks, index: usize, actions: &mut Vec<Action>, changes: &mut Vec<BookmarkChange>) {
+    let look = look::look(ui);
     let (title, url) = &bookmarks.items[index];
-    let response = ui.add(Button::new(truncate(title, 60)).sense(egui::Sense::click_and_drag())).on_hover_text(url.as_str());
+    let response = ui.add(Button::new(format!("\u{2002}\u{2002}\u{2002}{}", truncate(title, 60))).sense(egui::Sense::click_and_drag())).on_hover_text(url.as_str());
+    let icon_rect = egui::Rect::from_center_size(egui::pos2(response.rect.left() + 17.0, response.rect.center().y), egui::vec2(15.0, 15.0));
+    match look::site_letter(Some(url)) {
+        Some(letter) if url.scheme() != "file" => look::letter_tile(ui.painter(), icon_rect, letter, &look),
+        _ => look::glyph(ui.painter(), icon_rect.expand(1.0), if url.scheme() == "file" { Glyph::Page } else { Glyph::Globe }, look.icon),
+    }
     if response.drag_started() {
         response.dnd_set_drag_payload(BookmarkDrag::Item(index));
     }
@@ -1200,7 +1393,7 @@ fn bookmark_menu_item(ui: &mut egui::Ui, bookmarks: &crate::bookmarks::Bookmarks
         actions.push(Action::GoNewTab(url.to_string()));
     }
     item_drop(ui, &response, index, false, changes);
-    response.context_menu(|ui| bookmark_context(ui, url, index, actions, changes));
+    look::context_menu(&response, |ui| bookmark_context(ui, url, index, actions, changes));
 }
 
 fn container_menu(ui: &mut egui::Ui, label: &str, mut chosen: impl FnMut(String)) {
@@ -1208,7 +1401,7 @@ fn container_menu(ui: &mut egui::Ui, label: &str, mut chosen: impl FnMut(String)
     if list.is_empty() {
         return;
     }
-    ui.menu_button(label, |ui| {
+    look::menu_button(ui, label, |ui| {
         for container in list {
             if ui.button(RichText::new(format!("● {}", container.name)).color(crate::containers::color32(&container.color))).clicked() {
                 chosen(container.id.clone());
@@ -1310,7 +1503,7 @@ fn extension_menu_items(ui: &mut egui::Ui, hit: &browser::PageHit, page: Option<
                 _ => title(item),
             };
             if !children.is_empty() {
-                ui.menu_button(label, |ui| {
+                look::menu_button(ui, label, |ui| {
                     for child in &children {
                         draw(ui, child, all, fits, title, picked);
                     }
@@ -1324,7 +1517,7 @@ fn extension_menu_items(ui: &mut egui::Ui, hit: &browser::PageHit, page: Option<
             draw(ui, tops[0], &items, &fits, &title, &mut chosen);
         } else {
             let name = crate::extensions::find(&host).map(|ext| ext.name).unwrap_or_default();
-            ui.menu_button(name, |ui| {
+            look::menu_button(ui, name, |ui| {
                 for top in &tops {
                     draw(ui, top, &items, &fits, &title, &mut chosen);
                 }
@@ -1735,6 +1928,18 @@ fn mimir_icon(ctx: &Context, slot: &mut Option<egui::TextureHandle>) -> egui::Te
     .id()
 }
 
+fn mimir_small(ctx: &Context, slot: &mut Option<egui::TextureHandle>) -> egui::TextureId {
+    slot.get_or_insert_with(|| {
+        let decoded = image::load_from_memory(include_bytes!("../assets/icons/mimir-64.png")).map(|image| image.to_rgba8()).ok();
+        let image = match decoded {
+            Some(rgba) => egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()),
+            None => egui::ColorImage::filled([1, 1], egui::Color32::TRANSPARENT),
+        };
+        ctx.load_texture("mimir-tab-icon", image, egui::TextureOptions::LINEAR)
+    })
+    .id()
+}
+
 fn update_bubble(ctx: &Context, state: &mut UiState, actions: &mut Vec<Action>, settings_changed: &mut bool) {
     use crate::update::{Outcome, Progress};
     let progress = crate::update::progress();
@@ -1749,52 +1954,53 @@ fn update_bubble(ctx: &Context, state: &mut UiState, actions: &mut Vec<Action>, 
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -18.0))
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                ui.set_width(330.0);
+            let look = look::look(ui);
+            look::card_frame(&look).show(ui, |ui| {
+                ui.set_width(340.0);
                 ui.horizontal(|ui| {
                     ui.add(egui::Image::new((icon, egui::vec2(40.0, 40.0))));
                     ui.vertical(|ui| {
                         if installing {
                             match &progress {
                                 Progress::Downloading { done, total } => {
-                                    ui.label(RichText::new("Updating Mimir").strong());
+                                    ui.label(RichText::new("Updating Mimir").font(look::bold(14.0)).color(look.text));
                                     let amount = if *total > 0 { format!("{} of {}", downloads::size(*done), downloads::size(*total)) } else { downloads::size(*done) };
-                                    ui.label(RichText::new(format!("Downloading · {amount}")).small().weak());
+                                    ui.label(RichText::new(format!("Downloading · {amount}")).size(12.5).color(look.muted));
                                 },
                                 Progress::Installing => {
-                                    ui.label(RichText::new("Updating Mimir").strong());
-                                    ui.label(RichText::new("Checking the signature and installing").small().weak());
+                                    ui.label(RichText::new("Updating Mimir").font(look::bold(14.0)).color(look.text));
+                                    ui.label(RichText::new("Checking the signature and installing").size(12.5).color(look.muted));
                                 },
                                 Progress::Ready(version) => {
-                                    ui.label(RichText::new(format!("Mimir {version} is installed")).strong());
-                                    ui.label(RichText::new("Restart Mimir to start using it. Your tabs come back.").small().weak());
+                                    ui.label(RichText::new(format!("Mimir {version} is installed")).font(look::bold(14.0)).color(look.text));
+                                    ui.label(RichText::new("Restart Mimir to start using it. Your tabs come back.").size(12.5).color(look.muted));
                                 },
                                 Progress::Failed(reason) => {
-                                    ui.label(RichText::new("The update did not finish").strong());
-                                    ui.label(RichText::new(reason).small().weak());
+                                    ui.label(RichText::new("The update did not finish").font(look::bold(14.0)).color(look.text));
+                                    ui.label(RichText::new(reason).size(12.5).color(look.muted));
                                 },
                                 Progress::Idle => {},
                             }
                         } else {
                             match &outcome {
                                 Some(Outcome::Available(release)) => {
-                                    ui.label(RichText::new(format!("Mimir {} is available", release.version)).strong());
-                                    ui.label(RichText::new(format!("You have {}{}", env!("CARGO_PKG_VERSION"), if release.date.is_empty() { String::new() } else { format!(". Released {}", release.date) })).small().weak());
+                                    ui.label(RichText::new(format!("Mimir {} is available", release.version)).font(look::bold(14.0)).color(look.text));
+                                    ui.label(RichText::new(format!("You have {}{}", env!("CARGO_PKG_VERSION"), if release.date.is_empty() { String::new() } else { format!(". Released {}", release.date) })).size(12.5).color(look.muted));
                                 },
                                 Some(Outcome::Current) => {
-                                    ui.label(RichText::new("Mimir is up to date").strong());
-                                    ui.label(RichText::new(format!("You have the newest version, {}.", env!("CARGO_PKG_VERSION"))).small().weak());
+                                    ui.label(RichText::new("Mimir is up to date").font(look::bold(14.0)).color(look.text));
+                                    ui.label(RichText::new(format!("You have the newest version, {}.", env!("CARGO_PKG_VERSION"))).size(12.5).color(look.muted));
                                 },
                                 Some(Outcome::Failed(reason)) => {
-                                    ui.label(RichText::new("Could not check for updates").strong());
-                                    ui.label(RichText::new(reason).small().weak());
+                                    ui.label(RichText::new("Could not check for updates").font(look::bold(14.0)).color(look.text));
+                                    ui.label(RichText::new(reason).size(12.5).color(look.muted));
                                 },
                                 None => {},
                             }
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if ui.small_button("Close").clicked() {
+                        if IconButton::new(Glyph::Close).size(egui::vec2(28.0, 28.0)).show(ui, &look, "Close").clicked() {
                             close = true;
                         }
                     });
@@ -1810,17 +2016,17 @@ fn update_bubble(ctx: &Context, state: &mut UiState, actions: &mut Vec<Action>, 
                         },
                         Progress::Ready(_) => {
                             ui.horizontal(|ui| {
-                                if ui.button(RichText::new("Restart Now").strong()).clicked() {
+                                if look::primary(ui, &look, "Restart Now").clicked() {
                                     actions.push(Action::RestartForUpdate);
                                 }
-                                if ui.button("Later").clicked() {
+                                if look::secondary(ui, &look, "Later").clicked() {
                                     close = true;
                                 }
                             });
                         },
                         Progress::Failed(_) => {
                             ui.horizontal(|ui| {
-                                if ui.button("Open the Download Page").clicked() {
+                                if look::primary(ui, &look, "Open the Download Page").clicked() {
                                     actions.push(Action::GoNewTab("https://mimir.syluxium.com/download/".into()));
                                     close = true;
                                 }
@@ -1833,34 +2039,34 @@ fn update_bubble(ctx: &Context, state: &mut UiState, actions: &mut Vec<Action>, 
                 if let Some(Outcome::Available(release)) = &outcome {
                     if !release.notes.is_empty() {
                         ui.add_space(6.0);
-                        ui.label(RichText::new("What's new").small().strong());
+                        ui.label(RichText::new("What's new").small().font(look::bold(14.0)).color(look.text));
                         for note in release.notes.iter().take(6) {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("-").small());
-                                ui.label(RichText::new(note).small());
+                                ui.label(RichText::new("•").size(12.5).color(look.pal.accent_ink));
+                                ui.label(RichText::new(note).size(12.5).color(look.text));
                             });
                         }
                         if release.notes.len() > 6 {
-                            ui.label(RichText::new(format!("and {} more on the download page", release.notes.len() - 6)).small().weak());
+                            ui.label(RichText::new(format!("and {} more on the download page", release.notes.len() - 6)).size(12.5).color(look.muted));
                         }
                     }
                     ui.add_space(8.0);
                     let in_place = release.asset.is_some() && crate::update::install_kind().is_some();
                     ui.horizontal(|ui| {
                         if in_place {
-                            if ui.button(RichText::new("Update Now").strong()).clicked() {
+                            if look::primary(ui, &look, "Update Now").clicked() {
                                 let wake = ctx.clone();
                                 state.install_dismissed = false;
                                 crate::update::install(release.clone(), std::sync::Arc::new(move || wake.request_repaint()));
                             }
-                        } else if ui.button(RichText::new("Download").strong()).clicked() {
+                        } else if look::primary(ui, &look, "Download").clicked() {
                             actions.push(Action::GoNewTab(release.page.clone()));
                             close = true;
                         }
-                        if ui.button("Later").clicked() {
+                        if look::secondary(ui, &look, "Later").clicked() {
                             close = true;
                         }
-                        if ui.button("Skip This Version").clicked() {
+                        if look::quiet(ui, &look, "Skip This Version").clicked() {
                             state.settings.skip_version = release.version.clone();
                             *settings_changed = true;
                             close = true;
@@ -2227,94 +2433,30 @@ fn torrent_row(ui: &mut egui::Ui, torrent: &crate::torrent::TorrentStatus) {
     });
 }
 
-fn downloads_page(ui: &mut egui::Ui) {
-    let items = downloads::items();
-    ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        ui.heading("Downloads");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add_enabled(items.iter().any(|entry| entry.finished()), Button::new("Clear List")).clicked() {
-                downloads::clear_finished();
-            }
-            if ui.button("Open Downloads Folder").clicked() {
-                downloads::open(&downloads::folder());
-            }
-            if ui.add_enabled(items.iter().any(|entry| entry.state == downloads::State::Paused), Button::new("Resume All")).clicked() {
-                downloads::pause_all(false);
-            }
-            if ui.add_enabled(items.iter().any(|entry| entry.active() || entry.state == downloads::State::Queued), Button::new("Pause All")).clicked() {
-                downloads::pause_all(true);
-            }
-        });
-    });
-    let active = items.iter().filter(|entry| entry.active()).count();
-    let queued = items.iter().filter(|entry| entry.state == downloads::State::Queued).count();
-    let speed: u64 = items.iter().filter(|entry| entry.active()).map(|entry| entry.speed).sum();
-    let mut summary = format!("Files are saved to {}", downloads::folder().display());
-    if active + queued > 0 {
-        summary = format!("{active} downloading, {queued} waiting, {}/s in total · {summary}", downloads::size(speed));
-    }
-    ui.label(RichText::new(summary).small());
-    ui.add_space(10.0);
-    if items.is_empty() && crate::torrent::list().is_empty() {
-        ui.add_space(40.0);
-        ui.vertical_centered(|ui| ui.label("Nothing downloaded yet."));
-        return;
-    }
-    let mut ordered = items.clone();
-    ordered.sort_by_key(|entry| (entry.finished(), if entry.finished() { u64::MAX - entry.finished_at } else { entry.order }));
-    let torrents = crate::torrent::list();
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_max_width(980.0);
-        if !torrents.is_empty() {
-            ui.label(RichText::new("Torrents").strong());
-            for torrent in &torrents {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    torrent_row(ui, torrent);
-                });
-                ui.add_space(4.0);
-            }
-            if !ordered.is_empty() {
-                ui.add_space(6.0);
-                ui.label(RichText::new("Files").strong());
-            }
-        }
-        for entry in &ordered {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                download_row(ui, entry, true);
-            });
-            ui.add_space(4.0);
-        }
-    });
-}
-
-fn download_button(ui: &mut egui::Ui, items: &[downloads::Item], open: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+fn download_button(ui: &mut egui::Ui, look: &Look, items: &[downloads::Item], open: bool) -> egui::Response {
     let running: Vec<&downloads::Item> = items.iter().filter(|entry| !entry.finished()).collect();
-    let response = response.on_hover_text(if running.is_empty() {
+    let hint = if running.is_empty() {
         "Downloads (Ctrl+Shift+Y)".to_string()
     } else {
         format!("{} download{} in progress", running.len(), if running.len() == 1 { "" } else { "s" })
-    });
-    if response.hovered() || open {
-        ui.painter().rect_filled(rect, 5.0, ui.style().visuals.widgets.hovered.weak_bg_fill);
-    }
-    let color = if running.is_empty() { ui.style().visuals.text_color() } else { ui.style().visuals.selection.bg_fill };
-    let stroke = egui::Stroke::new(1.8, color);
-    let c = rect.center() - egui::vec2(0.0, 1.5);
-    let painter = ui.painter();
-    painter.line_segment([c + egui::vec2(0.0, -7.0), c + egui::vec2(0.0, 3.0)], stroke);
-    painter.line_segment([c + egui::vec2(-4.0, -1.0), c + egui::vec2(0.0, 3.0)], stroke);
-    painter.line_segment([c + egui::vec2(4.0, -1.0), c + egui::vec2(0.0, 3.0)], stroke);
-    painter.line_segment([c + egui::vec2(-6.0, 6.0), c + egui::vec2(6.0, 6.0)], stroke);
+    };
+    let color = if running.is_empty() { look.icon } else { look.pal.accent_ink };
+    let response = IconButton::new(Glyph::Download).active(open).color(color).show(ui, look, &hint);
     if !running.is_empty() {
         let (received, total) = running.iter().fold((0u64, 0u64), |(r, t), entry| (r + entry.received, t + entry.total.unwrap_or(0)));
-        let fraction = if total > 0 { received as f32 / total as f32 } else { 0.0 };
-        let bar = egui::Rect::from_min_size(rect.left_bottom() + egui::vec2(5.0, -4.0), egui::vec2(18.0, 2.5));
-        painter.rect_filled(bar, 1.0, ui.style().visuals.widgets.inactive.bg_fill);
-        painter.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(18.0 * fraction.clamp(0.0, 1.0), 2.5)), 1.0, color);
+        let fraction = if total > 0 { (received as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+        let center = response.rect.center();
+        let painter = ui.painter();
+        painter.circle_stroke(center, 13.0, egui::Stroke::new(2.0, look::mix(look.bar, look.text, 0.12)));
+        if fraction > 0.0 {
+            let start = -std::f32::consts::FRAC_PI_2;
+            let points: Vec<egui::Pos2> = (0..=40).map(|i| {
+                let t = start + std::f32::consts::TAU * fraction * i as f32 / 40.0;
+                center + egui::vec2(t.cos(), t.sin()) * 13.0
+            }).collect();
+            painter.add(egui::Shape::line(points, egui::Stroke::new(2.0, look.pal.accent)));
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     response
 }
@@ -2322,17 +2464,22 @@ fn download_button(ui: &mut egui::Ui, items: &[downloads::Item], open: bool) -> 
 fn draw_downloads_popup(ctx: &Context, state: &mut UiState, actions: &mut Vec<Action>, anchor: egui::Rect) {
     let items = downloads::items();
     let width = 400.0;
-    let at = egui::pos2((anchor.right() - width).max(4.0), anchor.bottom() + 4.0);
+    let at = egui::pos2((anchor.right() - width - 26.0).max(4.0), anchor.bottom() + 6.0);
     let area = egui::Area::new(egui::Id::unique("mimir-downloads-popup")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
+        let look = look::look(ui);
+        look::card_frame(&look).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
             ui.set_width(width);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Downloads").font(look::bold(15.0)).color(look.text));
+            });
+            ui.add_space(4.0);
             let torrents = crate::torrent::list();
             for torrent in torrents.iter().take(3) {
                 torrent_row(ui, torrent);
                 ui.separator();
             }
             if items.is_empty() && torrents.is_empty() {
-                ui.label("Nothing downloaded yet.");
+                ui.label(RichText::new("Nothing downloaded yet.").color(look.muted));
             }
             for (index, entry) in items.iter().take(6).enumerate() {
                 if index > 0 {
@@ -2340,13 +2487,16 @@ fn draw_downloads_popup(ctx: &Context, state: &mut UiState, actions: &mut Vec<Ac
                 }
                 download_row(ui, entry, false);
             }
+            ui.add_space(4.0);
             ui.separator();
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.button("Show All Downloads").clicked() {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if look::primary(ui, &look, "Show All Downloads").clicked() {
                     actions.push(Action::OpenDownloads);
                     state.downloads_open = false;
                 }
-                if ui.add_enabled(items.iter().any(|entry| entry.finished()), Button::new("Clear List")).clicked() {
+                if items.iter().any(|entry| entry.finished()) && look::secondary(ui, &look, "Clear List").clicked() {
                     downloads::clear_finished();
                 }
             });
@@ -2383,7 +2533,9 @@ fn draw_controls(ctx: &Context, browser: &Browser, top: f32, left: f32) {
                         .order(egui::Order::Foreground)
                         .fixed_pos(at)
                         .show(ctx, |ui| {
-                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            let look = look::look(ui);
+                            look::style_menu_ui(ui);
+                            look::popup_frame(&look).show(ui, |ui| {
                                 ui.set_min_width(width);
                                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                                     let mut option = |ui: &mut egui::Ui, option: &servo::SelectElementOption, indent: bool| {
@@ -2455,25 +2607,32 @@ fn draw_controls(ctx: &Context, browser: &Browser, top: f32, left: f32) {
                     let message = dialog.message().to_string();
                     let is_prompt = matches!(dialog, servo::SimpleDialog::Prompt(_));
                     let is_alert = matches!(dialog, servo::SimpleDialog::Alert(_));
-                    egui::Window::new("This page says")
-                        .id(egui::Id::unique(("mimir-dialog", index)))
-                        .collapsible(false)
-                        .resizable(false)
+                    egui::Area::new(egui::Id::unique(("mimir-dialog", index)))
+                        .order(egui::Order::Foreground)
                         .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top + 24.0))
                         .show(ctx, |ui| {
-                            ui.set_max_width(460.0);
-                            ui.label(&message);
-                            if is_prompt {
-                                ui.text_edit_singleline(value);
-                            }
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                if ui.button("OK").clicked() {
-                                    outcome = Some(true);
+                            let look = look::look(ui);
+                            look::card_frame(&look).inner_margin(egui::Margin::same(20)).show(ui, |ui| {
+                                ui.set_width(440.0);
+                                ui.label(RichText::new("This page says").font(look::bold(15.0)).color(look.text));
+                                ui.add_space(4.0);
+                                ui.add(egui::Label::new(RichText::new(&message).size(13.5).color(look.text)).wrap());
+                                if is_prompt {
+                                    ui.add_space(6.0);
+                                    look::field_pill(ui, &look, ui.available_width(), 32.0, |ui, inner| {
+                                        ui.put(inner, egui::TextEdit::singleline(value).frame(egui::Frame::NONE).margin(egui::Margin::symmetric(0, 0)).desired_width(inner.width()).font(egui::FontId::proportional(13.5)))
+                                    });
                                 }
-                                if !is_alert && ui.button("Cancel").clicked() {
-                                    outcome = Some(false);
-                                }
+                                ui.add_space(14.0);
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if look::primary(ui, &look, "OK").clicked() {
+                                        outcome = Some(true);
+                                    }
+                                    if !is_alert && look::secondary(ui, &look, "Cancel").clicked() {
+                                        outcome = Some(false);
+                                    }
+                                });
                             });
                         });
                     if let Some(accepted) = outcome {
@@ -3012,6 +3171,9 @@ fn main_menus(ui: &mut egui::Ui, browser: &Browser, state: &mut UiState, actions
         if item(ui, "File Transfer...", "Ctrl+Shift+X") {
             actions.push(Action::NewFileTransfer);
         }
+        if item(ui, "Remote Desktop...", "") {
+            actions.push(Action::NewDesktop);
+        }
         ui.separator();
         ui.add_enabled_ui(page.web, |ui| {
             ui.menu_button("Site Engine", |ui| {
@@ -3102,6 +3264,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         Theme::System => state.system_dark.unwrap_or_else(|| ctx.system_theme() == Some(egui::Theme::Dark)),
     };
     let wanted = (dark, state.settings.scale, state.settings.force_dark);
+    if state.applied.is_none() {
+        look::install(ctx);
+    }
     if state.applied != Some(wanted) {
         ctx.set_theme(if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
         ctx.set_zoom_factor(wanted.1);
@@ -3184,6 +3349,9 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     }
     if let Some(mut terminal) = browser.active_terminal() {
         terminal.claim_keys(ctx);
+    }
+    if let Some(mut desktop) = browser.active_desktop() {
+        desktop.claim_keys(ctx);
     }
     if let (true, Some(side)) = (dock_editor_focused, state.dock_focus) {
         let save = browser.dock_editor(side).is_some_and(|mut editor| editor.shortcuts(ctx));
@@ -3366,8 +3534,10 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     let frameless = !state.settings.menu_bar && !state.page_fullscreen;
 
     let show_menu = (state.settings.menu_bar || state.menu_peek) && !state.page_fullscreen;
-    let menu = show_menu.then(|| Panel::top("menu").show(root, |ui| {
-        egui::MenuBar::new().ui(ui, |ui| {
+    let menu_look = look::look(root);
+    let menu = show_menu.then(|| Panel::top("menu").frame(egui::Frame::new().fill(menu_look.strip).inner_margin(egui::Margin { left: 6, right: 6, top: 2, bottom: 0 })).show_separator_line(false).show(root, |ui| {
+        let config = look::menu_config(ui);
+        egui::MenuBar::new().config(config).ui(ui, |ui| {
             main_menus(ui, browser, state, &mut actions, &mut settings_changed, &page);
         });
     }));
@@ -3401,148 +3571,137 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
     for &bar in order {
         match bar {
             0 => {
+            let look = look::look(root);
+            let below = state.settings.tabs_below;
+            let mimir_tab = mimir_small(ctx, &mut state.tab_icon);
             let mut tab_rects: Vec<egui::Rect> = Vec::new();
-            let tabs = Panel::top("tabs").show(root, |ui| {
-                ui.add_space(4.0);
+            let top_margin: i8 = if below { 5 } else if show_menu { 4 } else { 6 };
+            let frame = egui::Frame::new().fill(look.strip).inner_margin(egui::Margin { left: 6, right: 0, top: top_margin, bottom: if below { 5 } else { 0 } });
+            let tabs = Panel::top("tabs").frame(frame).show_separator_line(below).show(root, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 ui.horizontal(|ui| {
-                if !state.settings.tabs_below {
+                if !below {
                     window_drag_area(ui, &mut actions);
                 }
-                if !state.settings.menu_bar && !state.settings.tabs_below {
+                if !state.settings.menu_bar && !below {
                     hamburger(ui, browser, state, &mut actions, &mut settings_changed, &page);
+                    ui.add_space(2.0);
                 }
-                let reserved = if frameless && !state.settings.tabs_below { CONTROLS_WIDTH + 8.0 } else { 0.0 };
+                let reserved = if frameless && !below { CONTROLS_WIDTH + 8.0 } else { 0.0 };
+                let room = (ui.available_width() - reserved).max(80.0);
+                let count = infos.len();
+                let fixed = if below { 52.0 } else { 60.0 } + if crate::instance::private() { 74.0 } else { 0.0 };
+                let tab_width = ((room - fixed) / count.max(1) as f32).clamp(if below { 100.0 } else { 88.0 }, 236.0).floor();
                 let no_drag_scroll = egui::containers::scroll_area::ScrollSource { drag: egui::containers::scroll_area::DragScroll::Never, ..egui::containers::scroll_area::ScrollSource::ALL };
-                egui::ScrollArea::horizontal().scroll_source(no_drag_scroll).max_width((ui.available_width() - reserved).max(80.0)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        let count = infos.len();
+                egui::ScrollArea::horizontal().scroll_source(no_drag_scroll).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).max_width(room).max_height(if below { 30.0 } else { look::TAB_HEIGHT }).show(ui, |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_height(if below { 30.0 } else { look::TAB_HEIGHT });
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        if !below {
+                            ui.add_space(8.0);
+                        }
                         for (index, info) in infos.iter().enumerate() {
-                            let (click, response) = tab_widget(ui, &info.label, info.loading, index == active_index, info.chromium, count > 1);
+                            let selected = index == active_index;
+                            let web = browser.is_web(index);
+                            let url = browser.url_at(index);
+                            let mark = if browser.editor_at(index).is_some() {
+                                TabMark::Glyph(Glyph::Code)
+                            } else if web {
+                                match url.as_ref() {
+                                    Some(url) if url.scheme() == "file" => TabMark::Glyph(Glyph::Page),
+                                    Some(url) => look::site_letter(Some(url)).map(TabMark::Letter).unwrap_or(TabMark::Glyph(Glyph::Globe)),
+                                    None => TabMark::Glyph(Glyph::Globe),
+                                }
+                            } else {
+                                TabMark::Mimir
+                            };
+                            let container = browser.container_at(index).and_then(|id| crate::containers::get(&id));
+                            let hint = match &container {
+                                Some(container) => format!("{} (container: {})", info.label.trim_start_matches("● "), container.name),
+                                None => info.label.trim_start_matches("● ").to_string(),
+                            };
+                            let view = TabView {
+                                label: &info.label,
+                                hint,
+                                loading: info.loading,
+                                selected,
+                                chromium: info.chromium,
+                                closable: count > 1,
+                                width: tab_width,
+                                below,
+                                mark,
+                                container: container.as_ref().map(|container| crate::containers::color32(&container.color)),
+                            };
+                            let (click, response) = tab_widget(ui, &look, &view, mimir_tab);
                             if response.drag_started() {
                                 state.dragging = Some(Dragged::Tab(index));
                             }
-                            tab_rects.push(response.rect);
-                            let container = browser.container_at(index).and_then(|id| crate::containers::get(&id));
-                            if let Some(container) = &container {
-                                let line = egui::Rect::from_min_max(egui::pos2(response.rect.left() + 3.0, response.rect.bottom() - 3.0), egui::pos2(response.rect.right() - 3.0, response.rect.bottom() - 0.5));
-                                ui.painter().rect_filled(line, 1.5, crate::containers::color32(&container.color));
+                            if !below && !selected && index + 1 < count && index + 1 != active_index && !response.hovered() {
+                                let x = response.rect.right();
+                                let y = response.rect.center().y - 1.0;
+                                ui.painter().line_segment([egui::pos2(x, y - 8.0), egui::pos2(x, y + 8.0)], egui::Stroke::new(1.0, look.line));
                             }
-                            let response = match &container {
-                                Some(container) => response.on_hover_text(format!("{} (container: {})", info.label, container.name)),
-                                None => response,
-                            };
+                            tab_rects.push(response.rect);
                             match click {
                                 TabClick::Select => actions.push(Action::Activate(index)),
                                 TabClick::Close => request_close(browser, state, &mut actions, index),
                                 TabClick::None => {},
                             }
-                            let web = browser.is_web(index);
-                            let bookmarked = browser.url_at(index).is_some_and(|url| state.bookmarks.contains(&url));
-                            response.context_menu(|ui| {
-                                if web {
-                                    if ui.button("Reload Tab").clicked() {
-                                        actions.push(Action::ReloadTab(index));
-                                        ui.close();
-                                    }
-                                    if ui.add_enabled(browser.url_at(index).is_some(), Button::new("Duplicate Tab")).clicked() {
-                                        actions.push(Action::Duplicate(index));
-                                        ui.close();
-                                    }
-                                    let label = if bookmarked { "Remove Bookmark" } else { "Bookmark Tab" };
-                                    if ui.add_enabled(browser.url_at(index).is_some(), Button::new(label)).clicked() {
-                                        actions.push(Action::ToggleBookmark(index));
-                                        ui.close();
-                                    }
-                                } else if browser.editor_at(index).is_some() && ui.button("Save").clicked() {
-                                    actions.push(Action::Save(index));
-                                    ui.close();
-                                }
-                                if let (Some(id), Some(site)) = (browser.container_at(index), browser.url_at(index).and_then(|url| crate::containers::site_of(&url))) {
-                                    let always = crate::containers::rules().iter().any(|(known, rule)| *known == site && *rule == id);
-                                    if ui.button(if always { format!("Stop Always Opening {site} Here") } else { format!("Always Open {site} in This Container") }).clicked() {
-                                        crate::containers::set_rule(&site, if always { None } else { Some(&id) });
-                                        ui.close();
-                                    }
-                                }
-                                if web && browser.url_at(index).is_some() && !crate::containers::list().is_empty() {
-                                    let current = browser.container_at(index);
-                                    ui.menu_button("Reopen in Container", |ui| {
-                                        if ui.add_enabled(current.is_some(), Button::new("No Container")).clicked() {
-                                            actions.push(Action::ReopenInContainer(index, None));
-                                            ui.close();
-                                        }
-                                        for container in crate::containers::list() {
-                                            if ui.add_enabled(current.as_deref() != Some(container.id.as_str()), Button::new(RichText::new(format!("● {}", container.name)).color(crate::containers::color32(&container.color)))).clicked() {
-                                                actions.push(Action::ReopenInContainer(index, Some(container.id.clone())));
-                                                ui.close();
-                                            }
-                                        }
-                                    });
-                                }
-                                let movable = browser.url_at(index).is_some() || browser.editor_at(index).is_some_and(|editor| editor.path.is_some());
-                                if ui.add_enabled(movable, Button::new("Move to New Window")).on_disabled_hover_text("Only web pages and saved files can move to another window").clicked() {
-                                    actions.push(Action::TabToWindow(index));
-                                    ui.close();
-                                }
-                                if browser.dockable(index) {
-                                    ui.separator();
-                                    for side in [browser::Side::Bottom, browser::Side::Right, browser::Side::Left] {
-                                        if ui.button(format!("Dock at {}", side.name())).clicked() {
-                                            actions.push(Action::Dock(index, side));
-                                            ui.close();
-                                        }
-                                    }
-                                }
-                                ui.separator();
-                                if ui.add_enabled(count > 1, Button::new("Close Tab")).clicked() {
-                                    request_close(browser, state, &mut actions, index);
-                                    ui.close();
-                                }
-                                if ui.add_enabled(count > 1, Button::new("Close Other Tabs")).clicked() {
-                                    actions.push(Action::CloseOthers(index));
-                                    ui.close();
-                                }
-                                if ui.add_enabled(index + 1 < count, Button::new("Close Tabs to the Right")).clicked() {
-                                    actions.push(Action::CloseRight(index));
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.add_enabled(browser.has_closed(), Button::new("Reopen Closed Tab")).clicked() {
-                                    actions.push(Action::ReopenClosed);
-                                    ui.close();
-                                }
+                            let bookmarked = url.as_ref().is_some_and(|url| state.bookmarks.contains(url));
+                            look::context_menu(&response, |ui| {
+                                tab_menu(ui, browser, state, &mut actions, index, count, web, bookmarked);
                             });
                         }
-                        ui.add_space(4.0);
-                        if ui.add(Button::new("+").min_size(egui::vec2(28.0, 26.0))).on_hover_text("New tab (Ctrl+T)").clicked() {
+                        ui.add_space(if below { 4.0 } else { 6.0 });
+                        let plus = IconButton::new(Glyph::Plus).size(egui::vec2(30.0, 30.0)).show(ui, &look, "New tab (Ctrl+T)");
+                        if plus.clicked() {
                             actions.push(Action::NewTab);
                         }
                         if crate::instance::private() {
-                            ui.add_space(8.0);
+                            ui.add_space(10.0);
                             let (rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 22.0), egui::Sense::hover());
                             ui.painter().rect_filled(rect, 11.0, PRIVATE_ACCENT);
-                            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Private", egui::FontId::proportional(12.5), egui::Color32::WHITE);
+                            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Private", look::bold(12.0), egui::Color32::WHITE);
                         }
                     });
                 });
                 });
-                if frameless && !state.settings.tabs_below {
+                if frameless && !below {
                     window_controls(ui, browser, state, &mut actions);
                 }
             });
+                        if !below {
+                            let rect = tabs.response.rect;
+                            let y = rect.bottom() - 0.5;
+                            let painter = root.painter_at(rect);
+                            let stroke = egui::Stroke::new(1.0, look.line);
+                            match tab_rects.get(active_index).filter(|tab| tab.right() > rect.left() && tab.left() < rect.right() - if frameless { CONTROLS_WIDTH } else { 0.0 }) {
+                                Some(tab) => {
+                                    painter.line_segment([egui::pos2(rect.left(), y), egui::pos2(tab.left() - 7.0, y)], stroke);
+                                    painter.line_segment([egui::pos2(tab.right() + 7.0, y), egui::pos2(rect.right(), y)], stroke);
+                                },
+                                None => {
+                                    painter.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], stroke);
+                                },
+                            }
+                        }
                         top = top.max(tabs.response.rect.max.y);
                         state.tab_strip = Some(tabs.response.rect);
                         state.tab_rects = tab_rects;
             },
             1 => {
-            let toolbar = Panel::top("toolbar").show(root, |ui| {
-                if frameless && state.settings.tabs_below {
+            let look = look::look(root);
+            let below = state.settings.tabs_below;
+            let frame = egui::Frame::new().fill(look.bar).inner_margin(egui::Margin { left: 6, right: 6, top: 5, bottom: 5 });
+            let toolbar = Panel::top("toolbar").frame(frame).show_separator_line(false).show(root, |ui| {
+                if frameless && below {
                     window_drag_area(ui, &mut actions);
                 }
+                ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
                 ui.horizontal(|ui| {
-                    if !state.settings.menu_bar && state.settings.tabs_below {
+                    if !state.settings.menu_bar && below {
                         hamburger(ui, browser, state, &mut actions, &mut settings_changed, &page);
+                        ui.add_space(4.0);
                     }
                     if state.settings.show_back_forward {
                         if icon_button(ui, Icon::Back, can_back, "Back (Alt+Left)") {
@@ -3564,6 +3723,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     if state.settings.show_home && icon_button(ui, Icon::Home, true, "Home (Alt+Home)") {
                         actions.push(Action::Home);
                     }
+                    ui.add_space(6.0);
                     let current = page.url.clone();
                     let marked = current.as_ref().is_some_and(|url| state.bookmarks.contains(url));
                     if ctx.memory(|memory| memory.has_focus(location_id)) {
@@ -3601,11 +3761,14 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         }
                     }
                     let zoom = page.zoom;
-                    let zoom_width = if (zoom - 1.0).abs() > 0.001 { 58.0 } else { 0.0 };
                     if let Some(side) = browser.focus_side() {
                         let badge = format!("{} pane", side.name());
-                        ui.label(RichText::new(badge).small().strong().color(ui.visuals().selection.bg_fill))
-                            .on_hover_text("The address bar and buttons control the selected pane. Click the main page to control it instead.");
+                        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.painter().layout_no_wrap(badge.clone(), look::bold(11.5), look.pal.accent_ink).size().x + 18.0, look::PILL), egui::Sense::hover());
+                        let chip = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width() - 4.0, 24.0));
+                        ui.painter().rect_filled(chip, 12.0, look.tint);
+                        ui.painter().text(chip.center(), egui::Align2::CENTER_CENTER, badge, look::bold(11.5), look.pal.accent_ink);
+                        response.on_hover_text("The address bar and buttons control the selected pane. Click the main page to control it instead.");
+                        ui.add_space(4.0);
                     }
                     let selection_id = egui::Id::unique("mimir-location-selection");
                     let menu_frame_id = egui::Id::unique("mimir-location-menu-frame");
@@ -3615,12 +3778,114 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         let range = egui::text_edit::TextEditState::load(ui.ctx(), location_id).and_then(|edit| edit.cursor.char_range()).map(|range| (range.primary.index.0, range.secondary.index.0));
                         ui.ctx().data_mut(|data| data.insert_temp(selection_id, range));
                     }
-                    let field = ui.add_sized(
-                        [ui.available_width() - crate::extensionsui::toolbar_count() as f32 * 32.0 - if state.settings.show_star { 36.0 } else { 0.0 } - if download_items.is_empty() && torrent_count == 0 { 0.0 } else { 36.0 } - zoom_width - if frameless && state.settings.tabs_below { CONTROLS_WIDTH + 8.0 } else { 0.0 }, 26.0],
+                    let estimate = crate::extensionsui::toolbar_count() as f32 * 30.0 + if download_items.is_empty() && torrent_count == 0 { 0.0 } else { 36.0 };
+                    let right_room = if state.toolbar_right > 0.0 { state.toolbar_right } else { estimate } + if frameless && below { CONTROLS_WIDTH + 8.0 } else { 0.0 };
+                    let pill_width = (ui.available_width() - right_room - 6.0).max(180.0);
+                    let (pill_rect, _) = ui.allocate_exact_size(egui::vec2(pill_width, look::PILL), egui::Sense::hover());
+                    let pill_response = ui.interact(pill_rect, egui::Id::unique("mimir-location-pill"), egui::Sense::click());
+                    let hover = ui.ctx().animate_bool_with_time(egui::Id::unique("mimir-location-pill-hover"), pill_response.hovered() || state.location_hover, 0.1);
+                    let fill = if focused { look.pill_focus } else { look::mix(look.pill, look.pill_hover, hover) };
+                    let radius = egui::CornerRadius::same((look::PILL / 2.0) as u8);
+                    ui.painter().rect_filled(pill_rect, radius, fill);
+                    if focused {
+                        ui.painter().rect_stroke(pill_rect, radius, egui::Stroke::new(2.0, look.ring), egui::StrokeKind::Inside);
+                    } else if look.dark {
+                        ui.painter().rect_stroke(pill_rect, radius, egui::Stroke::new(1.0, look::mix(fill, look.text, 0.06 + 0.06 * hover)), egui::StrokeKind::Inside);
+                    }
+                    let center_y = pill_rect.center().y;
+                    let indicator_rect = egui::Rect::from_center_size(egui::pos2(pill_rect.left() + 19.0, center_y), egui::vec2(26.0, 26.0));
+                    let scheme = current.as_ref().map(|url| url.scheme().to_string()).unwrap_or_default();
+                    let typing = focused && state.location.trim() != current.as_ref().map(browser::display_url).unwrap_or_default();
+                    let (indicator, indicator_color, indicator_hint) = if typing || current.is_none() && page.web {
+                        (Glyph::Search, look.icon, "")
+                    } else if !page.web {
+                        (Glyph::Info, look.icon, "About this page")
+                    } else {
+                        match scheme.as_str() {
+                            "https" => (Glyph::Lock, look.icon, "Connection is secure"),
+                            "http" => (Glyph::Unlocked, look.pal.danger, "Connection is not secure"),
+                            "file" => (Glyph::Page, look.icon, "Local file"),
+                            _ => (Glyph::Info, look.icon, "About this page"),
+                        }
+                    };
+                    let indicator_response = look::icon_at(ui, &look, indicator_rect, egui::Id::unique("mimir-site-info"), indicator, indicator_color, indicator_hint);
+                    if indicator != Glyph::Search {
+                        look::popup_menu(&indicator_response, |ui| {
+                            site_info(ui, &look, &page, &mut actions);
+                        });
+                    }
+                    let mut inner_right = pill_rect.right() - 4.0;
+                    if state.settings.show_star {
+                        let star_rect = egui::Rect::from_min_size(egui::pos2(inner_right - 28.0, center_y - 14.0), egui::vec2(28.0, 28.0));
+                        let hint = if marked { "Remove bookmark (Ctrl+D)" } else { "Bookmark this page (Ctrl+D)" };
+                        let (kind, color) = if marked { (Glyph::StarFilled, look::GOLD) } else { (Glyph::Star, if current.is_some() { look.icon } else { look.faint }) };
+                        let star = look::icon_at(ui, &look, star_rect, egui::Id::unique("mimir-star"), kind, color, hint);
+                        if star.clicked() && current.is_some() {
+                            actions.push(Action::ToggleBookmark(active_index));
+                        }
+                        inner_right = star_rect.left() - 2.0;
+                    }
+                    if (zoom - 1.0).abs() > 0.001 {
+                        let label = format!("{:.0}%", zoom * 100.0);
+                        let chip = look::chip_at(ui, &look, inner_right - 2.0, center_y, egui::Id::unique("mimir-zoom-chip"), &label, look.pal.tile, look.text, "Reset zoom (Ctrl+0)");
+                        if chip.clicked() {
+                            actions.push(Action::Zoom(0));
+                        }
+                        inner_right = chip.rect.left() - 4.0;
+                    }
+                    if page.chromium && page.web {
+                        let (chip_fill, chip_ink) = if look.dark {
+                            (egui::Color32::from_rgb(0x4A, 0x2A, 0x16), egui::Color32::from_rgb(0xFD, 0xBA, 0x74))
+                        } else {
+                            (egui::Color32::from_rgb(0xFF, 0xED, 0xD5), egui::Color32::from_rgb(0x9A, 0x34, 0x12))
+                        };
+                        let chip = look::chip_at(ui, &look, inner_right - 2.0, center_y, egui::Id::unique("mimir-engine-chip"), "Chromium", chip_fill, chip_ink, "This page is drawn by Chromium");
+                        look::popup_menu(&chip, |ui| {
+                            site_info(ui, &look, &page, &mut actions);
+                        });
+                        inner_right = chip.rect.left() - 4.0;
+                    }
+                    let text_rect = egui::Rect::from_min_max(egui::pos2(indicator_rect.right() + 6.0, center_y - 10.0), egui::pos2(inner_right.max(indicator_rect.right() + 40.0), center_y + 10.0));
+                    let strong = look.text;
+                    let soft = look.muted;
+                    let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
+                        let text = text.as_str();
+                        let font = egui::FontId::proportional(14.5);
+                        let mut job = egui::text::LayoutJob::default();
+                        let plain = |job: &mut egui::text::LayoutJob, part: &str, color: egui::Color32| {
+                            if !part.is_empty() {
+                                job.append(part, 0.0, egui::TextFormat::simple(font.clone(), color));
+                            }
+                        };
+                        match (focused, text.find("://")) {
+                            (false, Some(at)) if !text.contains(' ') => {
+                                let host_start = at + 3;
+                                let host_end = text[host_start..].find(['/', '?', '#']).map(|end| host_start + end).unwrap_or(text.len());
+                                plain(&mut job, &text[..host_start], soft);
+                                plain(&mut job, &text[host_start..host_end], strong);
+                                plain(&mut job, &text[host_end..], soft);
+                            },
+                            _ => plain(&mut job, text, strong),
+                        }
+                        job.wrap.max_width = f32::INFINITY;
+                        ui.painter().layout_job(job)
+                    };
+                    let field = ui.put(
+                        text_rect,
                         egui::TextEdit::singleline(&mut state.location)
                             .id(location_id)
-                            .hint_text(format!("Search with {} or enter address", if state.settings.engine == "Custom" { "your search engine" } else { state.settings.engine.as_str() })),
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::symmetric(0, 0))
+                            .desired_width(text_rect.width())
+                            .font(egui::FontId::proportional(14.5))
+                            .layouter(&mut layouter)
+                            .hint_text(RichText::new(format!("Search with {} or enter address", if state.settings.engine == "Custom" { "your search engine" } else { state.settings.engine.as_str() })).color(look.faint)),
                     );
+                    ui.advance_cursor_after_rect(pill_rect);
+                    state.location_hover = field.hovered();
+                    if (pill_response.clicked() && !field.has_focus()) || (field.clicked() && !focused && !field.double_clicked()) {
+                        state.focus_location = true;
+                    }
                     if state.focus_location {
                         field.request_focus();
                         state.focus_location = false;
@@ -3631,7 +3896,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     }
                     state.editing = field.has_focus();
                     let field_menu = field.clone();
-                    field_menu.context_menu(|ui| {
+                    look::context_menu(&field_menu, |ui| {
                         ui.ctx().data_mut(|data| data.insert_temp(menu_frame_id, frame_number));
                         let count = state.location.chars().count();
                         let saved: Option<(usize, usize)> = ui.ctx().data(|data| data.get_temp::<Option<(usize, usize)>>(selection_id)).flatten();
@@ -3646,35 +3911,29 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                             edit.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
                             edit.store(ctx, location_id);
                         };
-                        if ui.add_enabled(has, Button::new("Cut")).clicked() {
+                        if item_if(ui, has, "Cut", "Ctrl+X") {
                             ui.ctx().copy_text(selected.clone());
                             state.location = state.location.chars().take(start).chain(state.location.chars().skip(end)).collect();
                             set_cursor(ui.ctx(), start);
                             ui.ctx().memory_mut(|memory| memory.request_focus(location_id));
-                            ui.close();
                         }
-                        if ui.add_enabled(has, Button::new("Copy")).clicked() {
+                        if item_if(ui, has, "Copy", "Ctrl+C") {
                             ui.ctx().copy_text(selected.clone());
-                            ui.close();
                         }
-                        if ui.button("Paste").clicked() {
+                        if item(ui, "Paste", "Ctrl+V") {
                             actions.push(Action::LocationPaste(start, end, false));
-                            ui.close();
                         }
-                        if ui.button("Paste and Go").clicked() {
+                        if item(ui, "Paste and Go", "") {
                             actions.push(Action::LocationPaste(start, end, true));
-                            ui.close();
                         }
-                        if ui.add_enabled(has, Button::new("Delete")).clicked() {
+                        if item_if(ui, has, "Delete", "") {
                             state.location = state.location.chars().take(start).chain(state.location.chars().skip(end)).collect();
                             set_cursor(ui.ctx(), start);
                             ui.ctx().memory_mut(|memory| memory.request_focus(location_id));
-                            ui.close();
                         }
                         ui.separator();
-                        if ui.add_enabled(count > 0, Button::new("Select All")).clicked() {
+                        if item_if(ui, count > 0, "Select All", "Ctrl+A") {
                             state.focus_location = true;
-                            ui.close();
                         }
                     });
                     if field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
@@ -3700,20 +3959,12 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         state.suggest_index = None;
                     }
                     if state.suggestions.is_some() {
-                        state.suggest_rect = draw_suggestions(ctx, field.rect, state, &mut actions);
+                        state.suggest_rect = draw_suggestions(ctx, &look, pill_rect, state, &mut actions);
                     } else {
                         state.suggest_rect = None;
                     }
-                    if zoom_width > 0.0 {
-                let label = format!("{:.0}%", zoom * 100.0);
-                if ui.add(Button::new(label).min_size(egui::vec2(50.0, 24.0))).on_hover_text("Reset zoom (Ctrl+0)").clicked() {
-                    actions.push(Action::Zoom(0));
-                }
-            }
-            let hint = if marked { "Remove bookmark (Ctrl+D)" } else { "Bookmark this page (Ctrl+D)" };
-                    if state.settings.show_star && icon_button(ui, Icon::Star(marked), current.is_some(), hint) {
-                        actions.push(Action::ToggleBookmark(active_index));
-                    }
+                    ui.add_space(6.0);
+                    let right_start = ui.cursor().min.x;
                     for event in crate::extensionsui::toolbar(ui, browser.active_tab_key().as_deref()) {
                         actions.push(match event {
                             crate::extensionsui::ButtonEvent::Manage => {
@@ -3727,18 +3978,32 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                         });
                     }
                     if !download_items.is_empty() || torrent_count > 0 {
-                        let button = download_button(ui, &download_items, state.downloads_open);
+                        let button = download_button(ui, &look, &download_items, state.downloads_open);
                         if button.clicked() {
                             state.downloads_open = !state.downloads_open;
                         }
                         download_anchor = Some(button.rect);
                     }
+                    #[cfg(target_os = "linux")]
+                    if let Some(crate::profilesui::MenuChoice::Manage) = crate::profilesui::toolbar(ui, &look) {
+                        crate::settingsui::show_profiles_section(ui.ctx());
+                        actions.push(Action::OpenSettings);
+                    }
+                    let used = ui.cursor().min.x - right_start + 6.0;
+                    if (used - state.toolbar_right).abs() > 0.5 {
+                        state.toolbar_right = used;
+                        ui.ctx().request_repaint();
+                    }
                 });
-                if frameless && state.settings.tabs_below {
+                if frameless && below {
                     window_controls(ui, browser, state, &mut actions);
                 }
             });
-                        toolbar.response.context_menu(|ui| {
+                        let line_y = toolbar.response.rect.bottom() - 0.5;
+                        if !state.settings.bookmarks_bar {
+                            root.painter_at(toolbar.response.rect).line_segment([egui::pos2(toolbar.response.rect.left(), line_y), egui::pos2(toolbar.response.rect.right(), line_y)], egui::Stroke::new(1.0, look.line));
+                        }
+                        look::context_menu(&toolbar.response, |ui| {
                             settings_changed |= toolbar_toggles(ui, &mut state.settings);
                         });
                         top = top.max(toolbar.response.rect.max.y);
@@ -3747,23 +4012,26 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 if !state.settings.bookmarks_bar {
                     continue;
                 }
-                let bar = Panel::top("bookmarks").show(root, |ui| {
+                let look = look::look(root);
+                let frame = egui::Frame::new().fill(look.bar).inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 4 });
+                let bar = Panel::top("bookmarks").frame(frame).show_separator_line(false).show(root, |ui| {
                     let drag = window_drag_area(ui, &mut actions);
                     let mut changes: Vec<BookmarkChange> = Vec::new();
+                    ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
                     ui.horizontal(|ui| {
+                        ui.set_min_height(28.0);
                         if state.bookmarks.items.is_empty() && state.bookmarks.empty_folders.is_empty() {
-                            ui.label(RichText::new("Bookmarks you add with the star appear here.").small());
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Bookmarks you add with the star appear here.").size(12.5).color(look.muted));
                         }
-                        let font = egui::TextStyle::Button.resolve(ui.style());
-                        let padding = ui.spacing().button_padding.x * 2.0 + ui.spacing().item_spacing.x;
-                        let limit = ui.available_width() - 44.0;
+                        let limit = ui.available_width() - 36.0;
                         let mut used = 0.0;
                         let folders = state.bookmarks.subfolders("");
                         let items = state.bookmarks.items_in("");
                         let total = folders.len() + items.len();
                         let mut shown = 0;
                         for folder in &folders {
-                            let width = ui.fonts_mut(|fonts| fonts.layout_no_wrap(truncate(crate::bookmarks::name_of(folder), 22), font.clone(), egui::Color32::WHITE).size().x) + padding + 18.0;
+                            let width = bookmark_chip_width(ui, &truncate(crate::bookmarks::name_of(folder), 22)) + 2.0;
                             if used + width > limit && shown > 0 {
                                 break;
                             }
@@ -3772,9 +4040,13 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                             bookmark_folder_button(ui, &state.bookmarks, folder, &mut actions, &mut changes);
                         }
                         if shown == folders.len() {
+                            if !folders.is_empty() && !items.is_empty() {
+                                let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, 28.0), egui::Sense::hover());
+                                ui.painter().line_segment([egui::pos2(rect.center().x, rect.top() + 7.0), egui::pos2(rect.center().x, rect.bottom() - 7.0)], egui::Stroke::new(1.0, look.line));
+                                used += 11.0;
+                            }
                             for index in &items {
-                                let label = truncate(&state.bookmarks.items[*index].0, 22);
-                                let width = ui.fonts_mut(|fonts| fonts.layout_no_wrap(label, font.clone(), egui::Color32::WHITE).size().x) + padding;
+                                let width = bookmark_chip_width(ui, &truncate(&state.bookmarks.items[*index].0, 22)) + 2.0;
                                 if used + width > limit && shown > 0 {
                                     break;
                                 }
@@ -3788,25 +4060,28 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                             let skip_items = shown.saturating_sub(folders.len());
                             let rest_folders: Vec<String> = folders[skip_folders..].to_vec();
                             let rest_items: Vec<usize> = items[skip_items..].to_vec();
-                            ui.menu_button("»", |ui| {
-                                let room = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 24.0).max(120.0);
-                                egui::ScrollArea::vertical().id_salt("mimir-bookmarks-overflow").max_height(room).min_scrolled_height(room.min((rest_folders.len() + rest_items.len()) as f32 * 24.0 + 8.0)).show(ui, |ui| {
-                                    for folder in &rest_folders {
-                                        bookmark_folder_menu(ui, &state.bookmarks, folder, &mut actions, &mut changes);
-                                    }
-                                    for index in &rest_items {
-                                        bookmark_menu_item(ui, &state.bookmarks, *index, &mut actions, &mut changes);
-                                    }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let more = IconButton::new(Glyph::ChevronDown).size(egui::vec2(30.0, 28.0)).show(ui, &look, &format!("{} more", total - shown));
+                                look::popup_menu(&more, |ui| {
+                                    let room = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 24.0).max(120.0);
+                                    egui::ScrollArea::vertical().id_salt("mimir-bookmarks-overflow").max_height(room).min_scrolled_height(room.min((rest_folders.len() + rest_items.len()) as f32 * 30.0 + 8.0)).show(ui, |ui| {
+                                        for folder in &rest_folders {
+                                            bookmark_folder_menu(ui, &state.bookmarks, folder, &mut actions, &mut changes);
+                                        }
+                                        for index in &rest_items {
+                                            bookmark_menu_item(ui, &state.bookmarks, *index, &mut actions, &mut changes);
+                                        }
+                                    });
                                 });
-                            })
-                            .response
-                            .on_hover_text(format!("{} more", total - shown));
+                            });
                         }
                     });
                     apply_bookmark_changes(&mut state.bookmarks, changes, &mut state.notice);
                     drag
                 });
-                bar.inner.context_menu(|ui| {
+                let line_y = bar.response.rect.bottom() - 0.5;
+                root.painter_at(bar.response.rect).line_segment([egui::pos2(bar.response.rect.left(), line_y), egui::pos2(bar.response.rect.right(), line_y)], egui::Stroke::new(1.0, look.line));
+                look::context_menu(&bar.inner, |ui| {
                     settings_changed |= toolbar_toggles(ui, &mut state.settings);
                 });
                 top = top.max(bar.response.rect.max.y);
@@ -3837,10 +4112,36 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
 
     if state.find_open && active.is_some() && !editor_active {
         let mut close = false;
-        Panel::bottom("find-in-page").show(root, |ui| {
+        let look = look::look(root);
+        let frame = egui::Frame::new().fill(look.bar).inner_margin(egui::Margin { left: 10, right: 8, top: 6, bottom: 6 });
+        let shown = Panel::bottom("find-in-page").frame(frame).show_separator_line(false).show(root, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
             ui.horizontal(|ui| {
-                ui.label("Find in page");
-                let field = ui.add(egui::TextEdit::singleline(&mut state.find_text).desired_width(240.0));
+                let field = look::field_pill(ui, &look, 300.0, 30.0, |ui, inner| {
+                    let icon = egui::Rect::from_center_size(egui::pos2(inner.left() + 7.0, inner.center().y), egui::vec2(16.0, 16.0));
+                    look::glyph(ui.painter(), icon, Glyph::Search, look.icon);
+                    let count = match browser.find_result() {
+                        Some((0, _)) if !state.find_text.is_empty() => Some(("No matches".to_string(), look.pal.danger)),
+                        Some((current, total)) if total > 0 => Some((format!("{current} of {total}"), look.muted)),
+                        _ => None,
+                    };
+                    let mut text_right = inner.right();
+                    if let Some((text, color)) = count {
+                        let galley = ui.painter().layout_no_wrap(text, egui::FontId::proportional(12.0), color);
+                        ui.painter().galley(egui::pos2(inner.right() - galley.size().x, inner.center().y - galley.size().y / 2.0), galley.clone(), color);
+                        text_right -= galley.size().x + 8.0;
+                    }
+                    let text_rect = egui::Rect::from_min_max(egui::pos2(icon.right() + 8.0, inner.center().y - 10.0), egui::pos2(text_right, inner.center().y + 10.0));
+                    ui.put(
+                        text_rect,
+                        egui::TextEdit::singleline(&mut state.find_text)
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::symmetric(0, 0))
+                            .desired_width(text_rect.width())
+                            .font(egui::FontId::proportional(13.5))
+                            .hint_text(RichText::new("Find in page").color(look.faint)),
+                    )
+                });
                 if state.find_focus {
                     field.request_focus();
                     state.find_focus = false;
@@ -3853,29 +4154,26 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     actions.push(Action::Find(if backwards { -1 } else { 1 }));
                     field.request_focus();
                 }
-                if ui.button("Next").clicked() {
-                    actions.push(Action::Find(1));
-                }
-                if ui.button("Previous").clicked() {
+                ui.add_space(4.0);
+                if IconButton::new(Glyph::ChevronUp).size(egui::vec2(30.0, 30.0)).show(ui, &look, "Previous match (Shift+F3)").clicked() {
                     actions.push(Action::Find(-1));
                 }
-                if ui.checkbox(&mut state.find_case, "Match case").changed() {
+                if IconButton::new(Glyph::ChevronDown).size(egui::vec2(30.0, 30.0)).show(ui, &look, "Next match (F3)").clicked() {
                     actions.push(Action::Find(1));
                 }
-                match browser.find_result() {
-                    Some((0, _)) if !state.find_text.is_empty() => {
-                        ui.label(RichText::new("Not found").color(ui.style().visuals.error_fg_color));
-                    },
-                    Some((current, total)) if total > 0 => {
-                        ui.label(format!("{current} of {total}"));
-                    },
-                    _ => {},
+                ui.add_space(6.0);
+                if look::toggle_chip(ui, &look, &mut state.find_case, "Match case").changed() {
+                    actions.push(Action::Find(1));
                 }
-                if ui.button("Close").clicked() || ui.input(|input| input.key_pressed(Key::Escape)) {
-                    close = true;
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if IconButton::new(Glyph::Close).size(egui::vec2(30.0, 30.0)).show(ui, &look, "Close (Esc)").clicked() || ui.input(|input| input.key_pressed(Key::Escape)) {
+                        close = true;
+                    }
+                });
             });
         });
+        let line_y = shown.response.rect.top() + 0.5;
+        root.painter_at(shown.response.rect).line_segment([egui::pos2(shown.response.rect.left(), line_y), egui::pos2(shown.response.rect.right(), line_y)], egui::Stroke::new(1.0, look.line));
         if close {
             state.find_open = false;
             actions.push(Action::EndFind);
@@ -3898,18 +4196,27 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         let site = page.url.as_ref().and_then(crate::engine::site_of);
         let reason = site.as_ref().and_then(|site| browser.switched.borrow().get(site).cloned());
         if let (Some(site), Some(reason)) = (site, reason) {
-            Panel::top("mimir-engine-notice").show(root, |ui| {
+            let look = look::look(root);
+            let frame = egui::Frame::new().fill(look::mix(look.bar, egui::Color32::from_rgb(0xF9, 0x73, 0x16), if look.dark { 0.1 } else { 0.07 })).inner_margin(egui::Margin { left: 12, right: 8, top: 5, bottom: 5 });
+            let shown = Panel::top("mimir-engine-notice").frame(frame).show_separator_line(false).show(root, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Opened in Chromium because {reason}.")).small());
-                    if ui.small_button("Use Servo for This Site").clicked() {
-                        actions.push(Action::SwitchEngine(false));
-                        actions.push(Action::DismissEngineNotice(site.clone()));
-                    }
-                    if ui.small_button("OK").clicked() {
-                        actions.push(Action::DismissEngineNotice(site.clone()));
-                    }
+                    look::icon_badge(ui, &look, Glyph::Info, 24.0, false);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("Opened in Chromium because {reason}.")).size(13.0).color(look.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if look::secondary(ui, &look, "OK").clicked() {
+                            actions.push(Action::DismissEngineNotice(site.clone()));
+                        }
+                        if look::quiet(ui, &look, "Use Servo for This Site").clicked() {
+                            actions.push(Action::SwitchEngine(false));
+                            actions.push(Action::DismissEngineNotice(site.clone()));
+                        }
+                    });
                 });
             });
+            let line_y = shown.response.rect.bottom() - 0.5;
+            root.painter_at(shown.response.rect).line_segment([egui::pos2(shown.response.rect.left(), line_y), egui::pos2(shown.response.rect.right(), line_y)], egui::Stroke::new(1.0, look.line));
         }
     }
 
@@ -3983,7 +4290,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(truncate(&tools.label(), 90)).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Close").on_hover_text("Close developer tools (F12)").clicked() {
+                            if IconButton::new(Glyph::Close).size(egui::vec2(26.0, 24.0)).show(ui, &look::look(ui), "Close developer tools (F12)").clicked() {
                                 devtools_close = true;
                             }
                         });
@@ -4033,21 +4340,24 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 header_drag = true;
             }
             let header = ui.horizontal(|ui| {
+                let pane_look = look::look(ui);
+                ui.spacing_mut().item_spacing.x = 2.0;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Close").on_hover_text("Close this pane").clicked() {
+                    let small = egui::vec2(26.0, 24.0);
+                    if IconButton::new(Glyph::Close).size(small).show(ui, &pane_look, "Close this pane").clicked() {
                         actions.push(Action::CloseDock(side));
                     }
                     if ui.small_button("To Tabs").on_hover_text("Move back into the tab bar").clicked() {
                         actions.push(Action::Undock(side));
                     }
                     if browser.dock_is_web(side) {
-                        if ui.small_button("Reload").clicked() {
+                        if IconButton::new(Glyph::Reload).size(small).show(ui, &pane_look, "Reload").clicked() {
                             actions.push(Action::DockNav(side, 0));
                         }
-                        if ui.small_button("Forward").clicked() {
+                        if IconButton::new(Glyph::Forward).size(small).show(ui, &pane_look, "Forward").clicked() {
                             actions.push(Action::DockNav(side, 1));
                         }
-                        if ui.small_button("Back").clicked() {
+                        if IconButton::new(Glyph::Back).size(small).show(ui, &pane_look, "Back").clicked() {
                             actions.push(Action::DockNav(side, -1));
                         }
                     }
@@ -4244,6 +4554,12 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                 terminal.show(ui, dark);
             }
         });
+    } else if browser.active_desktop().is_some() {
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.global_style()).inner_margin(0)).show(root, |ui| {
+            if let Some(mut desktop) = browser.active_desktop() {
+                desktop.show(ui);
+            }
+        });
     } else if browser.active_files().is_some() {
         egui::CentralPanel::default().show(root, |ui| {
             if let Some(mut files) = browser.active_files() {
@@ -4252,18 +4568,14 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         });
     } else if browser.downloads_active() {
         state.downloads_open = false;
-        egui::CentralPanel::default().show(root, |ui| {
-            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(32, 8)).show(ui, |ui| {
-                downloads_page(ui);
-            });
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+            crate::pages::downloads_page(ui);
         });
     } else if let Some(internal) = browser.internal_active() {
-        egui::CentralPanel::default().show(root, |ui| {
-            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(32, 8)).show(ui, |ui| match internal {
-                browser::Internal::History => crate::pages::history_page(ui, state, &mut actions),
-                browser::Internal::Bookmarks => crate::pages::bookmarks_page(ui, state, &mut actions),
-                browser::Internal::Shortcuts => crate::pages::shortcuts_page(ui),
-            });
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| match internal {
+            browser::Internal::History => crate::pages::history_page(ui, state, &mut actions),
+            browser::Internal::Bookmarks => crate::pages::bookmarks_page(ui, state, &mut actions),
+            browser::Internal::Shortcuts => crate::pages::shortcuts_page(ui, state),
         });
     } else if browser.settings_active() {
         let current = state.last_page.clone();
@@ -4272,15 +4584,25 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         });
     } else if browser.active_crashed() {
         egui::CentralPanel::default().show(root, |ui| {
+            let look = look::look(ui);
             ui.vertical_centered(|ui| {
-                ui.add_space(120.0);
-                ui.heading("This page stopped working");
-                ui.label("Servo ran into a problem drawing it.");
-                ui.add_space(12.0);
-                if ui.button("Reload the page").clicked() {
+                ui.add_space(110.0);
+                let (badge, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
+                ui.painter().rect_filled(badge, 18.0, look::mix(look.pal.card, look.pal.danger, 0.14));
+                look::glyph(ui.painter(), badge.shrink(16.0), Glyph::Warning, look.pal.danger);
+                ui.add_space(14.0);
+                ui.label(RichText::new("This page stopped working").font(look::bold(22.0)).color(look.text));
+                ui.add_space(2.0);
+                ui.label(RichText::new("Servo ran into a problem drawing it.").size(14.0).color(look.muted));
+                ui.add_space(18.0);
+                if look::primary(ui, &look, "Reload the page").clicked() {
                     actions.push(Action::Recover);
                 }
             });
+        });
+    } else if crate::pages::new_tab_showing(browser) {
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+            crate::pages::new_tab_page(ui, state, &mut actions);
         });
     } else {
         page_visible = true;
@@ -4346,54 +4668,77 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             });
     }
 
+    let look = look::look(root);
     if let Some(site) = browser.location_prompt() {
-        egui::Window::new("mimir-location-prompt")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
+        egui::Area::new(egui::Id::unique("mimir-location-prompt"))
+            .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top + 12.0))
             .show(ctx, |ui| {
-                ui.set_max_width(420.0);
-                ui.label(RichText::new(format!("{site} wants to know your location")).strong().size(15.0));
-                ui.label(RichText::new("Mimir remembers your answer for this site. You can change it in Settings, General.").small());
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Allow").clicked() {
-                        browser.answer_location(true);
-                    }
-                    if ui.button("Block").clicked() {
-                        browser.answer_location(false);
-                    }
+                look::card_frame(&look).show(ui, |ui| {
+                    ui.set_width(420.0);
+                    ui.horizontal(|ui| {
+                        look::icon_badge(ui, &look, Glyph::Pin, 38.0, false);
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.label(RichText::new(format!("{site} wants to know your location")).font(look::bold(15.0)).color(look.text));
+                            ui.label(RichText::new("Mimir remembers your answer for this site. You can change it in Settings, General.").size(12.5).color(look.muted));
+                        });
+                    });
+                    ui.add_space(12.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if look::primary(ui, &look, "Allow").clicked() {
+                            browser.answer_location(true);
+                        }
+                        if look::secondary(ui, &look, "Block").clicked() {
+                            browser.answer_location(false);
+                        }
+                    });
                 });
             });
     }
 
     if let Some(prompt) = crate::extensions::permission_prompt() {
-        egui::Window::new("mimir-extension-permissions")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
+        egui::Area::new(egui::Id::unique("mimir-extension-permissions"))
+            .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top + 12.0))
             .show(ctx, |ui| {
-                ui.set_max_width(440.0);
-                ui.label(RichText::new(format!("{} wants more permissions", prompt.name)).strong().size(15.0));
-                ui.add_space(4.0);
-                let mut seen = Vec::new();
-                for item in &prompt.items {
-                    let text = crate::extensions::describe_permission(item);
-                    if !seen.contains(&text) {
-                        ui.label(format!("• {text}"));
-                        seen.push(text);
-                    }
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Allow").clicked() {
-                        crate::extensions::answer_permissions(prompt.id, true);
-                    }
-                    if ui.button("Deny").clicked() {
-                        crate::extensions::answer_permissions(prompt.id, false);
-                    }
+                look::card_frame(&look).show(ui, |ui| {
+                    ui.set_width(440.0);
+                    ui.horizontal(|ui| {
+                        look::icon_badge(ui, &look, Glyph::Puzzle, 38.0, false);
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.label(RichText::new(format!("{} wants more permissions", prompt.name)).font(look::bold(15.0)).color(look.text));
+                            ui.label(RichText::new("It is asking to:").size(12.5).color(look.muted));
+                        });
+                    });
+                    ui.add_space(8.0);
+                    egui::Frame::new().fill(look.pal.tile).corner_radius(10).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let mut seen = Vec::new();
+                        for item in &prompt.items {
+                            let text = crate::extensions::describe_permission(item);
+                            if !seen.contains(&text) {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("•").color(look.pal.accent_ink));
+                                    ui.label(RichText::new(&text).size(13.0).color(look.text));
+                                });
+                                seen.push(text);
+                            }
+                        }
+                    });
+                    ui.add_space(12.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if look::primary(ui, &look, "Allow").clicked() {
+                            crate::extensions::answer_permissions(prompt.id, true);
+                        }
+                        if look::secondary(ui, &look, "Deny").clicked() {
+                            crate::extensions::answer_permissions(prompt.id, false);
+                        }
+                    });
                 });
             });
     }
@@ -4408,17 +4753,25 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             },
         };
         let mut open = true;
-        let shown = egui::Window::new("Mimir")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        let shown = egui::Area::new(egui::Id::unique("mimir-notice"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top + 14.0))
             .show(ctx, |ui| {
-                ui.label(notice);
+                look::card_frame(&look).inner_margin(egui::Margin { left: 14, right: 8, top: 10, bottom: 10 }).show(ui, |ui| {
+                    ui.set_max_width(520.0);
+                    ui.horizontal(|ui| {
+                        let warn = notice.starts_with("Could not") || notice.contains("failed") || notice.contains("error");
+                        look::icon_badge(ui, &look, if warn { Glyph::Warning } else { Glyph::Bell }, 30.0, warn);
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(RichText::new(&notice).size(13.5).color(look.text)).wrap());
+                        ui.add_space(4.0);
+                        if IconButton::new(Glyph::Close).size(egui::vec2(28.0, 28.0)).show(ui, &look, "Dismiss").clicked() {
+                            open = false;
+                        }
+                    });
+                });
             });
-        let outside = shown.is_some_and(|shown| {
-            ctx.input(|input| input.pointer.any_pressed() && input.pointer.interact_pos().is_some_and(|pos| !shown.response.rect.contains(pos)))
-        });
+        let outside = ctx.input(|input| input.pointer.any_pressed() && input.pointer.interact_pos().is_some_and(|pos| !shown.response.rect.contains(pos)));
         let left = std::time::Duration::from_secs(15).saturating_sub(since.elapsed());
         if !open || outside || left.is_zero() {
             state.notice = None;
@@ -4448,30 +4801,43 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
             },
         };
         let closing_tab = matches!(confirm, Confirm::CloseTab(_));
+        let title = if matches!(confirm, Confirm::Quit) { "Quit Mimir?" } else { "Unsaved changes" };
         let mut choice = None;
-        egui::Window::new(if matches!(confirm, Confirm::Quit) { "Quit Mimir?" } else { "Unsaved changes" })
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        let modal = egui::Modal::new(egui::Id::unique("mimir-confirm"))
+            .frame(look::card_frame(&look).inner_margin(egui::Margin::same(22)))
+            .backdrop_color(egui::Color32::from_black_alpha(if look.dark { 120 } else { 70 }))
             .show(ctx, |ui| {
-                ui.label(body);
-                ui.add_space(8.0);
+                ui.set_width(400.0);
                 ui.horizontal(|ui| {
+                    look::icon_badge(ui, &look, Glyph::Warning, 40.0, false);
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(RichText::new(title).font(look::bold(17.0)).color(look.text));
+                        ui.add(egui::Label::new(RichText::new(&body).size(13.5).color(look.muted)).wrap());
+                    });
+                });
+                ui.add_space(18.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if closing_tab {
-                        if ui.button("Save").clicked() {
+                        if look::primary(ui, &look, "Save").clicked() {
                             choice = Some(0);
                         }
-                        if ui.button("Don't Save").clicked() {
+                        if look::secondary(ui, &look, "Don't Save").clicked() {
                             choice = Some(1);
                         }
-                    } else if ui.button("Quit Without Saving").clicked() {
+                    } else if look::primary(ui, &look, "Quit Without Saving").clicked() {
                         choice = Some(1);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if look::secondary(ui, &look, "Cancel").clicked() {
                         choice = Some(2);
                     }
                 });
             });
+        if choice.is_none() && modal.should_close() {
+            choice = Some(2);
+        }
         if let Some(choice) = choice {
             match (state.confirm.take(), choice) {
                 (Some(Confirm::CloseTab(index)), 0) => actions.push(Action::SaveAndClose(index)),
@@ -4482,28 +4848,55 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
         }
     }
 
-    egui::Window::new("About Mimir")
-        .open(&mut state.about_open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            let icon = mimir_icon(ctx, &mut state.about_icon);
-            ui.vertical_centered(|ui| {
-                ui.add(egui::Image::new((icon, egui::vec2(112.0, 112.0))));
+    if state.about_open {
+        let icon = mimir_icon(ctx, &mut state.about_icon);
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::unique("mimir-about"))
+            .frame(look::card_frame(&look).inner_margin(egui::Margin { left: 28, right: 28, top: 26, bottom: 22 }))
+            .backdrop_color(egui::Color32::from_black_alpha(if look.dark { 120 } else { 70 }))
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.vertical_centered(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.add(egui::Image::new((icon, egui::vec2(104.0, 104.0))));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Mimir").font(look::bold(24.0)).color(look.text));
+                    let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
+                    let galley = ui.painter().layout_no_wrap(version.clone(), look::bold(12.0), look.pal.badge_text);
+                    let (rect, _) = ui.allocate_exact_size(galley.size() + egui::vec2(20.0, 8.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 12.0, look.pal.badge);
+                    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, look.pal.badge_text);
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("A plain, fast web browser with a code editor, terminal and file transfer built in.").size(14.0).color(look.text));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "In Norse myth, Odin gave up an eye to drink from Mimir's well of wisdom. \
+                             A browser is your well of knowledge.",
+                        )
+                        .size(13.0)
+                        .italics()
+                        .color(look.muted),
+                    );
+                });
+                ui.add_space(14.0);
+                egui::Frame::new().fill(look.pal.tile).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.label(RichText::new("Web pages are drawn by Servo, with Chromium for sites that need it.").size(12.5).color(look.muted));
+                    ui.label(RichText::new("Open source under the Mozilla Public License 2.0.").size(12.5).color(look.muted));
+                });
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if look::primary(ui, &look, "Close").clicked() {
+                        close = true;
+                    }
+                });
             });
-            ui.add_space(4.0);
-            ui.heading(format!("Mimir {}", env!("CARGO_PKG_VERSION")));
-            ui.label("A plain, fast web browser with a code editor, terminal and file transfer built in.");
-            ui.add_space(8.0);
-            ui.label(
-                "In Norse myth, Odin gave up an eye to drink from Mimir's well of wisdom. \
-                 A browser is your well of knowledge.",
-            );
-            ui.add_space(8.0);
-            ui.label(RichText::new("Web pages are drawn by Servo, with Chromium for sites that need it.").small());
-            ui.label(RichText::new("Open source under the Mozilla Public License 2.0.").small());
-        });
+        if close || modal.should_close() {
+            state.about_open = false;
+        }
+    }
 
     Frame { actions, top, page_visible }
 }

@@ -140,7 +140,7 @@ fn never_card(ui: &mut egui::Ui, pal: &Pal) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(crate::autofill::site_label(&site)).size(14.0).color(pal.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if settingsui::secondary_button(ui, pal, "Remove", true) {
+                    if settingsui::icon_button_sized(ui, pal, settingsui::Icon::Trash, "Remove", 32.0, true).clicked() {
                         passwords::remove_never(&site);
                     }
                 });
@@ -195,7 +195,7 @@ fn import_card(ui: &mut egui::Ui, pal: &Pal, state: &mut State) {
             });
         }
         ui.horizontal(|ui| {
-            if ui.small_button("Look again").clicked() {
+            if settingsui::tool_button(ui, pal, Some(settingsui::Icon::Refresh), "Look again", false, true).clicked() {
                 state.profiles = None;
             }
             ui.label(settingsui::small(pal, "Close the other browser first if an import can't read its files."));
@@ -284,7 +284,9 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal) -> bool {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             let unlocked = passwords::unlocked();
-            settingsui::hero_icon(ui, pal, unlocked);
+            let (badge, _) = ui.allocate_exact_size(egui::Vec2::splat(56.0), egui::Sense::hover());
+            ui.painter().rect_filled(badge, egui::CornerRadius::same(16), if unlocked { pal.badge } else { pal.tile });
+            settingsui::paint_icon(ui.painter(), badge.shrink(14.0), if unlocked { settingsui::Icon::Key } else { settingsui::Icon::Lock }, if unlocked { pal.accent_ink } else { pal.muted }, 2.0);
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -300,7 +302,7 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal) -> bool {
             });
             if unlocked {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if settingsui::secondary_button(ui, pal, "Hide again", true) {
+                    if settingsui::tool_button(ui, pal, Some(settingsui::Icon::EyeOff), "Hide again", false, true).clicked() {
                         passwords::lock();
                         state.revealed.clear();
                     }
@@ -313,7 +315,7 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal) -> bool {
     if let Some((message, error)) = state.message.clone() {
         ui.horizontal(|ui| {
             ui.label(if error { settingsui::danger_text(pal, &message) } else { settingsui::small(pal, message.clone()) });
-            if ui.small_button("Dismiss").clicked() {
+            if settingsui::icon_button_sized(ui, pal, settingsui::Icon::Close, "Dismiss", 26.0, false).clicked() {
                 state.message = None;
             }
         });
@@ -329,11 +331,11 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal) -> bool {
         ui.horizontal(|ui| {
             ui.label(settingsui::bold("Saved passwords", 19.0).color(pal.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !state.form.open && settingsui::primary_button(ui, pal, "Add password", true) {
+                if !state.form.open && settingsui::tool_button(ui, pal, Some(settingsui::Icon::Plus), "Add password", true, true).clicked() {
                     state.form = Form { open: true, ..Form::default() };
                 }
-                let width = (ui.available_width() - 20.0).clamp(140.0, 280.0);
-                settingsui::input(ui, pal, &mut state.search, width, "Search sites and usernames");
+                let width = (ui.available_width() - 20.0).clamp(160.0, 300.0);
+                settingsui::search_box(ui, pal, &mut state.search, "Search sites and usernames", width);
             });
         });
         let list = match state.list.clone() {
@@ -360,22 +362,28 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal) -> bool {
                 ui.painter().rect_filled(line, 0.0, pal.stroke);
             }
             ui.horizontal(|ui| {
+                let (tile, _) = ui.allocate_exact_size(egui::Vec2::splat(38.0), egui::Sense::hover());
+                settingsui::letter_tile(ui.painter(), pal, tile, &item.url, 11.0);
+                ui.add_space(4.0);
                 ui.vertical(|ui| {
-                    ui.set_width((ui.available_width() * 0.5).max(180.0));
+                    ui.set_width((ui.available_width() - 190.0).max(160.0));
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(settingsui::bold(passwords::display_site(&item.url), 15.0).color(pal.text));
                     let user = if item.username.is_empty() { "(no username)".to_string() } else { item.username.clone() };
-                    ui.label(RichText::new(user).size(13.0).color(pal.soft));
                     let shown_password = state.revealed.get(&item.id).cloned().unwrap_or_else(|| "••••••••••".into());
-                    ui.label(RichText::new(shown_password).size(13.0).monospace().color(pal.muted));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.label(RichText::new(user).size(13.0).color(pal.soft));
+                        ui.label(RichText::new(shown_password).size(13.0).monospace().color(pal.muted));
+                    });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     if state.confirm_delete == Some(item.id) {
-                        if settingsui::secondary_button(ui, pal, "Keep", true) {
+                        if settingsui::tool_button(ui, pal, None, "Keep", false, true).clicked() {
                             state.confirm_delete = None;
                         }
-                        let delete = egui::Button::new(RichText::new("Delete").size(14.0).color(egui::Color32::WHITE)).fill(pal.danger).corner_radius(egui::CornerRadius::same(10)).min_size(egui::vec2(0.0, 38.0));
-                        if ui.add(delete).clicked() {
+                        if settingsui::danger_button(ui, pal, "Delete") {
                             match passwords::remove(item.id) {
                                 Ok(()) => state.message = Some(("Password deleted.".into(), false)),
                                 Err(message) => state.message = Some((message, true)),
@@ -384,17 +392,17 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal) -> bool {
                             state.list = None;
                         }
                     } else {
-                        if settingsui::secondary_button(ui, pal, "Delete", true) {
+                        if settingsui::icon_button_sized(ui, pal, settingsui::Icon::Trash, "Delete", 34.0, true).clicked() {
                             state.confirm_delete = Some(item.id);
                         }
-                        if settingsui::secondary_button(ui, pal, "Edit", true) {
+                        if settingsui::icon_button_sized(ui, pal, settingsui::Icon::Pencil, "Edit", 34.0, false).clicked() {
                             wanted = Some(Wanted::Edit(item.id));
                         }
-                        if settingsui::secondary_button(ui, pal, "Copy", true) {
+                        if settingsui::icon_button_sized(ui, pal, settingsui::Icon::Copy, "Copy password", 34.0, false).clicked() {
                             wanted = Some(Wanted::Copy(item.id));
                         }
                         let revealed = state.revealed.contains_key(&item.id);
-                        if settingsui::secondary_button(ui, pal, if revealed { "Hide" } else { "Show" }, true) {
+                        if settingsui::icon_button_sized(ui, pal, if revealed { settingsui::Icon::EyeOff } else { settingsui::Icon::Eye }, if revealed { "Hide password" } else { "Show password" }, 34.0, false).clicked() {
                             if revealed {
                                 state.revealed.remove(&item.id);
                             } else {
@@ -437,10 +445,10 @@ fn form_card(ui: &mut egui::Ui, pal: &Pal, state: &mut State) {
                 egui::Frame::new().fill(pal.field).stroke(egui::Stroke::new(1.0, pal.tile_stroke)).corner_radius(egui::CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                     ui.add(egui::TextEdit::singleline(&mut form.password).password(!form.show).frame(egui::Frame::NONE).desired_width(300.0).text_color(pal.text));
                 });
-                if ui.small_button(if form.show { "Hide" } else { "Show" }).clicked() {
+                if settingsui::icon_button(ui, pal, if form.show { settingsui::Icon::EyeOff } else { settingsui::Icon::Eye }, if form.show { "Hide" } else { "Show" }).clicked() {
                     form.show = !form.show;
                 }
-                if ui.small_button("Make one").clicked() {
+                if settingsui::tool_button(ui, pal, Some(settingsui::Icon::Key), "Make one", false, true).clicked() {
                     form.password = generate_password();
                     form.show = true;
                 }

@@ -275,7 +275,9 @@ impl Terminal {
                     .pivot(egui::Align2::RIGHT_TOP)
                     .fixed_pos(corner)
                     .show(ui.ctx(), |ui| {
-                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        let pal = crate::toolstyle::pal(ui);
+                        crate::toolstyle::popup_frame(&pal).show(ui, |ui| {
+                            crate::toolstyle::apply(ui, &pal);
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(text);
@@ -291,12 +293,14 @@ impl Terminal {
                     Some(error) => (error.clone(), true),
                     None => ("The session has ended.".to_string(), false),
                 };
-                egui::Panel::bottom(egui::Id::unique(("mimir-terminal-closed", self.id))).show(ui, |ui| {
-                    ui.add_space(4.0);
+                let pal = crate::toolstyle::pal(ui);
+                egui::Panel::bottom(egui::Id::unique(("mimir-terminal-closed", self.id))).frame(crate::toolstyle::bar_frame(&pal).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
+                    crate::toolstyle::apply(ui, &pal);
                     ui.horizontal_wrapped(|ui| {
-                        let color = if failed { ui.visuals().error_fg_color } else { ui.visuals().text_color() };
+                        let color = if failed { pal.danger } else { pal.text };
                         ui.label(RichText::new(text).color(color));
-                        if ui.button("Reconnect").clicked() {
+                        ui.add_space(8.0);
+                        if crate::toolstyle::primary(ui, &pal, "Reconnect").clicked() {
                             action = Some(2);
                         }
                         if ui.button("Change Connection...").clicked() {

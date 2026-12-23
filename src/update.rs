@@ -207,6 +207,10 @@ pub fn restart() -> Result<(), String> {
         Some(Install::Package(dir)) => dir.join("mimir"),
         None => std::env::current_exe().map_err(|error| error.to_string())?,
     };
+    #[cfg(target_os = "linux")]
+    if crate::profiles::active() {
+        return crate::profiles::request_restart(&exe);
+    }
     use std::os::unix::process::CommandExt;
     let mut command = std::process::Command::new(exe);
     unsafe {

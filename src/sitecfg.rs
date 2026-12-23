@@ -147,6 +147,8 @@ pub struct Extra {
     pub macs: String,
     pub host_keys: String,
     pub remember: bool,
+    pub domain: String,
+    pub clipboard: bool,
 }
 
 impl Default for Extra {
@@ -170,6 +172,8 @@ impl Default for Extra {
             macs: String::new(),
             host_keys: String::new(),
             remember: false,
+            domain: String::new(),
+            clipboard: true,
         }
     }
 }
@@ -199,6 +203,8 @@ impl Extra {
             "macs" => self.macs = value.to_string(),
             "host_keys" => self.host_keys = value.to_string(),
             "remember" => self.remember = value == "1",
+            "domain" => self.domain = value.to_string(),
+            "clipboard" => self.clipboard = value != "0",
             _ => return false,
         }
         true
@@ -216,6 +222,12 @@ impl Extra {
         };
         if !self.folder.is_empty() {
             line("folder", self.folder.clone());
+        }
+        if !self.domain.is_empty() {
+            line("domain", self.domain.clone());
+        }
+        if !self.clipboard {
+            line("clipboard", "0".into());
         }
         if self.proxy != ProxyKind::None {
             line("proxy", self.proxy.key().into());

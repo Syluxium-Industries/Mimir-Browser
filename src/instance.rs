@@ -14,7 +14,7 @@ pub fn init(private: bool) {
     PRIVATE.store(private, Ordering::SeqCst);
     clean_stale();
     if private {
-        let dir = std::env::temp_dir().join(format!("mimir-private-{}", std::process::id()));
+        let dir = private_base().join(format!("mimir-private-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let _ = TEMP.set(dir);
         let _ = SLOT.set((usize::MAX, None));
@@ -35,6 +35,16 @@ pub fn init(private: bool) {
         }
     }
     let _ = SLOT.set((0, None));
+}
+
+fn private_base() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Some(base) = crate::profiles::private_base() {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&base);
+        return base;
+    }
+    std::env::temp_dir()
 }
 
 fn lock_name(slot: usize) -> String {
@@ -70,7 +80,14 @@ pub fn servo_dirs() -> Option<(PathBuf, PathBuf)> {
         return None;
     }
     let data = crate::bookmarks::data_dir()?;
-    let cache = std::env::var_os("XDG_CACHE_HOME").filter(|base| !base.is_empty()).map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?.join("mimir");
+    #[cfg(target_os = "linux")]
+    let profile_cache = crate::profiles::cache_override();
+    #[cfg(not(target_os = "linux"))]
+    let profile_cache: Option<PathBuf> = None;
+    let cache = match profile_cache {
+        Some(cache) => cache,
+        None => std::env::var_os("XDG_CACHE_HOME").filter(|base| !base.is_empty()).map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?.join("mimir"),
+    };
     let name = match slot() {
         0 => "servo".to_string(),
         slot => format!("servo-{slot}"),
@@ -101,7 +118,7 @@ pub fn finish() {
 }
 
 fn clean_stale() {
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+    let Ok(entries) = std::fs::read_dir(private_base()) else {
         return;
     };
     let own = std::process::id();

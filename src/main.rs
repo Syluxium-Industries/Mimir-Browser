@@ -16,6 +16,7 @@ mod comm;
 mod commlink;
 mod containers;
 mod containersui;
+mod desktop;
 mod devtools;
 mod downloads;
 mod editor;
@@ -33,9 +34,16 @@ mod languages;
 mod modbus;
 mod netproxy;
 mod pages;
+mod rdp;
 mod passwords;
 mod passwordsui;
 mod permissions;
+#[cfg(target_os = "linux")]
+mod profilegate;
+#[cfg(target_os = "linux")]
+mod profiles;
+#[cfg(target_os = "linux")]
+mod profilesui;
 mod payload;
 mod remote;
 mod remotefs;
@@ -59,6 +67,7 @@ mod texttools;
 mod theme;
 mod torrent;
 mod traffic;
+mod toolstyle;
 mod transferq;
 mod ubo;
 mod tunnels;
@@ -67,6 +76,7 @@ mod update;
 #[cfg(target_os = "linux")]
 mod waylanddrop;
 mod usbmap;
+mod vnc;
 mod vport;
 mod workspace;
 mod x11;
@@ -83,6 +93,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = update::install_kind();
     update::integrate_appimage();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    {
+        if !profiles::browser_mode() {
+            profilegate::run(args);
+        }
+        if let Err(error) = profiles::join() {
+            eprintln!("mimir: {error}");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            profilegate::restart(&args);
+        }
+    }
     let private = args.iter().any(|arg| arg == "--private");
     let new_window = args.iter().any(|arg| arg == "--new-window");
     let start = args.into_iter().find(|arg| !arg.starts_with("--"));
@@ -92,6 +113,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = event_loop.run_app(&mut app);
     drop(app);
     instance::finish();
+    #[cfg(target_os = "linux")]
+    profiles::leave();
     result?;
-    Ok(())
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    unsafe { libc::_exit(0) }
 }

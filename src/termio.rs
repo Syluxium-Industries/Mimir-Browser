@@ -110,6 +110,7 @@ pub fn start(profile: &Profile, password: Option<String>, size: Size) -> Link {
         Protocol::Telnet | Protocol::Raw | Protocol::Serial => return start_comm(&profile, size, crate::commlink::Setup::default()),
         Protocol::Local => killer = run_local(size, input_rx, out),
         Protocol::Ftp | Protocol::Ftps => out.send(Output::Closed(Some("FTP is a file transfer protocol. Open it in a File Transfer tab.".into()))),
+        Protocol::Vnc | Protocol::Rdp => out.send(Output::Closed(Some("This is a remote desktop. Open it with Tools > Remote Desktop.".into()))),
     }
     Link { input, output, stop, killer, control: None, ssh: ssh_state }
 }

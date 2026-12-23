@@ -179,12 +179,12 @@ fn pins_path() -> Option<PathBuf> {
     crate::settings::config_dir().map(|dir| dir.join("known_certificates"))
 }
 
-fn load_pin(site: &str) -> Option<String> {
+pub fn load_pin(site: &str) -> Option<String> {
     let text = std::fs::read_to_string(pins_path()?).ok()?;
     text.lines().find_map(|line| line.split_once(' ').filter(|(name, _)| *name == site).map(|(_, print)| print.trim().to_string()))
 }
 
-fn save_pin(site: &str, print: &str) {
+pub fn save_pin(site: &str, print: &str) {
     let Some(path) = pins_path() else {
         return;
     };

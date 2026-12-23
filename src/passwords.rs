@@ -56,7 +56,20 @@ fn key_name() -> Option<String> {
 }
 
 fn load_key(create: bool) -> Result<[u8; 32], String> {
+    #[cfg(target_os = "linux")]
+    if crate::profiles::active() {
+        return crate::profiles::vault_key().ok_or_else(|| "The profile's key for saved passwords is missing.".to_string());
+    }
     let name = key_name().ok_or("No folder for Mimir's data was found.")?;
+    if std::env::var_os("MIMIR_TEST").is_some() && std::env::var_os("MIMIR_NO_KEYRING").is_some() {
+        let path = crate::bookmarks::data_dir().ok_or("No folder for Mimir's data was found.")?.join("passwords.testkey");
+        if let Ok(bytes) = std::fs::read(&path) {
+            return bytes.try_into().map_err(|_| "The test key is damaged.".to_string());
+        }
+        let bytes: [u8; 32] = Aes256Gcm::generate_key(OsRng).into();
+        std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+        return Ok(bytes);
+    }
     if let Some(text) = crate::secrets::load(&name) {
         let bytes = base64::engine::general_purpose::STANDARD.decode(text.trim()).map_err(|_| "The password vault's key in the system keyring is damaged.".to_string())?;
         return bytes.try_into().map_err(|_| "The password vault's key in the system keyring is damaged.".to_string());
@@ -88,6 +101,23 @@ fn decrypt(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, String> {
     let (nonce, sealed) = body.split_at(12);
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
     cipher.decrypt(Nonce::from_slice(nonce), sealed).map_err(|_| "The password vault could not be decrypted with the key in the system keyring.".to_string())
+}
+
+#[cfg(target_os = "linux")]
+pub fn legacy_key(dir: &std::path::Path) -> Option<[u8; 32]> {
+    if std::env::var_os("MIMIR_TEST").is_some() && std::env::var_os("MIMIR_NO_KEYRING").is_some() {
+        if let Ok(bytes) = std::fs::read(dir.join("passwords.testkey")) {
+            return bytes.try_into().ok();
+        }
+    }
+    let text = crate::secrets::load(&format!("password-vault-key {}", dir.display()))?;
+    base64::engine::general_purpose::STANDARD.decode(text.trim()).ok()?.try_into().ok()
+}
+
+#[cfg(target_os = "linux")]
+pub fn rekey(data: &[u8], old: &[u8; 32], new: &[u8; 32]) -> Result<Vec<u8>, String> {
+    let plain = zeroize::Zeroizing::new(decrypt(old, data)?);
+    encrypt(new, &plain)
 }
 
 fn to_json(logins: &[Login]) -> Vec<u8> {

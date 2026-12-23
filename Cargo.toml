@@ -1,6 +1,6 @@
 [package]
 name = "mimir"
-version = "1.8.3"
+version = "1.8.4"
 edition = "2024"
 license = "MPL-2.0"
 description = "A plain, fast web browser"
@@ -64,6 +64,14 @@ pbkdf2 = "0.13"
 sha1_11 = { package = "sha1", version = "0.11" }
 sha2_11 = { package = "sha2", version = "0.11" }
 tempfile = "3"
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+hkdf = "0.13"
+tar = { version = "0.4", default-features = false }
+zeroize = "1"
+ironrdp = { version = "0.19", default-features = false, features = ["core", "pdu", "connector", "session", "graphics", "input", "cliprdr", "displaycontrol", "dvc"] }
+ironrdp-tokio = "0.14"
+ironrdp-tls = { version = "0.3", features = ["rustls"] }
+flate2 = "1"
 
 [profile.release]
 debug = 1

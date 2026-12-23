@@ -567,7 +567,10 @@ impl DevTools {
             self.select(path);
             self.refresh_dom();
         }
+        let pal = crate::toolstyle::pal(ui);
+        crate::toolstyle::apply(ui, &pal);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             for (tab, name) in [(Tab::Elements, "Elements"), (Tab::Console, "Console"), (Tab::Network, "Network"), (Tab::Storage, "Storage"), (Tab::Sources, "Sources")] {
                 let count = if tab == Tab::Console {
                     let errors = self.shared.borrow().log.iter().filter(|line| line.level == "error").count();
@@ -591,10 +594,13 @@ impl DevTools {
                 self.refresh();
             }
             if let Some(error) = self.shared.borrow().error.clone() {
-                ui.label(RichText::new(error).small().color(ui.visuals().error_fg_color));
+                ui.label(RichText::new(error).small().color(pal.danger));
             }
         });
-        ui.separator();
+        ui.add_space(2.0);
+        let line = ui.available_rect_before_wrap();
+        ui.painter().hline(line.x_range(), line.top(), egui::Stroke::new(1.0, pal.stroke));
+        ui.add_space(4.0);
         match self.tab {
             Tab::Elements => self.elements(ui),
             Tab::Console => self.console(ui),

@@ -14,6 +14,10 @@ pub struct Bookmarks {
 }
 
 pub fn data_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = crate::profiles::data_override() {
+        return Some(dir);
+    }
     if cfg!(windows) {
         return std::env::var_os("APPDATA").map(|base| PathBuf::from(base).join("Mimir"));
     }

@@ -41,8 +41,11 @@ impl Panel {
     pub fn show(&mut self, ui: &mut egui::Ui, id: u64, state: &SshState) -> Option<PanelAction> {
         let mut action = None;
         let conn = state.conn();
-        egui::Panel::top(egui::Id::unique(("mimir-ssh-bar", id))).show(ui, |ui| {
+        let pal = crate::toolstyle::pal(ui);
+        egui::Panel::top(egui::Id::unique(("mimir-ssh-bar", id))).frame(crate::toolstyle::bar_frame(&pal)).show(ui, |ui| {
+            crate::toolstyle::apply(ui, &pal);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if ui.add_enabled(conn.is_some(), egui::Button::new("Open Files")).on_hover_text("Open a file transfer tab on this connection").clicked() {
                     action = Some(PanelAction::OpenFiles);
                 }
@@ -57,7 +60,7 @@ impl Panel {
                 let notes = state.notes.lock().map(|notes| notes.clone()).unwrap_or_default();
                 if let Some(note) = notes.last() {
                     ui.separator();
-                    ui.label(RichText::new(note.as_str()).small().color(ui.visuals().warn_fg_color));
+                    ui.label(RichText::new(note.as_str()).small().color(pal.danger));
                 }
             });
             match self.page {

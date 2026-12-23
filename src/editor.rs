@@ -763,10 +763,12 @@ impl Editor {
     pub fn show(&mut self, ui: &mut egui::Ui, prefs: &Prefs) {
         self.tab = prefs.tab_width.max(1);
         self.check_disk();
+        let pal = crate::toolstyle::pal(ui);
         if self.changed_on_disk {
             let mut reload = false;
             let mut keep = false;
-            Panel::top(egui::Id::unique(("mimir-editor-disk", self.id))).show(ui, |ui| {
+            Panel::top(egui::Id::unique(("mimir-editor-disk", self.id))).frame(crate::toolstyle::bar_frame(&pal).fill(crate::settingsui::shade(pal.side, pal.accent, 0.14))).show(ui, |ui| {
+                crate::toolstyle::apply(ui, &pal);
                 ui.horizontal(|ui| {
                     let exists = self.path.as_ref().is_some_and(|path| path.exists());
                     if exists {
@@ -814,7 +816,8 @@ impl Editor {
         );
         let status = if self.view.recording.is_some() { format!("Recording macro    {status}") } else { status };
         let mut chosen_language = None;
-        Panel::bottom(egui::Id::unique(("mimir-editor-status", self.id))).show(ui, |ui| {
+        Panel::bottom(egui::Id::unique(("mimir-editor-status", self.id))).frame(crate::toolstyle::bar_frame(&pal).inner_margin(egui::Margin::symmetric(8, 3))).show(ui, |ui| {
+            crate::toolstyle::apply(ui, &pal);
             ui.horizontal(|ui| {
                 ui.menu_button(RichText::new(self.view.language.name).small(), |ui| {
                     if ui.button("Normal text").clicked() {
@@ -832,7 +835,7 @@ impl Editor {
                         });
                     }
                 });
-                ui.label(RichText::new(status).small());
+                ui.label(RichText::new(status).small().color(pal.muted));
                 let mut reopen = None;
                 let mut convert = None;
                 ui.menu_button(RichText::new(self.encoding).small(), |ui| {
@@ -886,7 +889,8 @@ impl Editor {
             let mut replace_all = false;
             let mut count = false;
             let before = self.query.clone();
-            Panel::top(egui::Id::unique(("mimir-editor-find", self.id))).show(ui, |ui| {
+            Panel::top(egui::Id::unique(("mimir-editor-find", self.id))).frame(crate::toolstyle::bar_frame(&pal)).show(ui, |ui| {
+                crate::toolstyle::apply(ui, &pal);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Find");
                     let field = ui.add(egui::TextEdit::singleline(&mut self.query.text).desired_width(220.0).hint_text(if self.query.regex { "Regular expression" } else { "Text" }));

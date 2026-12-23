@@ -450,7 +450,7 @@ fn lists_card(ui: &mut egui::Ui, pal: &Pal) {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (index, entries) in &by_group {
                 let (key, label) = GROUPS[*index];
-                let open_id = egui::Id::new(("mimir-blocker-group", key));
+                let open_id = egui::Id::unique(("mimir-blocker-group", key));
                 let mut open = ui.data_mut(|data| data.get_temp::<bool>(open_id)).unwrap_or(key == "default");
                 let on = entries.iter().filter(|list| selection.get(&list.key).copied().unwrap_or(list.on)).count();
                 let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), egui::Sense::click());
@@ -668,7 +668,7 @@ fn options_card(ui: &mut egui::Ui, pal: &Pal) {
         return;
     };
     let auto_update = state.lists.as_ref().map(|lists| lists.auto_update).or_else(|| options.get("autoUpdate").and_then(Value::as_bool)).unwrap_or(true);
-    let mut media_size = std::mem::take(&mut state.media_size);
+    let media_size = std::mem::take(&mut state.media_size);
     drop(state);
     let mut changes: Vec<(String, Value)> = Vec::new();
     settingsui::card(ui, pal, "Options", None, |ui| {

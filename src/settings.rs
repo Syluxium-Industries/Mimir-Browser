@@ -83,7 +83,7 @@ impl Default for Settings {
         Self {
             home: "https://duckduckgo.com/".into(),
             startup: Startup::Home,
-            new_tab: NewTab::Home,
+            new_tab: NewTab::Blank,
             engine: "DuckDuckGo".into(),
             custom_search: String::new(),
             theme: Theme::System,
@@ -125,6 +125,10 @@ impl Default for Settings {
 }
 
 pub fn config_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = crate::profiles::config_override() {
+        return Some(dir);
+    }
     if cfg!(windows) {
         return std::env::var_os("APPDATA").map(|base| PathBuf::from(base).join("Mimir"));
     }

@@ -190,6 +190,14 @@ pub fn dismiss() {
     with(|state| state.dropdown = None);
 }
 
+pub fn dismiss_tab(tab: &str) {
+    with(|state| {
+        if state.dropdown.as_ref().is_some_and(|dropdown| dropdown.tab.as_deref() == Some(tab)) {
+            state.dropdown = None;
+        }
+    });
+}
+
 fn send_fill(targets: Vec<String>, username: String, password: String) {
     with(|state| {
         for token in targets {

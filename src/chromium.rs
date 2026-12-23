@@ -286,9 +286,12 @@ wrap_display_handler! {
     }
 
     impl DisplayHandler {
-        fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut cef::Frame>, url: Option<&CefString>) {
+        fn on_address_change(&self, browser: Option<&mut Browser>, frame: Option<&mut cef::Frame>, url: Option<&CefString>) {
             let main = frame.map(|frame| frame.is_main() != 0).unwrap_or(true);
             if main {
+                if let Some(browser) = browser {
+                    crate::autofill::dismiss_tab(&crate::ubo::cef::tab_key(browser));
+                }
                 let parsed = url.and_then(|url| Url::parse(&url.to_string()).ok());
                 if let Some(address) = &parsed {
                     crate::history::visit(address, None);
@@ -425,13 +428,22 @@ wrap_find_handler! {
     impl FindHandler {
         fn on_find_result(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _identifier: ::std::os::raw::c_int,
             count: ::std::os::raw::c_int,
-            _selection_rect: Option<&Rect>,
+            selection_rect: Option<&Rect>,
             active_match_ordinal: ::std::os::raw::c_int,
-            _final_update: ::std::os::raw::c_int,
+            final_update: ::std::os::raw::c_int,
         ) {
+            if let (true, Some(rect), Some(frame)) = (final_update != 0 && active_match_ordinal > 0, selection_rect, browser.and_then(|browser| browser.main_frame())) {
+                if rect.width > 0 || rect.height > 0 {
+                    let script = format!(
+                        "(function(x,y,w,h,s){{var z=devicePixelRatio/s;x/=z;y/=z;w/=z;h/=z;var dx=(x<0||x+w>innerWidth)?x-innerWidth/3:0;var dy=(y<0||y+h>innerHeight)?y-innerHeight/3:0;if(dx||dy)scrollBy(dx,dy);}})({},{},{},{},{})",
+                        rect.x, rect.y, rect.width, rect.height, self.handlers.shared.scale.get()
+                    );
+                    frame.execute_java_script(Some(&script.as_str().into()), None, 0);
+                }
+            }
             self.handlers.shared.find.set(Some((active_match_ordinal.max(0) as usize, count.max(0) as usize)));
             (self.handlers.shared.redraw)();
         }
@@ -1173,6 +1185,19 @@ impl Page {
     pub fn wheel(&self, x: f32, y: f32, dx: f64, dy: f64, modifiers: u32) {
         if let Some(host) = self.host() {
             host.send_mouse_wheel_event(Some(&self.mouse(x, y, modifiers)), dx as i32, dy as i32);
+        }
+    }
+
+    pub fn type_text(&self, text: &str) {
+        let Some(host) = self.host() else {
+            return;
+        };
+        for c in text.chars() {
+            let (code, unit) = if c == '\n' { (13, 13u16) } else { (c.to_ascii_uppercase() as i32, c as u16) };
+            let base = KeyEvent { size: std::mem::size_of::<sys::cef_key_event_t>(), type_: KeyEventType::RAWKEYDOWN, windows_key_code: code, ..Default::default() };
+            host.send_key_event(Some(&base));
+            host.send_key_event(Some(&KeyEvent { type_: KeyEventType::CHAR, character: unit, unmodified_character: unit, windows_key_code: unit as i32, ..base.clone() }));
+            host.send_key_event(Some(&KeyEvent { type_: KeyEventType::KEYUP, ..base.clone() }));
         }
     }
 

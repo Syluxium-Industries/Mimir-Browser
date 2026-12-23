@@ -21,6 +21,7 @@ use winit::window::{CursorIcon, Window};
 use crate::chromium::{self, Page};
 use crate::editor::Editor;
 use crate::engine::{self, SiteEngines};
+use crate::desktop::Desktop;
 use crate::files::Files;
 use crate::remote::Profile;
 use crate::sitetheme::{self, Look, SiteTheme, SiteThemes};
@@ -34,6 +35,7 @@ pub enum Content {
     Settings,
     Terminal(Box<Terminal>),
     Files(Box<Files>),
+    Desktop(Box<Desktop>),
     Internal(Internal),
 }
 
@@ -2063,6 +2065,20 @@ impl Browser {
         self.add_tool(Content::Files(Box::new(files)));
     }
 
+    pub fn open_desktop(&self, profile: Option<Profile>, password: Option<String>) {
+        let desktop = Desktop::new(self.next_id(), profile, password);
+        self.add_tool(Content::Desktop(Box::new(desktop)));
+    }
+
+    pub fn active_desktop(&self) -> Option<RefMut<'_, Desktop>> {
+        let index = self.active.get();
+        RefMut::filter_map(self.tabs.borrow_mut(), |tabs| match tabs.get_mut(index).map(|tab| &mut tab.content) {
+            Some(Content::Desktop(desktop)) => Some(desktop.as_mut()),
+            _ => None,
+        })
+        .ok()
+    }
+
     pub fn active_terminal(&self) -> Option<RefMut<'_, Terminal>> {
         let index = self.active.get();
         RefMut::filter_map(self.tabs.borrow_mut(), |tabs| match tabs.get_mut(index).map(|tab| &mut tab.content) {
@@ -2085,6 +2101,7 @@ impl Browser {
         match self.tabs.borrow().get(self.active.get()).map(|tab| &tab.content) {
             Some(Content::Terminal(terminal)) => Some(terminal.address()),
             Some(Content::Files(files)) => Some(files.address()),
+            Some(Content::Desktop(desktop)) => Some(desktop.address()),
             _ => None,
         }
     }
@@ -2116,6 +2133,7 @@ impl Browser {
                     files.poll();
                     opens.extend(files.take_opens());
                 },
+                Content::Desktop(desktop) => desktop.poll(ctx),
                 _ => {},
             }
         }
@@ -2586,6 +2604,7 @@ impl Browser {
                 Content::Downloads => TabInfo { label: "Downloads".into(), loading: false, chromium: false },
                 Content::Terminal(terminal) => TabInfo { label: terminal.label(), loading: false, chromium: false },
                 Content::Files(files) => TabInfo { label: files.label(), loading: false, chromium: false },
+                Content::Desktop(desktop) => TabInfo { label: desktop.label(), loading: false, chromium: false },
             })
             .collect()
     }
@@ -2709,6 +2728,7 @@ impl WebViewDelegate for Browser {
             return;
         }
         crate::ubo::tab_updated(&servo_key(webview.id()), Some(url.as_str()), None, None);
+        crate::autofill::dismiss_tab(&servo_key(webview.id()));
         crate::history::visit(&url, None);
         self.apply_servo_look(&webview);
         let wanted = crate::zoom::get(&url);
@@ -3110,7 +3130,14 @@ pub fn address_to_url(text: &str, search: &str) -> Option<Url> {
         }
     }
     if !text.contains(char::is_whitespace) && (text.contains('.') || text.starts_with("localhost")) {
-        if let Ok(url) = Url::parse(&format!("https://{text}")) {
+        let host = text.split(['/', '?', '#']).next().unwrap_or_default();
+        let bare = host.rsplit_once(':').filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit())).map(|(name, _)| name).unwrap_or(host);
+        let local = bare == "localhost"
+            || bare.ends_with(".localhost")
+            || bare.ends_with(".local")
+            || bare.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback() || ip.is_private() || ip.is_link_local());
+        let scheme = if local { "http" } else { "https" };
+        if let Ok(url) = Url::parse(&format!("{scheme}://{text}")) {
             return Some(url);
         }
     }

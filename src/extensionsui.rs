@@ -86,7 +86,8 @@ fn search_card(ui: &mut egui::Ui, pal: &Pal, busy: bool) -> Option<String> {
     settingsui::card(ui, pal, "Find extensions", Some("Search the Chrome Web Store and Firefox Add-ons together. Either kind works in Mimir."), |ui| {
         let mut go = false;
         ui.horizontal(|ui| {
-            let field = ui.add_sized([(ui.available_width() - 110.0).max(160.0), 34.0], egui::TextEdit::singleline(&mut search.query).hint_text("Search for extensions, for example: dark mode, password, ad blocker"));
+            let width = (ui.available_width() - 110.0).max(180.0);
+            let field = settingsui::search_box(ui, pal, &mut search.query, "Search for extensions, for example: dark mode, password, ad blocker", width);
             if search.focus {
                 field.request_focus();
                 search.focus = false;
@@ -119,13 +120,12 @@ fn search_card(ui: &mut egui::Ui, pal: &Pal, busy: bool) -> Option<String> {
             }
             return;
         }
-        ui.horizontal(|ui| {
+        {
             let chrome = search.results.iter().filter(|found| found.store == crate::extensions::search::Store::Chrome).count();
             let firefox = search.results.len() - chrome;
-            ui.selectable_value(&mut search.store, 0, format!("All ({})", search.results.len()));
-            ui.selectable_value(&mut search.store, 1, format!("Chrome Web Store ({chrome})"));
-            ui.selectable_value(&mut search.store, 2, format!("Firefox Add-ons ({firefox})"));
-        });
+            let labels = [format!("All  {}", search.results.len()), format!("Chrome Web Store  {chrome}"), format!("Firefox Add-ons  {firefox}")];
+            settingsui::segmented(ui, pal, &mut search.store, &[(0, labels[0].as_str()), (1, labels[1].as_str()), (2, labels[2].as_str())]);
+        }
         let wanted = search.store;
         let mut first = true;
         for found in search.results.iter().filter(|found| match wanted {
@@ -139,13 +139,13 @@ fn search_card(ui: &mut egui::Ui, pal: &Pal, busy: bool) -> Option<String> {
             }
             first = false;
             ui.horizontal(|ui| {
-                let (icon_rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), egui::Sense::hover());
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), egui::Sense::hover());
                 match remote_icon(ui.ctx(), &found.icon) {
                     Some(texture) => {
                         ui.painter().image(texture.id(), icon_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
                     },
                     None => {
-                        ui.painter().rect_filled(icon_rect, CornerRadius::same(8), pal.tile);
+                        settingsui::letter_tile(ui.painter(), pal, icon_rect, &found.name, 11.0);
                     },
                 }
                 let text_width = (ui.available_width() - 110.0).max(160.0);
@@ -207,7 +207,7 @@ fn looks_like_link(text: &str) -> bool {
     text.contains("://") || text.starts_with("chromewebstore.") || text.starts_with("addons.mozilla.org") || text.starts_with("microsoftedge.") || text.starts_with("addons.opera.com") || (text.len() == 32 && text.bytes().all(|byte| (b'a'..=b'p').contains(&byte)))
 }
 
-fn bubble_results(ui: &mut egui::Ui, typed: &str, busy: bool) -> Option<String> {
+fn bubble_results(ui: &mut egui::Ui, pal: &Pal, typed: &str, busy: bool) -> Option<String> {
     let (running, searched, results, problems) = {
         let slot = SEARCH.lock().unwrap();
         match slot.as_ref() {
@@ -219,56 +219,65 @@ fn bubble_results(ui: &mut egui::Ui, typed: &str, busy: bool) -> Option<String> 
         return None;
     }
     let mut install = None;
-    ui.add_space(2.0);
+    ui.add_space(4.0);
     if running {
         ui.horizontal(|ui| {
+            ui.add_space(4.0);
             ui.spinner();
-            ui.label(RichText::new("Searching both stores…").small());
+            ui.label(RichText::new("Searching both stores…").size(12.5).color(pal.soft));
         });
         return None;
     }
     for problem in &problems {
-        ui.label(RichText::new(format!("Could not search {problem}")).small().color(Color32::from_rgb(0xE0, 0x55, 0x45)));
+        ui.label(settingsui::danger_text(pal, &format!("Could not search {problem}")));
     }
     if results.is_empty() {
-        ui.label(RichText::new("Nothing found.").small().weak());
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Nothing found.").size(12.5).color(pal.muted));
+        });
         return None;
     }
     let installed: Vec<String> = crate::extensions::list().iter().map(|ext| ext.id.clone()).collect();
     egui::ScrollArea::vertical().id_salt("mimir-bubble-results").max_height(300.0).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
         for found in results.iter().take(20) {
-            ui.horizontal(|ui| {
-                let (icon_rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
-                match remote_icon(ui.ctx(), &found.icon) {
-                    Some(texture) => {
-                        ui.painter().image(texture.id(), icon_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                    },
-                    None => {
-                        ui.painter().rect_filled(icon_rect, 4.0, ui.style().visuals.faint_bg_color);
-                    },
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if installed.iter().any(|id| *id == found.id) {
-                        ui.label(RichText::new("Installed").small().weak());
-                    } else if ui.add_enabled(!busy, egui::Button::new("Install")).clicked() {
-                        install = Some(found.link.clone());
-                    }
-                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.add(egui::Label::new(RichText::new(&found.name)).truncate());
-                        let mut facts = vec![if found.store == crate::extensions::search::Store::Chrome { "Chrome".to_string() } else { "Firefox".to_string() }];
-                        if found.users > 0 {
-                            facts.push(format!("{} users", short_count(found.users)));
-                        }
-                        if found.ratings > 0 {
-                            facts.push(format!("rated {:.1}", found.rating));
-                        }
-                        ui.add(egui::Label::new(RichText::new(facts.join(" · ")).small().weak()).truncate());
-                    })
-                    .response
-                    .on_hover_text(&found.summary);
-                });
-            });
+            let (row_rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), egui::Sense::hover());
+            if ui.rect_contains_pointer(row_rect) {
+                ui.painter().rect_filled(row_rect, CornerRadius::same(10), pal.hover);
+            }
+            let icon_rect = egui::Rect::from_center_size(egui::pos2(row_rect.min.x + 20.0, row_rect.center().y), vec2(26.0, 26.0));
+            match remote_icon(ui.ctx(), &found.icon) {
+                Some(texture) => {
+                    ui.painter().image(texture.id(), icon_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                },
+                None => settingsui::letter_tile(ui.painter(), pal, icon_rect, &found.name, 7.0),
+            }
+            let button_rect = egui::Rect::from_min_max(egui::pos2(row_rect.max.x - 86.0, row_rect.min.y), egui::pos2(row_rect.max.x - 4.0, row_rect.max.y));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(button_rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            if installed.iter().any(|id| *id == found.id) {
+                settingsui::badge(&mut child, pal, "Installed");
+            } else if settingsui::tool_button(&mut child, pal, None, "Install", false, !busy).clicked() {
+                install = Some(found.link.clone());
+            }
+            let text_left = icon_rect.max.x + 12.0;
+            let text_width = button_rect.min.x - text_left - 8.0;
+            let mut facts = vec![if found.store == crate::extensions::search::Store::Chrome { "Chrome".to_string() } else { "Firefox".to_string() }];
+            if found.users > 0 {
+                facts.push(format!("{} users", short_count(found.users)));
+            }
+            if found.ratings > 0 {
+                facts.push(format!("rated {:.1}", found.rating));
+            }
+            for (text, font, color, dy) in [(found.name.clone(), egui::FontId::proportional(14.0), pal.text, -8.5), (facts.join(" · "), egui::FontId::proportional(12.0), pal.muted, 9.5)] {
+                let mut job = egui::text::LayoutJob::single_section(text, egui::TextFormat::simple(font, color));
+                job.wrap = egui::text::TextWrapping { max_width: text_width.max(20.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                let galley = ui.painter().layout_job(job);
+                ui.painter().galley(egui::pos2(text_left, row_rect.center().y + dy - galley.size().y / 2.0), galley, color);
+            }
+            if !found.summary.is_empty() {
+                row.on_hover_text(&found.summary);
+            }
         }
     });
     install
@@ -467,6 +476,16 @@ fn parse_color(text: &str) -> Option<Color32> {
     }
 }
 
+fn round_hover(ui: &egui::Ui, rect: egui::Rect, response: &egui::Response, open: bool) {
+    let hover = ui.ctx().animate_bool_with_time(response.id.with("hover"), response.hovered() || open, 0.08);
+    let fill = ui.style().visuals.widgets.hovered.weak_bg_fill;
+    if response.is_pointer_button_down_on() {
+        ui.painter().circle_filled(rect.center(), rect.height() / 2.0, ui.style().visuals.widgets.active.weak_bg_fill);
+    } else if hover > 0.0 {
+        ui.painter().circle_filled(rect.center(), rect.height() / 2.0, fill.gamma_multiply(hover));
+    }
+}
+
 pub enum ButtonEvent {
     Manage,
     Click(String, egui::Rect),
@@ -483,7 +502,7 @@ pub fn toolbar(ui: &mut egui::Ui, tab_key: Option<&str>) -> Vec<ButtonEvent> {
     let _ = CTX.set(ui.ctx().clone());
     let mut events = Vec::new();
     for host in take_clicks() {
-        let rect = button_rect(&host).unwrap_or(egui::Rect::from_min_size(egui::pos2(ui.max_rect().right() - 30.0, ui.max_rect().top()), vec2(28.0, 26.0)));
+        let rect = button_rect(&host).unwrap_or(egui::Rect::from_min_size(egui::pos2(ui.max_rect().right() - 36.0, ui.max_rect().top()), vec2(34.0, 34.0)));
         events.push(ButtonEvent::Click(host, rect));
     }
     let tab = tab_key.and_then(crate::extensions::tab_id);
@@ -494,11 +513,9 @@ pub fn toolbar(ui: &mut egui::Ui, tab_key: Option<&str>) -> Vec<ButtonEvent> {
         let title = tab.and_then(|tab| action.title.get(&tab).cloned()).or(action.title_all.clone()).unwrap_or_else(|| ext.name.clone());
         let badge = tab.and_then(|tab| action.badge.get(&tab).cloned()).unwrap_or(action.badge_all.clone());
         let disabled = action.disabled_all || tab.is_some_and(|tab| action.disabled.contains(&tab));
-        let (rect, response) = ui.allocate_exact_size(vec2(28.0, 26.0), egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(vec2(34.0, 34.0), egui::Sense::click());
         let response = response.on_hover_text(&title);
-        if response.hovered() || response.is_pointer_button_down_on() {
-            ui.painter().rect_filled(rect, 5.0, ui.style().visuals.widgets.hovered.weak_bg_fill);
-        }
+        round_hover(ui, rect, &response, false);
         let image_rect = egui::Rect::from_center_size(rect.center(), vec2(18.0, 18.0));
         match icon_texture(ui.ctx(), &ext, icon.as_deref()) {
             Some(texture) => {
@@ -507,8 +524,8 @@ pub fn toolbar(ui: &mut egui::Ui, tab_key: Option<&str>) -> Vec<ButtonEvent> {
             },
             None => {
                 let letter = ext.name.chars().next().unwrap_or('?').to_uppercase().to_string();
-                ui.painter().rect_filled(image_rect, 4.0, ui.style().visuals.selection.bg_fill);
-                ui.painter().text(image_rect.center(), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(12.0), Color32::WHITE);
+                ui.painter().rect_filled(image_rect, 5.0, ui.style().visuals.selection.bg_fill);
+                ui.painter().text(image_rect.center(), egui::Align2::CENTER_CENTER, letter, settingsui::bold_font(11.0), ui.style().visuals.selection.stroke.color);
             },
         }
         if !badge.is_empty() {
@@ -517,8 +534,8 @@ pub fn toolbar(ui: &mut egui::Ui, tab_key: Option<&str>) -> Vec<ButtonEvent> {
             let font = egui::FontId::proportional(9.0);
             let galley = ui.painter().layout_no_wrap(badge.chars().take(4).collect(), font, ink);
             let width = (galley.size().x + 6.0).max(12.0);
-            let badge_rect = egui::Rect::from_min_size(egui::pos2(rect.right() - width - 1.0, rect.bottom() - 12.0), vec2(width, 11.0));
-            ui.painter().rect_filled(badge_rect, 3.0, fill);
+            let badge_rect = egui::Rect::from_min_size(egui::pos2(rect.right() - width - 3.0, rect.bottom() - 15.0), vec2(width, 11.0));
+            ui.painter().rect_filled(badge_rect, 5.5, fill);
             ui.painter().galley(badge_rect.center() - galley.size() / 2.0, galley, ink);
         }
         RECTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(ext.host.clone(), rect);
@@ -553,92 +570,126 @@ fn draw_puzzle(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
     painter.add(egui::Shape::line(points, stroke));
 }
 
-fn puzzle_button(ui: &mut egui::Ui, events: &mut Vec<ButtonEvent>) {
-    let (rect, response) = ui.allocate_exact_size(vec2(28.0, 26.0), egui::Sense::click());
-    let response = response.on_hover_text("Extensions");
-    if response.hovered() || response.is_pointer_button_down_on() {
-        ui.painter().rect_filled(rect, 5.0, ui.style().visuals.widgets.hovered.weak_bg_fill);
+fn paint_pin(painter: &egui::Painter, center: egui::Pos2, color: Color32, filled: bool) {
+    let head = egui::Rect::from_center_size(center + vec2(0.0, -3.0), vec2(8.0, 7.0));
+    if filled {
+        painter.rect_filled(head, CornerRadius::same(2), color);
+    } else {
+        painter.rect_stroke(head, CornerRadius::same(2), Stroke::new(1.5, color), egui::StrokeKind::Middle);
     }
+    painter.line_segment([center + vec2(-5.5, 1.0), center + vec2(5.5, 1.0)], Stroke::new(1.6, color));
+    painter.line_segment([center + vec2(0.0, 1.0), center + vec2(0.0, 7.5)], Stroke::new(1.6, color));
+}
+
+fn bubble_frame(pal: &Pal) -> egui::Frame {
+    egui::Frame::new()
+        .fill(pal.card)
+        .stroke(Stroke::new(1.0, pal.tile_stroke))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(egui::Margin::same(12))
+        .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(if pal.dark { 110 } else { 40 }) })
+}
+
+fn puzzle_button(ui: &mut egui::Ui, events: &mut Vec<ButtonEvent>) {
+    let (rect, response) = ui.allocate_exact_size(vec2(34.0, 34.0), egui::Sense::click());
+    let response = response.on_hover_text("Extensions");
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+    round_hover(ui, rect, &response, open);
     draw_puzzle(ui.painter(), rect.center(), ui.style().visuals.text_color());
     let all = crate::extensions::list();
-    egui::Popup::menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        ui.set_min_width(330.0);
-        ui.set_max_width(330.0);
-        ui.label(RichText::new("Extensions").strong().size(15.0));
-        ui.add_space(4.0);
+    let pal = settingsui::pal(ui);
+    egui::Popup::menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).frame(bubble_frame(&pal)).show(|ui| {
+        settingsui::style_page(ui, &pal);
+        ui.set_min_width(344.0);
+        ui.set_max_width(344.0);
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.label(settingsui::bold("Extensions", 16.0).color(pal.text));
+            if !all.is_empty() {
+                ui.label(RichText::new(all.len().to_string()).size(13.0).color(pal.muted));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if settingsui::icon_button_sized(ui, &pal, settingsui::Icon::Gear, "Manage extensions", 30.0, false).clicked() {
+                    events.push(ButtonEvent::Manage);
+                    ui.close();
+                }
+            });
+        });
+        ui.add_space(6.0);
         if all.is_empty() {
-            ui.label(RichText::new("No extensions yet. Paste a store link below to add one.").weak());
-        }
-        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-            for ext in &all {
-                let row = ui.horizontal(|ui| {
-                    let (icon_rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
-                    match icon_texture(ui.ctx(), ext, None) {
-                        Some(texture) => {
-                            ui.painter().image(texture.id(), icon_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), if ext.enabled { Color32::WHITE } else { Color32::from_white_alpha(110) });
-                        },
-                        None => {
-                            ui.painter().rect_filled(icon_rect, 4.0, ui.style().visuals.selection.bg_fill);
-                        },
-                    }
-                    let text = ui.style().visuals.text_color();
-                    let weak = ui.style().visuals.weak_text_color();
-                    let hover = ui.style().visuals.widgets.hovered.weak_bg_fill;
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (more_rect, more) = ui.allocate_exact_size(vec2(24.0, 22.0), egui::Sense::click());
-                        if more.hovered() {
-                            ui.painter().rect_filled(more_rect, 4.0, hover);
-                        }
-                        for offset in [-4.5, 0.0, 4.5] {
-                            ui.painter().circle_filled(more_rect.center() + vec2(0.0, offset), 1.5, text);
-                        }
-                        if more.on_hover_text("More").clicked() {
-                            toggle_expanded(&ext.host);
-                        }
-                        let (pin_rect, pin) = ui.allocate_exact_size(vec2(24.0, 22.0), egui::Sense::click());
-                        if pin.hovered() {
-                            ui.painter().rect_filled(pin_rect, 4.0, hover);
-                        }
-                        let c = pin_rect.center();
-                        let color = if ext.pinned { ui.style().visuals.selection.bg_fill } else { weak };
-                        ui.painter().circle_filled(c + vec2(0.0, -3.0), 3.6, color);
-                        ui.painter().line_segment([c + vec2(0.0, 0.0), c + vec2(0.0, 7.0)], Stroke::new(1.6, color));
-                        ui.painter().line_segment([c + vec2(-4.0, 1.0), c + vec2(4.0, 1.0)], Stroke::new(1.6, color));
-                        let pin = pin.on_hover_text(if ext.pinned { "Unpin from the toolbar" } else { "Pin to the toolbar" });
-                        if pin.clicked() {
-                            crate::extensions::set_pinned(&ext.host, !ext.pinned);
-                        }
-                        let name = if ext.enabled { RichText::new(&ext.name) } else { RichText::new(format!("{} (off)", ext.name)).weak() };
-                        let label = ui.allocate_ui_with_layout(vec2(ui.available_width(), 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(name).truncate().sense(egui::Sense::click()))
-                        }).inner.on_hover_text(if ext.enabled { "Open" } else { "Turned off" });
-                        if label.hovered() && ext.enabled {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if label.clicked() && ext.enabled {
-                            events.push(ButtonEvent::Click(ext.host.clone(), response.rect));
-                            ui.close();
-                        }
-                    });
+            egui::Frame::new().fill(pal.tile).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    settingsui::icon(ui, settingsui::Icon::Puzzle, 22.0, pal.accent_ink);
+                    ui.add(egui::Label::new(RichText::new("No extensions yet. Search the stores or paste a store link below.").size(13.0).color(pal.soft)).wrap());
                 });
-                let row_rect = row.response.rect;
+            });
+        }
+        egui::ScrollArea::vertical().id_salt("mimir-bubble-list").max_height(330.0).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for ext in &all {
+                let (row_rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), egui::Sense::click());
+                let expanded_now = EXPANDED.lock().unwrap().as_deref() == Some(ext.host.as_str());
+                let hovered = ui.rect_contains_pointer(row_rect);
+                if hovered || expanded_now {
+                    ui.painter().rect_filled(row_rect, CornerRadius::same(10), pal.hover);
+                }
+                let icon_rect = egui::Rect::from_center_size(egui::pos2(row_rect.min.x + 20.0, row_rect.center().y), vec2(22.0, 22.0));
+                match icon_texture(ui.ctx(), ext, None) {
+                    Some(texture) => {
+                        ui.painter().image(texture.id(), icon_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), if ext.enabled { Color32::WHITE } else { Color32::from_white_alpha(110) });
+                    },
+                    None => settingsui::letter_tile(ui.painter(), &pal, icon_rect, &ext.name, 6.0),
+                }
+                let more_rect = egui::Rect::from_center_size(egui::pos2(row_rect.max.x - 20.0, row_rect.center().y), vec2(30.0, 30.0));
+                let pin_rect = more_rect.translate(vec2(-34.0, 0.0));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pin_rect.union(more_rect)).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                child.spacing_mut().item_spacing.x = 4.0;
+                let (pin_at, pin) = child.allocate_exact_size(vec2(30.0, 30.0), egui::Sense::click());
+                if pin.hovered() {
+                    child.painter().rect_filled(pin_at, CornerRadius::same(9), settingsui::shade(pal.tile, pal.chosen, 0.6));
+                }
+                paint_pin(child.painter(), pin_at.center(), if ext.pinned { pal.accent_ink } else if pin.hovered() { pal.text } else { pal.muted }, ext.pinned);
+                let pin = pin.on_hover_text(if ext.pinned { "Unpin from the toolbar" } else { "Pin to the toolbar" });
+                if pin.clicked() {
+                    crate::extensions::set_pinned(&ext.host, !ext.pinned);
+                }
+                if settingsui::icon_button_sized(&mut child, &pal, settingsui::Icon::Dots, "More", 30.0, false).clicked() {
+                    toggle_expanded(&ext.host);
+                }
+                let name_color = if ext.enabled { pal.text } else { pal.muted };
+                let name = if ext.enabled { ext.name.clone() } else { format!("{} (off)", ext.name) };
+                let mut job = egui::text::LayoutJob::single_section(name, egui::TextFormat::simple(egui::FontId::proportional(14.0), name_color));
+                job.wrap = egui::text::TextWrapping { max_width: pin_rect.min.x - icon_rect.max.x - 18.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                let galley = ui.painter().layout_job(job);
+                ui.painter().galley(egui::pos2(icon_rect.max.x + 12.0, row_rect.center().y - galley.size().y / 2.0), galley, name_color);
+                let row = row.on_hover_text(if ext.enabled { "Open" } else { "Turned off" });
+                if row.hovered() && ext.enabled {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if row.clicked() && ext.enabled {
+                    events.push(ButtonEvent::Click(ext.host.clone(), response.rect));
+                    ui.close();
+                }
                 let right_clicked = ui.input(|input| input.pointer.secondary_clicked() && input.pointer.interact_pos().is_some_and(|pos| row_rect.contains(pos)));
-                if right_clicked && EXPANDED.lock().unwrap().as_deref() != Some(ext.host.as_str()) {
+                if right_clicked && !expanded_now {
                     *EXPANDED.lock().unwrap() = Some(ext.host.clone());
                     *CONFIRM_REMOVE.lock().unwrap() = None;
                 }
                 if EXPANDED.lock().unwrap().as_deref() == Some(ext.host.as_str()) {
-                    egui::Frame::new().fill(ui.style().visuals.faint_bg_color).corner_radius(6).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                    egui::Frame::new().fill(pal.tile).stroke(Stroke::new(1.0, pal.tile_stroke)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
-                            if ext.options_page().is_some() && ui.add_enabled(ext.enabled, egui::Button::new("Options")).clicked() {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            if ext.options_page().is_some() && settingsui::tool_button(ui, &pal, Some(settingsui::Icon::Gear), "Options", false, ext.enabled).clicked() {
                                 events.push(ButtonEvent::Options(ext.host.clone()));
                                 *EXPANDED.lock().unwrap() = None;
                                 ui.close();
                             }
-                            if ui.button(if ext.pinned { "Unpin" } else { "Pin to Toolbar" }).clicked() {
+                            if settingsui::tool_button(ui, &pal, None, if ext.pinned { "Unpin" } else { "Pin to toolbar" }, false, true).clicked() {
                                 crate::extensions::set_pinned(&ext.host, !ext.pinned);
                             }
-                            if ui.button(if ext.enabled { "Turn Off" } else { "Turn On" }).clicked() {
+                            if settingsui::tool_button(ui, &pal, None, if ext.enabled { "Turn off" } else { "Turn on" }, false, true).clicked() {
                                 if ext.enabled {
                                     events.push(ButtonEvent::Disable(ext.host.clone()));
                                 } else {
@@ -647,42 +698,50 @@ fn puzzle_button(ui: &mut egui::Ui, events: &mut Vec<ButtonEvent>) {
                             }
                             let confirming = CONFIRM_REMOVE.lock().unwrap().as_deref() == Some(ext.host.as_str());
                             if confirming {
-                                if ui.add(egui::Button::new(RichText::new("Remove It").color(Color32::WHITE)).fill(Color32::from_rgb(0xC0, 0x39, 0x2B))).clicked() {
+                                if settingsui::danger_button(ui, &pal, "Remove it") {
                                     let _ = crate::extensions::remove(&ext.host);
                                     *CONFIRM_REMOVE.lock().unwrap() = None;
                                     *EXPANDED.lock().unwrap() = None;
                                 }
-                                if ui.button("Keep").clicked() {
+                                if settingsui::tool_button(ui, &pal, None, "Keep", false, true).clicked() {
                                     *CONFIRM_REMOVE.lock().unwrap() = None;
                                 }
-                            } else if ui.button("Remove…").clicked() {
+                            } else if settingsui::tool_button(ui, &pal, Some(settingsui::Icon::Trash), "Remove…", false, true).clicked() {
                                 *CONFIRM_REMOVE.lock().unwrap() = Some(ext.host.clone());
                             }
                         });
                         if CONFIRM_REMOVE.lock().unwrap().as_deref() == Some(ext.host.as_str()) {
-                            ui.label(RichText::new("This also deletes its saved data.").small().weak());
+                            ui.label(RichText::new("This also deletes its saved data.").size(12.5).color(pal.muted));
                         }
                     });
                 }
             }
         });
-        ui.separator();
+        ui.add_space(8.0);
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter().rect_filled(line, 0.0, pal.stroke);
+        ui.add_space(8.0);
         let mut slot = STATE.lock().unwrap();
         let state = slot.get_or_insert_with(State::default);
         let busy = state.busy.clone();
         let mut install = None;
-        ui.label(RichText::new("Add an extension").strong());
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            settingsui::section_label(ui, &pal, "Add an extension");
+        });
         let typed = state.link.trim().to_string();
         let is_link = looks_like_link(&typed);
         let mut search_now = false;
         ui.horizontal(|ui| {
-            let field = ui.add_sized([230.0, 26.0], egui::TextEdit::singleline(&mut state.link).hint_text("Search, or paste a store link"));
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let label = if is_link || typed.is_empty() { "Install" } else { "Search" };
+            let button_width = 86.0;
+            let field = settingsui::search_box(ui, &pal, &mut state.link, "Search, or paste a store link", ui.available_width() - button_width - 6.0);
             if field.changed() {
                 *LAST_EDIT.lock().unwrap() = Some(std::time::Instant::now());
             }
             let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            let label = if is_link || typed.is_empty() { "Install" } else { "Search" };
-            let pressed = ui.add_enabled(busy.is_none() && !typed.is_empty(), egui::Button::new(label)).clicked() || enter;
+            let pressed = settingsui::tool_button(ui, &pal, None, label, true, busy.is_none() && !typed.is_empty()).clicked() || enter;
             if pressed && !typed.is_empty() {
                 if is_link {
                     if busy.is_none() {
@@ -693,7 +752,10 @@ fn puzzle_button(ui: &mut egui::Ui, events: &mut Vec<ButtonEvent>) {
                 }
             }
         });
-        ui.label(RichText::new("Searches the Chrome Web Store and Firefox Add-ons").small().weak());
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Searches the Chrome Web Store and Firefox Add-ons").size(12.0).color(pal.muted));
+        });
         let due = LAST_EDIT.lock().unwrap().is_some_and(|when| when.elapsed() >= std::time::Duration::from_millis(650));
         if !is_link && typed.chars().count() >= 3 && (search_now || due) {
             *LAST_EDIT.lock().unwrap() = None;
@@ -710,32 +772,30 @@ fn puzzle_button(ui: &mut egui::Ui, events: &mut Vec<ButtonEvent>) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         }
         if !is_link && !typed.is_empty() {
-            if let Some(link) = bubble_results(ui, &typed, busy.is_some()) {
+            if let Some(link) = bubble_results(ui, &pal, &typed, busy.is_some()) {
                 install = Some(link);
             }
         }
         if let Some(text) = &busy {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new(text).small());
+                ui.label(RichText::new(text).size(12.5).color(pal.soft));
             });
         }
         if let Some((text, error)) = state.message.clone() {
-            let rich = if error { RichText::new(text).small().color(Color32::from_rgb(0xE0, 0x55, 0x45)) } else { RichText::new(text).small() };
+            let rich = if error { settingsui::danger_text(&pal, &text) } else { RichText::new(text).size(12.5).color(pal.soft) };
             ui.add(egui::Label::new(rich).wrap());
         }
         drop(slot);
         let mut pick = false;
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if ui.add_enabled(busy.is_none(), egui::Button::new("From File…")).clicked() {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if settingsui::tool_button(ui, &pal, Some(settingsui::Icon::File), "From file…", false, busy.is_none()).clicked() {
                 pick = true;
             }
-            if ui.button("Find Extensions…").clicked() {
+            if settingsui::tool_button(ui, &pal, Some(settingsui::Icon::Search), "Find extensions…", false, true).clicked() {
                 focus_search();
-                events.push(ButtonEvent::Manage);
-                ui.close();
-            }
-            if ui.button("Manage").clicked() {
                 events.push(ButtonEvent::Manage);
                 ui.close();
             }
@@ -784,66 +844,26 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal, open_options: &mut Option<String>) {
     let mut check = false;
     let mut install: Option<String> = None;
     drop(slot);
-    if let Some(link) = search_card(ui, pal, busy.is_some()) {
-        install_link(link);
-    }
     let mut slot = STATE.lock().unwrap();
     let state = slot.get_or_insert_with(State::default);
-    settingsui::card(ui, pal, "Add an extension", Some("Paste a link from the Chrome Web Store, Firefox Add-ons, Edge Add-ons or Opera Add-ons (Brave uses the Chrome Web Store), or choose a .crx, .xpi or .zip file. You can also drop a file onto this page."), |ui| {
-        ui.horizontal(|ui| {
-            let field = ui.add_sized([(ui.available_width() - 130.0).max(160.0), 34.0], egui::TextEdit::singleline(&mut state.link).hint_text("https://chromewebstore.google.com/detail/…"));
-            let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            if (settingsui::primary_button(ui, pal, "Install", busy.is_none() && !state.link.trim().is_empty()) || enter) && busy.is_none() && !state.link.trim().is_empty() {
-                install = Some(state.link.trim().to_string());
-            }
-        });
-        ui.horizontal(|ui| {
-            if settingsui::secondary_button(ui, pal, "Install from File…", busy.is_none()) {
-                pick = true;
-            }
-            if settingsui::secondary_button(ui, pal, "Load Unpacked Folder…", busy.is_none()) {
-                pick_dir = true;
-            }
-            if settingsui::secondary_button(ui, pal, "Check for Updates", busy.is_none()) {
-                check = true;
-            }
-        });
-        if let Some(text) = &busy {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(settingsui::small(pal, text.clone()));
-            });
-        }
-        if let Some((text, error)) = state.message.clone() {
-            ui.horizontal(|ui| {
-                let rich = if error { settingsui::danger_text(pal, &text) } else { settingsui::small(pal, text) };
-                ui.add(egui::Label::new(rich).wrap());
-                if ui.small_button("Dismiss").clicked() {
-                    state.message = None;
-                }
-            });
-        }
-    });
     let list = crate::extensions::list();
     let mut toggles: Vec<(String, bool)> = Vec::new();
     let mut remove: Option<String> = None;
+    if !list.is_empty() {
     settingsui::card(ui, pal, "Installed extensions", Some("Extensions run in both Servo and Chromium tabs. Turning one off stops it everywhere right away."), |ui| {
-        if list.is_empty() {
-            ui.label(settingsui::small(pal, "No extensions yet."));
-        }
         for (index, ext) in list.iter().enumerate() {
             if index > 0 {
                 let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
                 ui.painter().rect_filled(line, 0.0, pal.stroke);
             }
             ui.horizontal(|ui| {
-                let (icon_rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), egui::Sense::hover());
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), egui::Sense::hover());
                 match icon_texture(ui.ctx(), ext, None) {
                     Some(texture) => {
                         ui.painter().image(texture.id(), icon_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), if ext.enabled { Color32::WHITE } else { Color32::from_white_alpha(120) });
                     },
                     None => {
-                        ui.painter().rect_filled(icon_rect, CornerRadius::same(8), pal.tile);
+                        settingsui::letter_tile(ui.painter(), pal, icon_rect, &ext.name, 11.0);
                     },
                 }
                 let text_width = (ui.available_width() - 70.0).max(160.0);
@@ -875,19 +895,21 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal, open_options: &mut Option<String>) {
                     if !ext.warnings.is_empty() {
                         ui.add(egui::Label::new(settingsui::small(pal, format!("Notes: {}", ext.warnings.join("; ")))).wrap());
                     }
-                    ui.horizontal(|ui| {
-                        if ext.options_page().is_some() && ui.add_enabled(ext.enabled, egui::Button::new(RichText::new("Options").size(13.0)).corner_radius(CornerRadius::same(8))).clicked() {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        if ext.options_page().is_some() && settingsui::tool_button(ui, pal, Some(settingsui::Icon::Gear), "Options", false, ext.enabled).clicked() {
                             *open_options = Some(ext.host.clone());
                         }
                         if state.confirm_remove.as_deref() == Some(ext.host.as_str()) {
                             ui.label(settingsui::danger_text(pal, "Remove it and its saved data?"));
-                            if ui.add(egui::Button::new(RichText::new("Remove").size(13.0).color(Color32::WHITE)).fill(Color32::from_rgb(0xC0, 0x39, 0x2B)).corner_radius(CornerRadius::same(8))).clicked() {
+                            if settingsui::danger_button(ui, pal, "Remove") {
                                 remove = Some(ext.host.clone());
                             }
-                            if ui.add(egui::Button::new(RichText::new("Keep").size(13.0)).corner_radius(CornerRadius::same(8))).clicked() {
+                            if settingsui::tool_button(ui, pal, None, "Keep", false, true).clicked() {
                                 state.confirm_remove = None;
                             }
-                        } else if ui.add(egui::Button::new(RichText::new("Remove").size(13.0)).stroke(Stroke::new(1.0, pal.tile_stroke)).corner_radius(CornerRadius::same(8))).clicked() {
+                        } else if settingsui::tool_button(ui, pal, Some(settingsui::Icon::Trash), "Remove", false, true).clicked() {
                             state.confirm_remove = Some(ext.host.clone());
                         }
                     });
@@ -898,6 +920,49 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal, open_options: &mut Option<String>) {
                         toggles.push((ext.host.clone(), on));
                     }
                 });
+            });
+        }
+    });
+    }
+    drop(slot);
+    if let Some(link) = search_card(ui, pal, busy.is_some()) {
+        install_link(link);
+    }
+    let mut slot = STATE.lock().unwrap();
+    let state = slot.get_or_insert_with(State::default);
+    settingsui::card(ui, pal, "Add an extension", Some("Paste a link from the Chrome Web Store, Firefox Add-ons, Edge Add-ons or Opera Add-ons (Brave uses the Chrome Web Store), or choose a .crx, .xpi or .zip file. You can also drop a file onto this page."), |ui| {
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 120.0).max(180.0);
+            let field = settingsui::input(ui, pal, &mut state.link, width, "https://chromewebstore.google.com/detail/…");
+            let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if (settingsui::primary_button(ui, pal, "Install", busy.is_none() && !state.link.trim().is_empty()) || enter) && busy.is_none() && !state.link.trim().is_empty() {
+                install = Some(state.link.trim().to_string());
+            }
+        });
+        ui.horizontal(|ui| {
+            if settingsui::tool_button(ui, pal, Some(settingsui::Icon::File), "Install from file…", false, busy.is_none()).clicked() {
+                pick = true;
+            }
+            if settingsui::tool_button(ui, pal, Some(settingsui::Icon::Folder), "Load unpacked folder…", false, busy.is_none()).clicked() {
+                pick_dir = true;
+            }
+            if settingsui::tool_button(ui, pal, Some(settingsui::Icon::Refresh), "Check for updates", false, busy.is_none()).clicked() {
+                check = true;
+            }
+        });
+        if let Some(text) = &busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(settingsui::small(pal, text.clone()));
+            });
+        }
+        if let Some((text, error)) = state.message.clone() {
+            ui.horizontal(|ui| {
+                let rich = if error { settingsui::danger_text(pal, &text) } else { settingsui::small(pal, text) };
+                ui.add(egui::Label::new(rich).wrap());
+                if settingsui::icon_button_sized(ui, pal, settingsui::Icon::Close, "Dismiss", 26.0, false).clicked() {
+                    state.message = None;
+                }
             });
         }
     });

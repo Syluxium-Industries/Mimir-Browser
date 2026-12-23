@@ -51,6 +51,12 @@ Mimir checks for a new version once a day. When one is out, a small bubble offer
 - After you sign in, Mimir offers to save a new password or update a changed one, with Never for This Site to stop asking.
 - Import bookmarks from other browsers on the same computer (tested with Firefox).
 
+### Profiles
+- Each person using the computer can have their own profile with a name and password. Bookmarks, history, saved passwords, cookies, extensions and settings are encrypted with AES-256, and other user accounts can't read them.
+- While a profile is open its data lives only in memory; it is never written to disk unencrypted.
+- A recovery code, shown once when the profile is made, resets a forgotten password.
+- Each profile chooses when it locks: when Mimir closes, after a set idle time, or only when you sign out. Signing out or locking keeps your open tabs and unsaved code, encrypted, and brings them back when you sign in again.
+
 ### Tabs, windows and split view
 
 ![A Wikipedia page docked on the left, the code editor on the right and a serial terminal docked along the bottom](docs/screenshots/docked-panes.png)
@@ -100,6 +106,11 @@ Mimir checks for a new version once a day. When one is out, a small bubble offer
 - A transfer queue with pause, reordering, speed limits, resume for large files, rules for files that already exist, and XML export and import.
 - Colour-coded folder comparison, synchronised browsing, filters, remote search, permissions and editing files on the server.
 
+### Remote desktop
+- Connect to other computers over RDP (Windows Remote Desktop) or VNC in a Mimir tab, with no other software: Tools, Remote Desktop, or type an `rdp://` or `vnc://` address.
+- Fit to tab or 1:1, resize the remote screen to the tab (RDP), text copy and paste both ways, Grab Keyboard for shortcuts such as Ctrl+W, Send Keys with Ctrl+Alt+Del, and saved sessions in folders.
+- RDP connections are encrypted and Mimir asks before trusting an unknown certificate. Tested with Windows Server Remote Desktop.
+
 ### Serial tools
 
 ![A serial terminal reading a weather sensor, with the send panel on the right](docs/screenshots/serial-tools.png)
@@ -117,7 +128,7 @@ Mimir checks for a new version once a day. When one is out, a small bubble offer
 
 ## Status
 
-Version 1.8.2 is the current release, for Linux. Windows and macOS are planned.
+Version 1.8.4 is the current release, for Linux. Windows and macOS are planned.
 
 ## Building on Linux
 
