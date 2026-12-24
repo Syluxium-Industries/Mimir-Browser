@@ -2,7 +2,7 @@
 set -e
 root=$(cd "$(dirname "$0")/../.." && pwd)
 out=${1:-$root/dist}
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n 1)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n 1 | tr - .)
 cef=$(dirname "$(find "$root/vendor/cef" -name libcef.so | head -n 1)")
 name="mimir-$version-linux-x86_64"
 stage="$out/$name"

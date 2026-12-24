@@ -452,6 +452,8 @@ struct Gate {
     theme: String,
     applied: Option<bool>,
     skip_confirm: bool,
+    skip_scroll: bool,
+    card_h: f32,
 }
 
 fn show(start: Start, resume: Option<String>, notice: Option<String>) -> Option<Opened> {
@@ -499,6 +501,8 @@ fn show(start: Start, resume: Option<String>, notice: Option<String>) -> Option<
         theme: profiles::state_value("theme").unwrap_or_else(|| "system".into()),
         applied: None,
         skip_confirm: false,
+        skip_scroll: false,
+        card_h: 0.0,
     };
     if gate.screen == Screen::Pick && gate.selected.is_some_and(|index| gate.leftovers.contains(&gate.profiles[index].id)) && gate.message.is_none() {
         gate.message = Some(("Mimir closed before it could lock this profile. Unlock it to keep the changes made since then.".into(), false));
@@ -923,9 +927,15 @@ impl Gate {
         self.buttons.clear();
         let screen_rect = ctx.content_rect();
         let width = (screen_rect.width() - 48.0).clamp(300.0, 470.0);
-        egui::Area::new(egui::Id::unique("mimir-profile-card")).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
+        let card_h = self.card_h;
+        let mut measured = card_h;
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
             kit::style_page(ui, &pal);
-            egui::Frame::new()
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let room = ui.available_height();
+            ui.add_space(((room - card_h) / 2.0).max(16.0));
+            ui.vertical_centered(|ui| {
+            measured = egui::Frame::new()
                 .fill(pal.card)
                 .stroke(Stroke::new(1.0, pal.stroke))
                 .corner_radius(CornerRadius::same(22))
@@ -933,16 +943,25 @@ impl Gate {
                 .shadow(egui::Shadow { offset: [0, 12], blur: 40, spread: 0, color: Color32::from_black_alpha(if pal.dark { 110 } else { 30 }) })
                 .show(ui, |ui| {
                     ui.set_width(width);
-                    ui.spacing_mut().item_spacing.y = 10.0;
-                    match self.screen {
-                        Screen::Pick => self.pick(ui, &pal),
-                        Screen::Create => self.create_screen(ui, &pal),
-                        Screen::Recovery => self.recovery_screen(ui, &pal),
-                        Screen::Forgot => self.forgot(ui, &pal),
-                        Screen::Fatal => self.fatal_screen(ui, &pal),
-                    }
-                });
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        match self.screen {
+                            Screen::Pick => self.pick(ui, &pal),
+                            Screen::Create => self.create_screen(ui, &pal),
+                            Screen::Recovery => self.recovery_screen(ui, &pal),
+                            Screen::Forgot => self.forgot(ui, &pal),
+                            Screen::Fatal => self.fatal_screen(ui, &pal),
+                        }
+                    });
+                }).response.rect.height();
+            });
+            ui.add_space(16.0);
+            });
         });
+        if (measured - card_h).abs() > 0.5 {
+            self.card_h = measured;
+            ctx.request_repaint();
+        }
     }
 
     fn header(&mut self, ui: &mut egui::Ui, pal: &Pal, eyebrow: &str, title: &str, subtitle: &str) {
@@ -1226,11 +1245,12 @@ impl Gate {
             ui.vertical_centered(|ui| {
                 if self.link(ui, pal, "Continue without a profile") {
                     self.skip_confirm = true;
+                    self.skip_scroll = true;
                 }
             });
             return;
         }
-        egui::Frame::new().fill(kit::shade(pal.card, pal.danger, 0.1)).stroke(Stroke::new(1.0, kit::shade(pal.card, pal.danger, 0.35))).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+        let warning = egui::Frame::new().fill(kit::shade(pal.card, pal.danger, 0.1)).stroke(Stroke::new(1.0, kit::shade(pal.card, pal.danger, 0.35))).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 kit::icon(ui, kit::Icon::Lock, 15.0, pal.danger);
@@ -1254,6 +1274,9 @@ impl Gate {
                 }
             });
         });
+        if std::mem::take(&mut self.skip_scroll) {
+            warning.response.scroll_to_me(Some(egui::Align::Max));
+        }
     }
 
     fn recovery_screen(&mut self, ui: &mut egui::Ui, pal: &Pal) {

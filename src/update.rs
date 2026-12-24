@@ -106,7 +106,7 @@ fn verify(digest: &[u8], asset: &Asset) -> Result<(), String> {
 fn download(asset: &Asset, target: &Path) -> Result<Vec<u8>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(20)))
-        .user_agent(format!("Mimir/{} ({})", env!("CARGO_PKG_VERSION"), platform()))
+        .user_agent(format!("Mimir/{} ({})", env!("MIMIR_VERSION"), platform()))
         .build()
         .into();
     let mut response = agent.get(&asset.url).call().map_err(|error| format!("Could not download the update: {error}"))?;
@@ -353,14 +353,14 @@ fn platform() -> &'static str {
 fn fetch() -> Result<Outcome, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
-        .user_agent(format!("Mimir/{} ({})", env!("CARGO_PKG_VERSION"), platform()))
+        .user_agent(format!("Mimir/{} ({})", env!("MIMIR_VERSION"), platform()))
         .build()
         .into();
     let mut response = agent.get(&url()).call().map_err(|error| format!("Could not reach the update server: {error}"))?;
     let text = response.body_mut().with_config().limit(256 * 1024).read_to_string().map_err(|error| error.to_string())?;
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| format!("The update information could not be read: {error}"))?;
     let version = value.get("version").and_then(|version| version.as_str()).ok_or("The update information has no version")?.to_string();
-    if !newer(&version, env!("CARGO_PKG_VERSION")) {
+    if !newer(&version, env!("MIMIR_VERSION")) {
         return Ok(Outcome::Current);
     }
     let notes = match value.get("notes") {

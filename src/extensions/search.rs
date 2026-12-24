@@ -42,7 +42,7 @@ fn encode(text: &str) -> String {
 }
 
 fn get(url: &str, browser_agent: bool) -> Result<String, String> {
-    let agent_text = if browser_agent { "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36" } else { concat!("Mimir/", env!("CARGO_PKG_VERSION")) };
+    let agent_text = if browser_agent { "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36" } else { concat!("Mimir/", env!("MIMIR_VERSION")) };
     let mut response = agent().get(url).header("User-Agent", agent_text).header("Accept-Language", "en-US,en;q=0.8").call().map_err(|error| error.to_string())?;
     if response.status().as_u16() >= 400 {
         return Err(format!("the store answered {}", response.status().as_u16()));
@@ -177,7 +177,7 @@ pub fn fetch_icon(url: &str) -> Option<Vec<u8>> {
     if url.is_empty() {
         return None;
     }
-    let mut response = agent().get(url).header("User-Agent", concat!("Mimir/", env!("CARGO_PKG_VERSION"))).call().ok()?;
+    let mut response = agent().get(url).header("User-Agent", concat!("Mimir/", env!("MIMIR_VERSION"))).call().ok()?;
     if response.status().as_u16() >= 400 {
         return None;
     }

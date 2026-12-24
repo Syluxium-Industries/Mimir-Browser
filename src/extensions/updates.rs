@@ -29,7 +29,7 @@ fn agent() -> ureq::Agent {
 }
 
 fn get_text(url: &str) -> Option<String> {
-    let mut response = agent().get(url).header("User-Agent", concat!("Mimir/", env!("CARGO_PKG_VERSION"))).call().ok()?;
+    let mut response = agent().get(url).header("User-Agent", concat!("Mimir/", env!("MIMIR_VERSION"))).call().ok()?;
     if response.status().as_u16() >= 400 {
         return None;
     }

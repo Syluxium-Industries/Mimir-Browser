@@ -50,7 +50,7 @@ pub fn proxy_fetch(url: &str, method: &str, headers: &[(String, String)], body: 
         builder = builder.header(name.as_str(), value.as_str());
     }
     if !agent_set {
-        builder = builder.header("User-Agent", concat!("Mimir/", env!("CARGO_PKG_VERSION")));
+        builder = builder.header("User-Agent", concat!("Mimir/", env!("MIMIR_VERSION")));
     }
     let request = builder.body(body).ok()?;
     let mut response = agent.run(request).ok()?;

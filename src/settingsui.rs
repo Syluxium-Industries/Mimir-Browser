@@ -802,7 +802,7 @@ pub fn page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<String>,
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(bold("Settings", 20.0).color(pal.text));
-                        ui.label(RichText::new(format!("Mimir {}", env!("CARGO_PKG_VERSION"))).size(12.0).color(pal.muted));
+                        ui.label(RichText::new(format!("Mimir {}", env!("MIMIR_VERSION"))).size(12.0).color(pal.muted));
                     });
                 });
                 ui.add_space(16.0);

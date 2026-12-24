@@ -264,7 +264,7 @@ async fn start_session(dir: PathBuf, limits: (Option<u64>, Option<u64>)) -> Resu
             ..Default::default()
         }),
         ratelimits: librqbit::limits::LimitsConfig { download_bps: limit(limits.0), upload_bps: limit(limits.1) },
-        client_name_and_version: Some(format!("Mimir {}", env!("CARGO_PKG_VERSION"))),
+        client_name_and_version: Some(format!("Mimir {}", env!("MIMIR_VERSION"))),
         runtime_worker_threads: Some(4),
         ..Default::default()
     };

@@ -129,7 +129,7 @@ Mimir checks for a new version once a day. When one is out, a small bubble offer
 
 ## Status
 
-Version 1.8.5 is the current release, for Linux. Windows and macOS are planned.
+Version 1.8.5.5 is the current release, for Linux. Windows and macOS are planned.
 
 ## Building on Linux
 

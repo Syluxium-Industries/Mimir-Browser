@@ -40,7 +40,7 @@ fn fetch_remote(url: &str) -> Option<(u16, Vec<u8>)> {
         return None;
     }
     let agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(std::time::Duration::from_secs(60))).build().new_agent();
-    let mut response = agent.get(url).header("User-Agent", concat!("Mimir/", env!("CARGO_PKG_VERSION"))).call().ok()?;
+    let mut response = agent.get(url).header("User-Agent", concat!("Mimir/", env!("MIMIR_VERSION"))).call().ok()?;
     let status = response.status().as_u16();
     let body = response.body_mut().with_config().limit(64 * 1024 * 1024).read_to_vec().ok()?;
     Some((status, body))

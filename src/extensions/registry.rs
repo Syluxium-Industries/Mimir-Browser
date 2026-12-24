@@ -488,7 +488,7 @@ pub fn store_download_url(link: &str) -> Result<String, String> {
 
 pub fn download(url: &str) -> Result<Vec<u8>, String> {
     let agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(std::time::Duration::from_secs(120))).build().new_agent();
-    let mut response = agent.get(url).header("User-Agent", concat!("Mimir/", env!("CARGO_PKG_VERSION"))).call().map_err(|error| format!("The extension could not be downloaded: {error}"))?;
+    let mut response = agent.get(url).header("User-Agent", concat!("Mimir/", env!("MIMIR_VERSION"))).call().map_err(|error| format!("The extension could not be downloaded: {error}"))?;
     let status = response.status().as_u16();
     if status >= 400 {
         return Err(format!("The extension could not be downloaded (the store answered {status})."));

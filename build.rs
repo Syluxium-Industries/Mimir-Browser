@@ -15,6 +15,8 @@ fn find_runtime(dir: &Path, depth: u32) -> Option<PathBuf> {
 
 fn main() {
     println!("cargo::rerun-if-changed=src/compat/glibc.c");
+    println!("cargo::rerun-if-changed=Cargo.toml");
+    println!("cargo::rustc-env=MIMIR_VERSION={}", std::env::var("CARGO_PKG_VERSION").unwrap_or_default().replace('-', "."));
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
         cc::Build::new().file("src/compat/glibc.c").cargo_metadata(false).compile("mimir_glibc_compat");
         if let Some(out) = std::env::var_os("OUT_DIR") {

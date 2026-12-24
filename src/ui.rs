@@ -1985,11 +1985,11 @@ fn update_bubble(ctx: &Context, state: &mut UiState, actions: &mut Vec<Action>, 
                             match &outcome {
                                 Some(Outcome::Available(release)) => {
                                     ui.label(RichText::new(format!("Mimir {} is available", release.version)).font(look::bold(14.0)).color(look.text));
-                                    ui.label(RichText::new(format!("You have {}{}", env!("CARGO_PKG_VERSION"), if release.date.is_empty() { String::new() } else { format!(". Released {}", release.date) })).size(12.5).color(look.muted));
+                                    ui.label(RichText::new(format!("You have {}{}", env!("MIMIR_VERSION"), if release.date.is_empty() { String::new() } else { format!(". Released {}", release.date) })).size(12.5).color(look.muted));
                                 },
                                 Some(Outcome::Current) => {
                                     ui.label(RichText::new("Mimir is up to date").font(look::bold(14.0)).color(look.text));
-                                    ui.label(RichText::new(format!("You have the newest version, {}.", env!("CARGO_PKG_VERSION"))).size(12.5).color(look.muted));
+                                    ui.label(RichText::new(format!("You have the newest version, {}.", env!("MIMIR_VERSION"))).size(12.5).color(look.muted));
                                 },
                                 Some(Outcome::Failed(reason)) => {
                                     ui.label(RichText::new("Could not check for updates").font(look::bold(14.0)).color(look.text));
@@ -4867,7 +4867,7 @@ pub fn draw(root: &mut egui::Ui, browser: &Browser, state: &mut UiState) -> Fram
                     ui.add(egui::Image::new((icon, egui::vec2(104.0, 104.0))));
                     ui.add_space(4.0);
                     ui.label(RichText::new("Mimir").font(look::bold(24.0)).color(look.text));
-                    let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
+                    let version = format!("Version {}", env!("MIMIR_VERSION"));
                     let galley = ui.painter().layout_no_wrap(version.clone(), look::bold(12.0), look.pal.badge_text);
                     let (rect, _) = ui.allocate_exact_size(galley.size() + egui::vec2(20.0, 8.0), egui::Sense::hover());
                     ui.painter().rect_filled(rect, 12.0, look.pal.badge);
