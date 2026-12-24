@@ -705,7 +705,7 @@ impl Section {
     fn summary(self) -> &'static str {
         match self {
             Section::General => "How Mimir starts, what new tabs show and how the address bar searches.",
-            Section::Profiles => "This profile is encrypted on this computer. Only its password or recovery code opens it, and other user accounts can't read it.",
+            Section::Profiles => if profiles_open() { "This profile is encrypted on this computer. Only its password or recovery code opens it, and other user accounts can't read it." } else { "Protect your Mimir data with an encrypted profile." },
             Section::Appearance => "Mimir's theme, dark looks for sites, and the size of the interface.",
             Section::Toolbars => "Which bars and buttons Mimir shows around the page.",
             Section::Blocking => "Built into Mimir, using uBlock Origin's engine and filter lists, in both Servo and Chromium tabs.",
@@ -952,11 +952,21 @@ pub fn page(ui: &mut egui::Ui, settings: &mut Settings, current: Option<String>,
 
 #[cfg(target_os = "linux")]
 fn profiles_shown() -> bool {
-    crate::profiles::active()
+    crate::profiles::active() || crate::profiles::without_profile()
 }
 
 #[cfg(not(target_os = "linux"))]
 fn profiles_shown() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn profiles_open() -> bool {
+    crate::profiles::active()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn profiles_open() -> bool {
     false
 }
 

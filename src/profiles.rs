@@ -144,8 +144,22 @@ pub fn legacy_allowed() -> bool {
         && ["MIMIR_TEST", "MIMIR_SNAPSHOT", "MIMIR_QUIT_AFTER"].iter().any(|name| std::env::var_os(name).is_some())
 }
 
+static SETUP: AtomicBool = AtomicBool::new(false);
+
+pub fn request_setup() {
+    SETUP.store(true, Ordering::SeqCst);
+}
+
+pub fn setup_requested() -> bool {
+    SETUP.load(Ordering::SeqCst)
+}
+
+pub fn without_profile() -> bool {
+    !active() && state_value("skip").as_deref() == Some("1") && list().is_empty()
+}
+
 pub fn browser_mode() -> bool {
-    active() || legacy_allowed()
+    active() || legacy_allowed() || without_profile()
 }
 
 pub fn vault_key() -> Option<[u8; 32]> {
@@ -449,6 +463,7 @@ pub fn create(name: &str, password: &str, color: usize) -> Result<(Profile, Data
         recovery: Wrapped::seal(normal.as_bytes(), &key, &id, "recovery")?,
     };
     profile.store()?;
+    set_state("skip", "0");
     Ok((profile, key, code))
 }
 

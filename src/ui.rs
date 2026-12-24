@@ -2051,9 +2051,15 @@ fn update_bubble(ctx: &Context, state: &mut UiState, actions: &mut Vec<Action>, 
                         }
                     }
                     ui.add_space(8.0);
-                    let in_place = release.asset.is_some() && crate::update::install_kind().is_some();
+                    let managed = crate::update::system_managed();
+                    let in_place = managed.is_none() && release.asset.is_some() && crate::update::install_kind().is_some();
+                    if let Some(source) = managed.as_ref() {
+                        ui.label(RichText::new(format!("This copy of Mimir is updated through {source}.")).size(12.5).color(look.muted));
+                        ui.add_space(4.0);
+                    }
                     ui.horizontal(|ui| {
-                        if in_place {
+                        if managed.is_some() {
+                        } else if in_place {
                             if look::primary(ui, &look, "Update Now").clicked() {
                                 let wake = ctx.clone();
                                 state.install_dismissed = false;

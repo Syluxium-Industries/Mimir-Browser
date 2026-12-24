@@ -142,7 +142,11 @@ fn code_box(ui: &mut egui::Ui, pal: &Pal, code: &str) {
 
 pub fn page(ui: &mut egui::Ui, pal: &Pal) -> bool {
     let Some(mut profile) = profiles::current() else {
-        kit::empty_state(ui, pal, Icon::Lock, "No profile is open", "Profiles are used when Mimir starts normally.");
+        if profiles::without_profile() {
+            unprotected(ui, pal);
+        } else {
+            kit::empty_state(ui, pal, Icon::Lock, "No profile is open", "Profiles are used when Mimir starts normally.");
+        }
         return false;
     };
     let id = egui::Id::unique("mimir-profile-page");
@@ -377,4 +381,32 @@ pub fn page(ui: &mut egui::Ui, pal: &Pal) -> bool {
     });
     ui.ctx().data_mut(|data| data.insert_temp(id, state));
     false
+}
+
+fn unprotected(ui: &mut egui::Ui, pal: &Pal) {
+    let id = egui::Id::new("mimir-profile-setup-confirm");
+    let mut asking = ui.ctx().data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
+    kit::card(ui, pal, "Your data is not encrypted", Some("Mimir is running without a profile"), |ui| {
+        ui.add(egui::Label::new(RichText::new("Your bookmarks, history, cookies, sign-ins, extensions and settings are kept as ordinary files in your home folder. Anyone who can open your files, such as an administrator of this computer or someone with your drive, can read them.").size(13.0).color(pal.text)).wrap());
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(RichText::new("A profile encrypts all of it with a password only you know. Mimir closes, you choose a name and password, and Mimir moves your data into the profile, checks the encrypted copy and deletes the unencrypted files. Your tabs come back afterwards.").size(13.0).color(pal.muted)).wrap());
+        ui.add_space(10.0);
+        if !asking {
+            if kit::tool_button(ui, pal, Some(Icon::Lock), "Create a Profile", true, true).clicked() {
+                asking = true;
+            }
+        } else {
+            ui.label(RichText::new("Close every Mimir window and open the profile set-up now?").size(13.0).color(pal.text));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if kit::tool_button(ui, pal, Some(Icon::Lock), "Close Mimir and Set Up", true, true).clicked() {
+                    profiles::request_setup();
+                }
+                if kit::tool_button(ui, pal, None, "Cancel", false, true).clicked() {
+                    asking = false;
+                }
+            });
+        }
+    });
+    ui.ctx().data_mut(|data| data.insert_temp(id, asking));
 }

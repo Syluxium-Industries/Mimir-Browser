@@ -95,7 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(target_os = "linux")]
     {
-        if !profiles::browser_mode() {
+        if !profiles::browser_mode() || (args.iter().any(|arg| arg == "--profiles") && !profiles::active()) {
             profilegate::run(args);
         }
         if let Err(error) = profiles::join() {
@@ -116,6 +116,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
     profiles::leave();
     result?;
+    #[cfg(target_os = "linux")]
+    if profiles::setup_requested() {
+        profilegate::open_setup();
+    }
     use std::io::Write;
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();

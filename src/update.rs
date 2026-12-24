@@ -49,6 +49,18 @@ static PROGRESS: Mutex<Progress> = Mutex::new(Progress::Idle);
 
 static INSTALL: std::sync::OnceLock<Option<Install>> = std::sync::OnceLock::new();
 
+pub fn system_managed() -> Option<String> {
+    static MANAGED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    MANAGED
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let text = std::fs::read_to_string(exe.parent()?.join("system-package")).ok()?;
+            let name = text.lines().next().unwrap_or_default().trim().chars().take(80).collect::<String>();
+            Some(if name.is_empty() { "your system's software updates".to_string() } else { name })
+        })
+        .clone()
+}
+
 pub fn install_kind() -> Option<Install> {
     INSTALL.get_or_init(find_install).clone()
 }

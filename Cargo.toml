@@ -1,6 +1,6 @@
 [package]
 name = "mimir"
-version = "1.8.4"
+version = "1.8.5"
 edition = "2024"
 license = "MPL-2.0"
 description = "A plain, fast web browser"

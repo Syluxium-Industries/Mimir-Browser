@@ -498,6 +498,12 @@ impl ApplicationHandler<Wake> for App {
             wait_until = Some(wait_until.map_or(step_due, |current| current.min(step_due)));
         }
         #[cfg(target_os = "linux")]
+        if crate::profiles::setup_requested() {
+            running.browser.window.set_visible(false);
+            event_loop.exit();
+            return;
+        }
+        #[cfg(target_os = "linux")]
         if crate::profiles::active() {
             if crate::profiles::tick() {
                 running.browser.window.set_visible(false);
@@ -1278,6 +1284,7 @@ impl Running {
         let dragger = &self.dragger;
         browser.poll_chromium();
         if state.settings.auto_update
+            && crate::update::system_managed().is_none()
             && crate::instance::primary()
             && !crate::instance::private()
             && crate::update::due(Duration::from_secs(24 * 3600), Duration::from_secs(12), *started)

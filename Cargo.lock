@@ -5905,7 +5905,7 @@ dependencies = [
 
 [[package]]
 name = "mimir"
-version = "1.8.4"
+version = "1.8.5"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.10.3",

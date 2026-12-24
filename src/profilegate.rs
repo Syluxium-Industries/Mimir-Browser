@@ -90,6 +90,12 @@ fn exec_gate(args: &[String], force: bool, resume: Option<&str>, notice: Option<
     std::process::exit(1)
 }
 
+pub fn open_setup() -> ! {
+    let error = Command::new(exe()).arg("--profiles").env("MIMIR_RESTORE", "1").env_remove("MIMIR_PROFILE_ROOT").env_remove("MIMIR_PROFILE_ID").exec();
+    eprintln!("mimir: could not open the profile set-up: {error}");
+    std::process::exit(1)
+}
+
 pub fn restart(args: &[String]) -> ! {
     let mut command = Command::new(exe());
     command.args(args).env_remove("MIMIR_PROFILE_ROOT").env_remove("MIMIR_PROFILE_ID");
@@ -445,6 +451,7 @@ struct Gate {
     system: Arc<AtomicU8>,
     theme: String,
     applied: Option<bool>,
+    skip_confirm: bool,
 }
 
 fn show(start: Start, resume: Option<String>, notice: Option<String>) -> Option<Opened> {
@@ -491,6 +498,7 @@ fn show(start: Start, resume: Option<String>, notice: Option<String>) -> Option<
         system: crate::theme::watch(Arc::new(|| {})),
         theme: profiles::state_value("theme").unwrap_or_else(|| "system".into()),
         applied: None,
+        skip_confirm: false,
     };
     if gate.screen == Screen::Pick && gate.selected.is_some_and(|index| gate.leftovers.contains(&gate.profiles[index].id)) && gate.message.is_none() {
         gate.message = Some(("Mimir closed before it could lock this profile. Unlock it to keep the changes made since then.".into(), false));
@@ -1206,7 +1214,46 @@ impl Gate {
             if !self.profiles.is_empty() && self.button(ui, pal, "Cancel", false, true, true) {
                 self.go(Screen::Pick);
             }
+            if self.profiles.is_empty() {
+                self.skip_offer(ui, pal);
+            }
         }
+    }
+
+    fn skip_offer(&mut self, ui: &mut egui::Ui, pal: &Pal) {
+        if !self.skip_confirm {
+            ui.add_space(2.0);
+            ui.vertical_centered(|ui| {
+                if self.link(ui, pal, "Continue without a profile") {
+                    self.skip_confirm = true;
+                }
+            });
+            return;
+        }
+        egui::Frame::new().fill(kit::shade(pal.card, pal.danger, 0.1)).stroke(Stroke::new(1.0, kit::shade(pal.card, pal.danger, 0.35))).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                kit::icon(ui, kit::Icon::Lock, 15.0, pal.danger);
+                ui.label(RichText::new("Your data will not be encrypted").size(14.5).strong().color(pal.danger));
+            });
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new("Without a profile, Mimir keeps your bookmarks, history, cookies, sign-ins, extensions and settings as ordinary files in your home folder. Anyone who can open your files, such as an administrator of this computer or someone with your drive, can read them.").size(13.0).color(pal.text)).wrap());
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(kit::small(pal, "You can protect your data later from Settings, Profile.")).wrap());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if self.button(ui, pal, "Continue Without Encryption", false, true, false) {
+                    profiles::set_state("skip", "1");
+                    let args: Vec<String> = std::env::args().skip(1).filter(|arg| arg != "--profiles").collect();
+                    let error = Command::new(exe()).args(&args).env_remove("MIMIR_PROFILE_ROOT").env_remove("MIMIR_PROFILE_ID").exec();
+                    eprintln!("mimir: could not open the browser: {error}");
+                    std::process::exit(1);
+                }
+                if self.button(ui, pal, "Back", false, true, false) {
+                    self.skip_confirm = false;
+                }
+            });
+        });
     }
 
     fn recovery_screen(&mut self, ui: &mut egui::Ui, pal: &Pal) {
@@ -1278,6 +1325,9 @@ impl Gate {
         });
         if self.button(ui, pal, "Close", true, true, true) {
             std::process::exit(1);
+        }
+        if profiles::list().is_empty() {
+            self.skip_offer(ui, pal);
         }
     }
 }

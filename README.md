@@ -2,7 +2,7 @@
 
 # Mimir
 
-A free, open-source web browser for Linux, with Windows and macOS planned. Simple and sleek on the surface, with a full set of tools underneath: no accounts, no telemetry, no sponsored content.
+A free, open-source web browser for Linux, with Windows and macOS planned. Simple and sleek on the surface, with a full set of tools underneath: no telemetry and no sponsored content.
 
 In Norse myth, Odin gave up an eye to drink from Mimir's well of wisdom. A browser is your well of knowledge.
 
@@ -55,6 +55,7 @@ Mimir checks for a new version once a day. When one is out, a small bubble offer
 - Each person using the computer can have their own profile with a name and password. Bookmarks, history, saved passwords, cookies, extensions and settings are encrypted with AES-256, and other user accounts can't read them.
 - While a profile is open its data lives only in memory; it is never written to disk unencrypted.
 - A recovery code, shown once when the profile is made, resets a forgotten password.
+- A profile is optional: you can continue without one after a clear warning that your data stays unencrypted, and create one later from Settings, Profile.
 - Each profile chooses when it locks: when Mimir closes, after a set idle time, or only when you sign out. Signing out or locking keeps your open tabs and unsaved code, encrypted, and brings them back when you sign in again.
 
 ### Tabs, windows and split view
@@ -128,7 +129,7 @@ Mimir checks for a new version once a day. When one is out, a small bubble offer
 
 ## Status
 
-Version 1.8.4 is the current release, for Linux. Windows and macOS are planned.
+Version 1.8.5 is the current release, for Linux. Windows and macOS are planned.
 
 ## Building on Linux
 
